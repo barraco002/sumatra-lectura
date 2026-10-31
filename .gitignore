@@ -1,0 +1,13 @@
+# Datos personales: historial de lectura, tapas y respaldos de la configuración de Sumatra
+lecturas/lecturas.json
+lecturas/lecturas.json.tmp
+lecturas/portadas/
+lecturas/ventana.ini
+respaldos/
+privado/
+
+# Generados
+tokens.json
+__pycache__/
+*.pyc
+*.tmp
