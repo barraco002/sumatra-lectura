@@ -10,7 +10,7 @@ fn ruta_env(nombre: &str) -> Option<PathBuf> {
     std::env::var_os(nombre).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-fn registro_texto(hkey: windows::Win32::System::Registry::HKEY, ruta: &str, valor: Option<&str>) -> Option<String> {
+pub(crate) fn registro_texto(hkey: windows::Win32::System::Registry::HKEY, ruta: &str, valor: Option<&str>) -> Option<String> {
     use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
     use windows::core::PCWSTR;
     let mut buf = vec![0u16; 1024];

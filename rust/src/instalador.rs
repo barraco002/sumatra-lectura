@@ -679,7 +679,25 @@ pub fn reparar(exe: &Path, carpetas: &CarpetasUsuario) -> Vec<(String, Result<()
 
 /// Atajo del nombre real: menú Inicio / Escritorio / arranque del usuario.
 pub fn verificar_real(exe: &Path) -> Vec<Chequeo> {
-    verificar(exe, &carpetas_usuario())
+    let mut chequeos = verificar(exe, &carpetas_usuario());
+    let ok = crate::programa::registrado(exe);
+    chequeos.push(Chequeo {
+        nombre: "Programa aparte en Windows («Abrir con»)".into(),
+        ok,
+        detalle: if ok {
+            format!("{} → {}", crate::programa::PROGID, crate::programa::comando_abrir(exe))
+        } else {
+            "sin registrar: ejecuta «sumatra-libra.exe registrar»".into()
+        },
+    });
+    chequeos
+}
+
+/// Registra «Sumatra Libra» como programa propio (HKCU). Icono: el clon
+/// verde si existe; si no, este mismo exe (también lleva el icono verde).
+pub fn registrar_programa(exe: &Path) -> Result<(), String> {
+    let icono = buscar_clon(exe).unwrap_or_else(|| exe.to_path_buf());
+    crate::programa::registrar(exe, &icono)
 }
 
 #[cfg(test)]

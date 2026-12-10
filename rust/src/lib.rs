@@ -9,6 +9,7 @@ pub mod icono;
 pub mod instalador;
 pub mod limpieza;
 pub mod portapapeles;
+pub mod programa;
 pub mod recientes;
 pub mod registro;
 pub mod selector;

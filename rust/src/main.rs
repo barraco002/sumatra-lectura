@@ -22,7 +22,8 @@ const USO: &str = "Sumatra Libra (sumatra-libra.exe)\n\
                      y noche (Dark) son opcionales; Ctrl+Alt+D cicla en caliente\n\
   tema guardar-default  recaptura tu perfil actual como default (manual)\n\
   recientes          selector rápido de lecturas recientes\n\
-  instalar           clon verde + accesos directos en Inicio/Escritorio/arranque\n\
+  instalar           clon verde + accesos directos + programa aparte en Windows\n\
+  registrar          solo registra «Sumatra Libra» en «Abrir con» (HKCU)\n\
   clon               crea SumatraLibra.exe (copia del instalado con icono verde)\n\
   verificar          diagnostica la máquina real (OK/FALLO por ítem)\n\
   reparar            corrige lo que verificar encuentre mal\n";
@@ -377,7 +378,28 @@ fn cmd_instalar() -> u8 {
             }
         }
     }
+    match instalador::registrar_programa(&exe) {
+        Ok(()) => println!("OK   Programa aparte «Sumatra Libra» en «Abrir con»"),
+        Err(e) => {
+            println!("FALLO Programa aparte — {e}");
+            todo_ok = false;
+        }
+    }
     if todo_ok { 0 } else { 1 }
+}
+
+fn cmd_registrar() -> u8 {
+    let exe = std::env::current_exe().unwrap_or_default();
+    match instalador::registrar_programa(&exe) {
+        Ok(()) => {
+            println!("OK   «Sumatra Libra» registrado como programa aparte (Abrir con / Aplicaciones predeterminadas)");
+            0
+        }
+        Err(e) => {
+            println!("FALLO {e}");
+            1
+        }
+    }
 }
 
 fn imprimir_verificar(chequeos: &[instalador::Chequeo]) -> bool {
@@ -408,6 +430,10 @@ fn cmd_reparar() -> u8 {
             Err(e) => println!("FALLO {nombre} — {e}"),
         }
     }
+    match instalador::registrar_programa(&exe) {
+        Ok(()) => println!("OK   Programa aparte «Sumatra Libra» en «Abrir con»"),
+        Err(e) => println!("FALLO Programa aparte — {e}"),
+    }
     println!("--- verificar (tras reparar) ---");
     let chequeos = instalador::verificar_real(&exe);
     if imprimir_verificar(&chequeos) { 0 } else { 1 }
@@ -430,7 +456,7 @@ fn main() -> ExitCode {
     let primero = args.first().map(|s| normalizar(s)).unwrap_or("");
     let es_consola = matches!(
         primero,
-        "verificar" | "reparar" | "tema" | "instalar" | "clon" | "ayuda" | "--help" | "-h"
+        "verificar" | "reparar" | "tema" | "instalar" | "registrar" | "clon" | "ayuda" | "--help" | "-h"
     );
     if es_consola {
         adjuntar_consola();
@@ -444,6 +470,7 @@ fn main() -> ExitCode {
         "recientes" => cmd_recientes(),
         "instalar" => cmd_instalar(),
         "clon" => cmd_clon(),
+        "registrar" => cmd_registrar(),
         "verificar" => cmd_verificar(),
         "reparar" => cmd_reparar(),
         "ayuda" | "--help" | "-h" => {
