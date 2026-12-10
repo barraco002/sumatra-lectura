@@ -184,6 +184,26 @@ pub fn crear_acceso(lnk: &Path, spec: &AccesoSpec) -> Result<(), String> {
     }
 }
 
+/// Destino y argumentos de un `.lnk` (IShellLinkW + IPersistFile::Load).
+pub fn leer_acceso(lnk: &Path) -> Option<(String, String)> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile, STGM};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{Interface, PCWSTR};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let enlace: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persistente: IPersistFile = enlace.cast().ok()?;
+        let ruta = wchar(&lnk.to_string_lossy());
+        persistente.Load(PCWSTR(ruta.as_ptr()), STGM(0)).ok()?;
+        let mut destino = vec![0u16; 1024];
+        enlace.GetPath(&mut destino, std::ptr::null_mut(), 0).ok()?;
+        let mut argumentos = vec![0u16; 2048];
+        enlace.GetArguments(&mut argumentos).ok()?;
+        let texto = |v: &[u16]| String::from_utf16_lossy(&v[..v.iter().position(|&c| c == 0).unwrap_or(v.len())]);
+        Some((texto(&destino), texto(&argumentos)))
+    }
+}
+
 fn ruta_de(spec: &AccesoSpec) -> PathBuf {
     spec.carpeta.join(&spec.nombre)
 }
@@ -527,9 +547,17 @@ pub fn verificar(exe: &Path, carpetas: &CarpetasUsuario) -> Vec<Chequeo> {
     for spec in accesos(exe, clon.as_deref(), carpetas) {
         let lnk = ruta_de(&spec);
         let (ok, detalle) = if lnk.is_file() {
-            match std::fs::metadata(&lnk) {
-                Ok(m) if m.len() > 200 => (true, format!("{} ({} bytes)", lnk.display(), m.len())),
-                _ => (false, format!("{} existe pero parece vacío", lnk.display())),
+            match leer_acceso(&lnk) {
+                Some((destino, argumentos))
+                    if destino.eq_ignore_ascii_case(&spec.destino.to_string_lossy()) && argumentos == spec.argumentos =>
+                {
+                    (true, format!("{} → {} {}", lnk.display(), destino, argumentos))
+                }
+                Some((destino, argumentos)) => (
+                    false,
+                    format!("{} apunta a «{destino} {argumentos}» (ejecuta «reparar»)", lnk.display()),
+                ),
+                None => (false, format!("{} existe pero no se puede leer", lnk.display())),
             }
         } else {
             (false, format!("falta {}", lnk.display()))

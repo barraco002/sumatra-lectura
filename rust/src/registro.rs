@@ -15,6 +15,10 @@ fn hora_local() -> String {
 }
 
 pub fn registrar(mensaje: &str) {
+    // Las pruebas unitarias no ensucian el log real del usuario.
+    if cfg!(test) {
+        return;
+    }
     let ruta = ruta_log();
     if let Some(padre) = ruta.parent() {
         let _ = std::fs::create_dir_all(padre);

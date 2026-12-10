@@ -58,35 +58,45 @@ pub fn copiar(texto: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod pruebas {
-    #[test]
-    fn copiar_al_portapapeles_real() {
-        // En la sesión de pruebas hay escritorio interactivo: copiar y leer
-        // con el propio Win32 verifica el contrato.
+    /// Texto actual del portapapeles (None si no hay texto).
+    fn leer() -> Option<String> {
         use windows::Win32::Foundation::HGLOBAL;
         use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
         use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-        super::copiar("Sumatra Libra — prueba de portapapeles").unwrap();
         unsafe {
-            assert!(OpenClipboard(None).is_ok());
-            assert!(IsClipboardFormatAvailable(super::CF_UNICODETEXT).is_ok());
-            let mango = GetClipboardData(super::CF_UNICODETEXT).unwrap();
-            let mango = HGLOBAL(mango.0);
-            let puntero = GlobalLock(mango);
-            assert!(!puntero.is_null());
-            let mut u16s = Vec::new();
-            let mut p = puntero as *const u16;
-            loop {
-                let c = *p;
-                if c == 0 {
-                    break;
+            OpenClipboard(None).ok()?;
+            let texto = (|| {
+                IsClipboardFormatAvailable(super::CF_UNICODETEXT).ok()?;
+                let mango = HGLOBAL(GetClipboardData(super::CF_UNICODETEXT).ok()?.0);
+                let puntero = GlobalLock(mango) as *const u16;
+                if puntero.is_null() {
+                    return None;
                 }
-                u16s.push(c);
-                p = p.add(1);
-            }
-            let _ = GlobalUnlock(mango);
+                let mut u16s = Vec::new();
+                let mut p = puntero;
+                while *p != 0 {
+                    u16s.push(*p);
+                    p = p.add(1);
+                }
+                let _ = GlobalUnlock(mango);
+                Some(String::from_utf16_lossy(&u16s))
+            })();
             let _ = CloseClipboard();
-            assert_eq!(String::from_utf16_lossy(&u16s), "Sumatra Libra — prueba de portapapeles");
+            texto
         }
     }
-}
 
+    #[test]
+    fn copiar_al_portapapeles_real() {
+        // En la sesión de pruebas hay escritorio interactivo: copiar y leer
+        // con el propio Win32 verifica el contrato. Lo que el usuario tenía
+        // copiado se devuelve al final (las pruebas corren en su PC).
+        let previo = leer();
+        super::copiar("Sumatra Libra — prueba de portapapeles").unwrap();
+        let leido = leer();
+        if let Some(t) = &previo {
+            let _ = super::copiar(t);
+        }
+        assert_eq!(leido.as_deref(), Some("Sumatra Libra — prueba de portapapeles"));
+    }
+}

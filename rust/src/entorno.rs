@@ -262,19 +262,27 @@ pub fn nombre_en_titulo(titulo: &str) -> Option<String> {
 pub fn ruta_del_titulo(titulo: &str, rutas: &[PathBuf]) -> Option<PathBuf> {
     let nombre = nombre_en_titulo(titulo);
     let plano = titulo.to_lowercase();
-    for ruta in rutas {
-        let base = ruta.file_name().map(|s| s.to_string_lossy().to_lowercase());
-        if let Some(base) = base {
-            let coincide_nombre = nombre
-                .as_ref()
-                .map(|n| n.to_lowercase() == base)
-                .unwrap_or(false);
-            if coincide_nombre || plano.starts_with(&format!("{base} - ")) {
-                return Some(ruta.clone());
-            }
-        }
+    let coincidencias: Vec<&PathBuf> = rutas
+        .iter()
+        .filter(|ruta| {
+            ruta.file_name()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .is_some_and(|base| {
+                    nombre.as_ref().is_some_and(|n| n.to_lowercase() == base) || plano.starts_with(&format!("{base} - "))
+                })
+        })
+        .collect();
+    // El título solo trae el nombre del archivo: con dos libros del mismo
+    // nombre en carpetas distintas se toma el primero del historial de
+    // Sumatra, que es el abierto más recientemente, y se deja constancia.
+    if coincidencias.len() > 1 {
+        crate::registro::registrar(&format!(
+            "aviso: {} libros se llaman igual; uso el abierto más recientemente: {}",
+            coincidencias.len(),
+            coincidencias[0].display()
+        ));
     }
-    None
+    coincidencias.first().map(|r| (*r).clone())
 }
 
 /// La ruta del libro que Sumatra tiene en pantalla (con `titulo` dado, el de
@@ -366,6 +374,12 @@ mod pruebas {
             Some(rutas[1].clone())
         );
         assert_eq!(ruta_del_titulo("Otro Libro.epub - [Título] - SumatraPDF", &rutas), None);
+        // Mismo nombre en dos carpetas: gana el primero del historial (el más reciente).
+        let dobles = vec![PathBuf::from(r"D:\nuevo\Libro.epub"), PathBuf::from(r"D:\viejo\Libro.epub")];
+        assert_eq!(
+            ruta_del_titulo("Libro.epub - [Título] - SumatraPDF", &dobles).as_deref(),
+            Some(Path::new(r"D:\nuevo\Libro.epub"))
+        );
     }
 
     #[test]

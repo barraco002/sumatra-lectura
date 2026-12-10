@@ -46,6 +46,18 @@ unsafe impl Sync for HookSeguro {}
 
 static HOOK: Mutex<Option<HookSeguro>> = Mutex::new(None);
 static TRAGAR_SUBIDA: AtomicBool = AtomicBool::new(false);
+/// Raíz (ventana de Sumatra) cuya bajada se tragó: la subida solo se traga
+/// si se suelta sobre esa misma ventana. Soltar encima de otro programa le
+/// devuelve su clic (antes se le robaba y su menú no abría).
+static TRAGAR_RAIZ: AtomicUsize = AtomicUsize::new(0);
+/// Gancho de teclado de respaldo: solo existe si otro programa tiene alguno
+/// de nuestros atajos. Entonces el atajo funciona igual, pero solo con
+/// Sumatra en primer plano (el otro programa lo conserva en todo lo demás).
+static HOOK_TECLADO: Mutex<Option<HookSeguro>> = Mutex::new(None);
+/// Bits (1 << (id-1)) de los atajos que van por el gancho de teclado.
+static ATAJOS_POR_GANCHO: AtomicU32 = AtomicU32::new(0);
+/// Tecla cuyo atajo se atendió: se tragan su autorrepetición y su subida.
+static TECLA_TRAGADA: AtomicU32 = AtomicU32::new(0);
 static MENU_ABIERTO: AtomicBool = AtomicBool::new(false);
 /// Cuándo (GetTickCount64, ms) se marcó el menú abierto: si la marca supera
 /// `MENU_CADUCA_MS` sin que nadie la limpie, se da por perdida (trabajador
@@ -168,6 +180,7 @@ unsafe extern "system" fn proc_hook(codigo: i32, wparam: WPARAM, lparam: LPARAM)
                     if menu_ocupado() {
                         // Ya hay un menú en camino: tragar también este clic
                         // para que no asome el menú nativo de Sumatra encima.
+                        TRAGAR_RAIZ.store(raiz.0 as usize, Ordering::Relaxed);
                         TRAGAR_SUBIDA.store(true, Ordering::Relaxed);
                         return LRESULT(1);
                     }
@@ -191,13 +204,19 @@ unsafe extern "system" fn proc_hook(codigo: i32, wparam: WPARAM, lparam: LPARAM)
                         GENERACION.store(gen, Ordering::Relaxed);
                         MENU_DESDE.store(desde, Ordering::Relaxed);
                         MENU_ABIERTO.store(true, Ordering::Relaxed);
+                        TRAGAR_RAIZ.store(raiz.0 as usize, Ordering::Relaxed);
                         TRAGAR_SUBIDA.store(true, Ordering::Relaxed);
                         return LRESULT(1); // nuestro: que no salga el menú de Sumatra
                     }
                 }
             }
         } else if wparam.0 == WM_RBUTTONUP as usize && TRAGAR_SUBIDA.swap(false, Ordering::Relaxed) {
-            return LRESULT(1);
+            let info = unsafe { &*(lparam.0 as *const MsllHookStruct) };
+            let bajo = unsafe { WindowFromPoint(info.pt) };
+            let raiz = if bajo.is_invalid() { 0 } else { unsafe { GetAncestor(bajo, GA_ROOT) }.0 as usize };
+            if raiz != 0 && raiz == TRAGAR_RAIZ.load(Ordering::Relaxed) {
+                return LRESULT(1);
+            }
         }
     }
     unsafe { CallNextHookEx(None, codigo, wparam, lparam) }
@@ -229,6 +248,98 @@ fn instalar_hook() -> bool {
 fn desinstalar_hook() {
     let mut guard = HOOK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(h) = guard.take() {
+        unsafe {
+            let _ = UnhookWindowsHookEx(h.0);
+        }
+    }
+}
+
+#[repr(C)]
+struct KbdllHookStruct {
+    vk_code: u32,
+    scan_code: u32,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
+fn sumatra_en_primer_plano() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() {
+        return false;
+    }
+    let raiz = unsafe { GetAncestor(fg, GA_ROOT) };
+    !raiz.is_invalid() && clase_es(raiz, "SUMATRA_PDF_FRAME")
+}
+
+const ATAJOS: [(i32, u32, &str); 3] = [(HOTKEY_COPIAR, VK_C, "Ctrl+Alt+C"), (HOTKEY_INDICE, VK_T, "Ctrl+Alt+T"), (HOTKEY_TEMA, VK_D, "Ctrl+Alt+D")];
+
+fn bit_atajo(id: i32) -> u32 {
+    1u32 << (id - 1)
+}
+
+unsafe extern "system" fn proc_teclado(codigo: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // Camino caliente: solo atómicos y estado de teclas. Nada de I/O.
+    let mascara = ATAJOS_POR_GANCHO.load(Ordering::Relaxed);
+    if codigo == 0 && mascara != 0 {
+        let info = unsafe { &*(lparam.0 as *const KbdllHookStruct) };
+        let mensaje = wparam.0 as u32;
+        let pulsada = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+        if mensaje == 0x0100 || mensaje == 0x0104 {
+            // WM_KEYDOWN / WM_SYSKEYDOWN (con Alt llega como SYS)
+            if TECLA_TRAGADA.load(Ordering::Relaxed) == info.vk_code {
+                return LRESULT(1); // autorrepetición del atajo ya atendido
+            }
+            for (id, vk, _) in ATAJOS {
+                if mascara & bit_atajo(id) != 0
+                    && info.vk_code == vk
+                    && pulsada(0x11) // Ctrl
+                    && pulsada(0x12) // Alt
+                    && !pulsada(0x10) // sin Mayús
+                    && !pulsada(0x5B)
+                    && !pulsada(0x5C)
+                    && sumatra_en_primer_plano()
+                {
+                    let destino = DAEMON_HWND.load(Ordering::Relaxed);
+                    if destino != 0 {
+                        TECLA_TRAGADA.store(vk, Ordering::Relaxed);
+                        let _ = unsafe {
+                            PostMessageW(Some(crate::arbol_sumatra::hw(destino)), WM_HOTKEY, WPARAM(id as usize), LPARAM(0))
+                        };
+                        return LRESULT(1);
+                    }
+                }
+            }
+        } else if (mensaje == 0x0101 || mensaje == 0x0105)
+            && TECLA_TRAGADA.load(Ordering::Relaxed) == info.vk_code
+        {
+            TECLA_TRAGADA.store(0, Ordering::Relaxed);
+            return LRESULT(1);
+        }
+    }
+    unsafe { CallNextHookEx(None, codigo, wparam, lparam) }
+}
+
+fn instalar_teclado() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::WH_KEYBOARD_LL;
+    match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc_teclado), Some(modulo_actual()), 0) } {
+        Ok(nuevo) => {
+            let mut guard = HOOK_TECLADO.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(viejo) = guard.replace(HookSeguro(nuevo)) {
+                unsafe {
+                    let _ = UnhookWindowsHookEx(viejo.0);
+                }
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn desinstalar_teclado() {
+    if let Some(h) = HOOK_TECLADO.lock().unwrap_or_else(|e| e.into_inner()).take() {
         unsafe {
             let _ = UnhookWindowsHookEx(h.0);
         }
@@ -616,7 +727,12 @@ fn tarea_anticlick(x: i32, y: i32, arbol_usize: usize, raiz_usize: usize, gen: u
     };
     let (texto_fila, posicion, total) = match fila {
         Ok(Some(f)) => f,
-        Ok(None) => return false, // clic en un hueco del lateral: nada que copiar
+        Ok(None) => {
+            // Clic en un hueco del lateral: la bajada ya se tragó y no se puede
+            // devolver; al menos queda constancia.
+            crate::registro::registrar("clic derecho en un hueco del índice (sin fila): nada que copiar");
+            return false;
+        }
         Err(e) => {
             avisar_error(e);
             return false;
@@ -870,8 +986,7 @@ pub fn daemon() -> i32 {
     }
     let _ = crate::bandeja::instalar(hwnd);
 
-    *ATAJOS_PENDIENTES.lock().unwrap_or_else(|e| e.into_inner()) =
-        vec![(HOTKEY_COPIAR, VK_C, "Ctrl+Alt+C"), (HOTKEY_INDICE, VK_T, "Ctrl+Alt+T"), (HOTKEY_TEMA, VK_D, "Ctrl+Alt+D")];
+    *ATAJOS_PENDIENTES.lock().unwrap_or_else(|e| e.into_inner()) = ATAJOS.to_vec();
     crate::registro::registrar(&format!(
         "daemon en marcha (pid {}), gancho: {gancho_ok}",
         std::process::id()
@@ -896,6 +1011,7 @@ pub fn daemon() -> i32 {
         }
     }
     desinstalar_hook();
+    desinstalar_teclado();
     unsafe {
         let foco = HOOK_FOCO.swap(0, Ordering::Relaxed);
         if foco != 0 {
@@ -925,19 +1041,34 @@ fn registrar_atajos(hwnd: HWND, primera_vez: bool) {
     let mut fallidos: Vec<&str> = Vec::new();
     pendientes.retain(|&(id, vk, nombre)| {
         if unsafe { RegisterHotKey(Some(hwnd), id, modificadores, vk) }.is_ok() {
+            ATAJOS_POR_GANCHO.fetch_and(!bit_atajo(id), Ordering::Relaxed);
             if !primera_vez {
                 crate::registro::registrar(&format!("atajo {nombre} registrado (mantenimiento)"));
             }
             false
         } else {
+            ATAJOS_POR_GANCHO.fetch_or(bit_atajo(id), Ordering::Relaxed);
             fallidos.push(nombre);
             true
         }
     });
+    // Los atajos ocupados van por el gancho de teclado (solo con Sumatra
+    // delante); si ya no queda ninguno, el gancho sobra.
+    let hay_gancho = HOOK_TECLADO.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    if ATAJOS_POR_GANCHO.load(Ordering::Relaxed) == 0 {
+        if hay_gancho {
+            desinstalar_teclado();
+        }
+    } else if !hay_gancho && !instalar_teclado() {
+        crate::registro::registrar("error: no pude instalar el gancho de teclado de respaldo");
+    }
     if primera_vez && !fallidos.is_empty() {
-        let texto = format!("{} ya lo usa otro programa (se reintenta cada minuto)", fallidos.join(", "));
+        let texto = format!(
+            "{} lo tiene otro programa: en Sumatra funciona igual; fuera de Sumatra sigue siendo de ese programa.",
+            fallidos.join(", ")
+        );
         crate::registro::registrar(&format!("aviso: {texto}"));
-        crate::bandeja::aviso("Sumatra Libra", &texto, true);
+        crate::bandeja::aviso("Sumatra Libra", &texto, false);
     }
 }
 
