@@ -1,0 +1,808 @@
+﻿//! Daemon residente: hilo de mensajes con el gancho `WH_MOUSE_LL` y los
+//! atajos globales. El callback del gancho SOLO clasifica el clic
+//! (WindowFromPoint + clases) y entrega (x, y, HWNDs) por un canal `mpsc`:
+//! ni I/O, ni extracción, ni esperas dentro — vuelve en microsegundos, así
+//! Windows ya no tiene motivo para desinstalar el gancho en silencio (el
+//! parche Python de reinstalar cada 60 s desaparece; queda reinstalación
+//! solo tras reanudar de suspensión y a petición desde la bandeja).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::{Mutex, OnceLock};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DefWindowProcW, DestroyWindow, GetAncestor, GetClassNameW, GetCursorPos,
+    GetMessageW, PostQuitMessage, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+    DispatchMessageW, PostMessageW, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, HHOOK, MSG,
+    WINDOW_STYLE, WNDCLASSW, WM_DESTROY, WM_HOTKEY, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_TIMER, WM_USER, WH_MOUSE_LL,
+};
+use windows::core::{PCWSTR, w};
+
+pub const WM_TRAYICON: u32 = crate::bandeja::WM_TRAYICON;
+
+const CLASE_DAEMON: &str = "SumatraLibraDaemon";
+const HOTKEY_COPIAR: i32 = 1;
+const HOTKEY_INDICE: i32 = 2;
+const HOTKEY_TEMA: i32 = 3;
+const VK_C: u32 = 0x43;
+const VK_T: u32 = 0x54;
+const VK_D: u32 = 0x44;
+
+#[derive(Debug)]
+pub enum Tarea {
+    /// `gen`: número de clic aceptado; `desde`: GetTickCount64 al aceptarlo.
+    Anticlick { x: i32, y: i32, arbol: usize, raiz: usize, gen: u64, desde: u64 },
+    CopiarIndice,
+}
+
+static TX_TAREAS: OnceLock<SyncSender<Tarea>> = OnceLock::new();
+
+struct HookSeguro(HHOOK);
+// SAFETY: el HHOOK se instala/desinstala siempre con este Mutex tomado.
+unsafe impl Send for HookSeguro {}
+unsafe impl Sync for HookSeguro {}
+
+static HOOK: Mutex<Option<HookSeguro>> = Mutex::new(None);
+static TRAGAR_SUBIDA: AtomicBool = AtomicBool::new(false);
+static MENU_ABIERTO: AtomicBool = AtomicBool::new(false);
+/// Cuándo (GetTickCount64, ms) se marcó el menú abierto: si la marca supera
+/// `MENU_CADUCA_MS` sin que nadie la limpie, se da por perdida (trabajador
+/// caído, mensaje no entregado) y el clic derecho vuelve a funcionar.
+static MENU_DESDE: AtomicU64 = AtomicU64::new(0);
+const MENU_CADUCA_MS: u64 = 20_000;
+/// Número del último clic aceptado por el gancho. Solo quien lleva el número
+/// vigente puede liberar `MENU_ABIERTO`: así un menú viejo que se cierra (o
+/// una tarea vieja que falla) no desbloquea el de un clic más reciente.
+static GENERACION: AtomicU64 = AtomicU64::new(0);
+/// Serializa los cambios de tema (escriben el archivo de ajustes de Sumatra).
+static TEMA_EN_CURSO: Mutex<()> = Mutex::new(());
+/// Pausa pedida desde la bandeja: el gancho deja pasar todo.
+static PAUSADO: AtomicBool = AtomicBool::new(false);
+/// Temporizador de mantenimiento: reinstala el gancho cada minuto. Windows
+/// retira en silencio un WH_MOUSE_LL si una vez tarda demasiado (p. ej. con el
+/// equipo muy cargado) y no avisa; reinstalarlo es barato e idempotente.
+const TIMER_GANCHO: usize = 7;
+const TIMER_GANCHO_MS: u32 = 60_000;
+static WM_TASKBAR_CREADA: AtomicU32 = AtomicU32::new(0);
+
+fn ahora_ms() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+fn liberar_menu(gen: u64) {
+    if GENERACION.load(Ordering::Relaxed) == gen {
+        MENU_ABIERTO.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Pausa o reinicio desde la bandeja: nada pendiente debe sobrevivir.
+fn limpiar_menu_pendiente() {
+    MENU_ABIERTO.store(false, Ordering::Relaxed);
+    TRAGAR_SUBIDA.store(false, Ordering::Relaxed);
+    PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
+/// Trabajo de disco (tema, verificar) fuera del hilo del gancho: si este hilo
+/// se bloquea, Windows puede retirar el WH_MOUSE_LL en silencio.
+fn en_segundo_plano(f: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+            avisar_error("Algo falló en segundo plano (error interno, detalle en el log).".into());
+        }
+    });
+}
+
+fn menu_ocupado() -> bool {
+    if !MENU_ABIERTO.load(Ordering::Relaxed) {
+        return false;
+    }
+    if ahora_ms().saturating_sub(MENU_DESDE.load(Ordering::Relaxed)) > MENU_CADUCA_MS {
+        MENU_ABIERTO.store(false, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+/// Petición de menú al hilo del bucle de mensajes: `TrackPopupMenu` se muestra
+/// desde ese hilo (con su cola compartida por AttachThreadInput), igual que
+/// en el kit Python; desde el trabajador el teclado no llegaba al menú.
+const WM_SHOW_MENU: u32 = WM_USER + 77;
+static DAEMON_HWND: AtomicUsize = AtomicUsize::new(0);
+
+struct PendingMenu {
+    x: i32,
+    y: i32,
+    ruta: PathBuf,
+    entradas: Vec<crate::extractores::Entrada>,
+    indice: usize,
+    gen: u64,
+}
+
+static PENDING_MENU: Mutex<Option<PendingMenu>> = Mutex::new(None);
+
+#[repr(C)]
+struct MsllHookStruct {
+    pt: POINT,
+    mouse_data: u32,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
+fn clase_es(hwnd: HWND, esperada: &str) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == esperada
+}
+
+unsafe extern "system" fn proc_hook(codigo: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Camino caliente: solo memoria y dos consultas de clase. Nada de I/O.
+    if codigo == 0 {
+        if wparam.0 == WM_RBUTTONDOWN as usize && !PAUSADO.load(Ordering::Relaxed) {
+            let info = unsafe { &*(lparam.0 as *const MsllHookStruct) };
+            let (x, y) = (info.pt.x, info.pt.y);
+            let arbol = unsafe { WindowFromPoint(POINT { x, y }) };
+            if !arbol.is_invalid() && clase_es(arbol, "SysTreeView32") {
+                let raiz = unsafe { GetAncestor(arbol, GA_ROOT) };
+                if !raiz.is_invalid() && clase_es(raiz, "SUMATRA_PDF_FRAME") {
+                    if menu_ocupado() {
+                        // Ya hay un menú en camino: tragar también este clic
+                        // para que no asome el menú nativo de Sumatra encima.
+                        TRAGAR_SUBIDA.store(true, Ordering::Relaxed);
+                        return LRESULT(1);
+                    }
+                    let gen = GENERACION.load(Ordering::Relaxed) + 1;
+                    let desde = ahora_ms();
+                    let enviado = TX_TAREAS.get().is_some_and(|tx| {
+                        tx.try_send(Tarea::Anticlick {
+                            x,
+                            y,
+                            arbol: arbol.0 as usize,
+                            raiz: raiz.0 as usize,
+                            gen,
+                            desde,
+                        })
+                        .is_ok()
+                    });
+                    // Solo se marca y se traga si la tarea llegó al trabajador;
+                    // si no (cola llena, trabajador caído) el clic pasa a Sumatra
+                    // en vez de dejar el menú bloqueado para siempre.
+                    if enviado {
+                        GENERACION.store(gen, Ordering::Relaxed);
+                        MENU_DESDE.store(desde, Ordering::Relaxed);
+                        MENU_ABIERTO.store(true, Ordering::Relaxed);
+                        TRAGAR_SUBIDA.store(true, Ordering::Relaxed);
+                        return LRESULT(1); // nuestro: que no salga el menú de Sumatra
+                    }
+                }
+            }
+        } else if wparam.0 == WM_RBUTTONUP as usize && TRAGAR_SUBIDA.swap(false, Ordering::Relaxed) {
+            return LRESULT(1);
+        }
+    }
+    unsafe { CallNextHookEx(None, codigo, wparam, lparam) }
+}
+
+fn modulo_actual() -> windows::Win32::Foundation::HINSTANCE {
+    let m = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) };
+    windows::Win32::Foundation::HINSTANCE(m.map(|h| h.0).unwrap_or(std::ptr::null_mut()))
+}
+
+fn instalar_hook() -> bool {
+    let hmod = modulo_actual();
+    match unsafe {
+        SetWindowsHookExW(WH_MOUSE_LL, Some(proc_hook), Some(hmod), 0)
+    } {
+        Ok(nuevo) => {
+            let mut guard = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(viejo) = guard.replace(HookSeguro(nuevo)) {
+                unsafe {
+                    let _ = UnhookWindowsHookEx(viejo.0);
+                }
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn desinstalar_hook() {
+    let mut guard = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(h) = guard.take() {
+        unsafe {
+            let _ = UnhookWindowsHookEx(h.0);
+        }
+    }
+}
+
+/// Mutex de instancia única del daemon. None si ya hay otro corriendo.
+fn mutex_daemon() -> Option<HANDLE> {
+    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::System::Threading::CreateMutexW;
+    match unsafe { CreateMutexW(None, false, w!("Local\\SumatraLibraDaemonMutex")) } {
+        Ok(mango) => {
+            if unsafe { GetLastError() }.0 == 183 {
+                unsafe {
+                    let _ = CloseHandle(mango);
+                }
+                None
+            } else {
+                Some(mango)
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+use windows::Win32::Foundation::CloseHandle;
+
+/// ¿Hay un daemon vivo (mutex presente)?
+pub fn daemon_vivo() -> bool {
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
+    match unsafe {
+        OpenMutexW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), // SYNCHRONIZE
+            false,
+            w!("Local\\SumatraLibraDaemonMutex"),
+        )
+    } {
+        Ok(mango) => {
+            unsafe {
+                let _ = CloseHandle(mango);
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Si no hay daemon, lo arranca (sin ventana de consola).
+pub fn asegurar_daemon() {
+    if daemon_vivo() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        spawn_sin_consola(&exe, &["daemon"]);
+    }
+}
+
+fn spawn_sin_consola(exe: &PathBuf, args: &[&str]) {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let _ = cmd.spawn();
+}
+
+fn ajustes_instalado() -> PathBuf {
+    crate::entorno::sumatra_ajustes(crate::entorno::sumatra_instalado().as_deref())
+}
+
+fn avisar_ok(texto: String) {
+    crate::registro::registrar(&texto);
+    crate::bandeja::aviso("Sumatra Libra", &texto, false);
+}
+
+fn avisar_error(texto: String) {
+    crate::registro::registrar(&format!("error: {texto}"));
+    crate::bandeja::aviso("Sumatra Libra", &texto, true);
+}
+
+unsafe extern "system" fn proc_daemon(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
+    match msg {
+        WM_HOTKEY => {
+            match wparam.0 as i32 {
+                HOTKEY_COPIAR => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        spawn_sin_consola(&exe, &["copiar-capitulo"]);
+                    }
+                }
+                HOTKEY_INDICE => {
+                    if let Some(tx) = TX_TAREAS.get() {
+                        let _ = tx.try_send(Tarea::CopiarIndice);
+                    }
+                }
+                HOTKEY_TEMA => en_segundo_plano(|| {
+                    let _turno = TEMA_EN_CURSO.lock().unwrap_or_else(|e| e.into_inner());
+                    let ruta = ajustes_instalado();
+                    match crate::temas::ciclar_en(&ruta, &crate::temas::OpcionesTema::default()) {
+                        Ok(kind) => avisar_ok(format!("Tema Sumatra Libra: {}", kind.descripcion())),
+                        Err(e) => avisar_error(e),
+                    }
+                }),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        x if x == WM_TRAYICON => {
+            let msg_raton = lparam.0 as u32 & 0xFFFF;
+            if msg_raton == WM_RBUTTONUP || msg_raton == 0x007B {
+                let mut punto = POINT { x: 0, y: 0 };
+                unsafe {
+                    let _ = GetCursorPos(&mut punto);
+                }
+                if let Some(comando) = crate::bandeja::mostrar_menu(hwnd, punto.x, punto.y) {
+                    manejar_comando_bandeja(hwnd, comando);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_GANCHO => {
+            if !crate::bandeja::instalada() && crate::bandeja::instalar(hwnd).is_ok() {
+                crate::registro::registrar("bandeja: icono repuesto (mantenimiento)");
+                if PAUSADO.load(Ordering::Relaxed) {
+                    crate::bandeja::cambiar_paleta(crate::icono::Paleta::Atenuado);
+                }
+            }
+            if !PAUSADO.load(Ordering::Relaxed) && !instalar_hook() {
+                crate::registro::registrar("error: no pude reinstalar el gancho (mantenimiento)");
+                crate::bandeja::cambiar_paleta(crate::icono::Paleta::Error);
+            }
+            LRESULT(0)
+        }
+        x if x != 0 && x == WM_TASKBAR_CREADA.load(Ordering::Relaxed) => {
+            // Explorer se reinició: la bandeja perdió nuestro icono.
+            crate::bandeja::quitar();
+            let _ = crate::bandeja::instalar(hwnd);
+            if PAUSADO.load(Ordering::Relaxed) {
+                crate::bandeja::cambiar_paleta(crate::icono::Paleta::Atenuado);
+            }
+            crate::registro::registrar("bandeja: icono repuesto tras reiniciarse Explorer");
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            // PBT_APMRESUMEAUTOMATIC (0x12): tras suspensión/hibernación el
+            // gancho puede haberse perdido; solo entonces se reinstala.
+            if wparam.0 == 0x12 && !PAUSADO.load(Ordering::Relaxed) {
+                if instalar_hook() {
+                    crate::registro::registrar("gancho reinstalado tras reanudar");
+                }
+            }
+            LRESULT(1)
+        }
+        x if x == WM_SHOW_MENU => {
+            // Menú contextual en el hilo del bucle (el del mensaje): aquí el
+            // teclado llega al TrackPopupMenu como en el kit Python.
+            let pendiente = PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(p) = pendiente {
+                let gen = p.gen;
+                let titulo = p.entradas[p.indice].titulo.clone();
+                // En pausa (pedida mientras se leía el libro) el menú ya no sale.
+                let eleccion = if PAUSADO.load(Ordering::Relaxed) {
+                    Ok(None)
+                } else {
+                    crate::arbol_sumatra::mostrar_menu(p.x, p.y, &titulo)
+                };
+                match eleccion {
+                    Ok(Some(opcion)) => {
+                        std::thread::spawn(move || {
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ejecutar_opcion_menu(p, opcion))).is_err() {
+                                avisar_error("Algo falló copiando ese capítulo (error interno, detalle en el log).".into());
+                            }
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => avisar_error(e),
+                }
+                liberar_menu(gen);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe {
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_COPIAR);
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_INDICE);
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TEMA);
+            }
+            crate::bandeja::quitar();
+            desinstalar_hook();
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn manejar_comando_bandeja(hwnd: HWND, comando: crate::bandeja::ComandoBandeja) {
+    use crate::bandeja::ComandoBandeja as C;
+    match comando {
+        C::Abrir => {
+            if let Ok(exe) = std::env::current_exe() {
+                spawn_sin_consola(&exe, &["lanzar"]);
+            }
+        }
+        C::Recientes => {
+            if let Ok(exe) = std::env::current_exe() {
+                spawn_sin_consola(&exe, &["recientes"]);
+            }
+        }
+        C::Tema(kind) => en_segundo_plano(move || {
+            let _turno = TEMA_EN_CURSO.lock().unwrap_or_else(|e| e.into_inner());
+            let ruta = ajustes_instalado();
+            match crate::temas::aplicar_en(&ruta, kind, &crate::temas::OpcionesTema::default()) {
+                Ok(_) => avisar_ok(format!("Tema Sumatra Libra: {}", kind.descripcion())),
+                Err(e) => avisar_error(e),
+            }
+        }),
+        C::Pausar => {
+            let pausar = !PAUSADO.load(Ordering::Relaxed);
+            PAUSADO.store(pausar, Ordering::Relaxed);
+            limpiar_menu_pendiente();
+            crate::bandeja::marcar_pausa(pausar);
+            if pausar {
+                desinstalar_hook();
+                crate::bandeja::cambiar_paleta(crate::icono::Paleta::Atenuado);
+                avisar_ok("Clic derecho en pausa: Sumatra usa su menú normal".to_string());
+            } else {
+                let ok = instalar_hook();
+                crate::bandeja::cambiar_paleta(if ok { crate::icono::Paleta::Verde } else { crate::icono::Paleta::Error });
+                avisar_ok("Clic derecho en el índice activo otra vez".to_string());
+            }
+        }
+        C::ReiniciarGancho => {
+            PAUSADO.store(false, Ordering::Relaxed);
+            limpiar_menu_pendiente();
+            crate::bandeja::marcar_pausa(false);
+            if instalar_hook() {
+                crate::bandeja::cambiar_paleta(crate::icono::Paleta::Verde);
+                avisar_ok("Gancho del índice reinstalado".to_string());
+            } else {
+                avisar_error("No pude reinstalar el gancho del índice".to_string());
+            }
+        }
+        C::Verificar => en_segundo_plano(|| {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let chequeos = crate::instalador::verificar_real(&exe);
+            let ok = chequeos.iter().filter(|c| c.ok).count();
+            for c in &chequeos {
+                crate::registro::registrar(&format!("verificar {} {} — {}", if c.ok { "OK" } else { "FALLO" }, c.nombre, c.detalle));
+            }
+            if ok == chequeos.len() {
+                avisar_ok(format!("Verificar: {ok}/{} OK", chequeos.len()));
+            } else {
+                avisar_error(format!("Verificar: {ok}/{} OK (detalle en el log)", chequeos.len()));
+            }
+        }),
+        C::AbrirLog => {
+            let log = crate::registro::ruta_log();
+            if let Some(padre) = log.parent() {
+                let _ = std::fs::create_dir_all(padre);
+            }
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(&log);
+            abrir_con_shellexecute(&log);
+        }
+        C::Salir => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+    }
+}
+
+fn abrir_con_shellexecute(ruta: &PathBuf) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+    let ruta_w: Vec<u16> = ruta.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(ruta_w.as_ptr()), None, None, SW_SHOW);
+    }
+}
+
+// ------------------------------------------------------------------ trabajador
+
+fn entregar(texto: String, ruta: &std::path::Path, titulo: &str) -> bool {
+    let limpio = crate::limpieza::limpiar_texto(&texto);
+    match crate::portapapeles::copiar(&limpio) {
+        Ok(()) => {
+            crate::registro::registrar(&format!("copiado «{titulo}» ({} car.) de {}", limpio.chars().count(), ruta.display()));
+            crate::bandeja::aviso(
+                "Sumatra Libra",
+                &format!("copiado «{titulo}» ({} car.)", limpio.chars().count()),
+                false,
+            );
+            true
+        }
+        Err(e) => {
+            avisar_error(format!("No se pudo copiar al portapapeles:\n{e}"));
+            false
+        }
+    }
+}
+
+fn tarea_anticlick(x: i32, y: i32, arbol_usize: usize, raiz_usize: usize, gen: u64) -> bool {
+    let raiz = crate::arbol_sumatra::hw(raiz_usize);
+    let Some(titulo_ventana) = crate::arbol_sumatra::titulo_de_ventana(raiz) else {
+        avisar_error("No he podido saber qué libro es este.\nAbre el libro en Sumatra y pulsa de nuevo.".into());
+        return false;
+    };
+    let Some(ruta) = crate::entorno::libro_abierto(Some(&titulo_ventana), None) else {
+        avisar_error("No he podido saber qué libro es este.\nAbre el libro en Sumatra y pulsa de nuevo.".into());
+        return false;
+    };
+    let entradas = match crate::extractores::entradas_de(&ruta) {
+        Ok(e) => e,
+        Err(e) => {
+            avisar_error(format!("No se pudo leer el índice de «{}»:\n{e}", ruta.display()));
+            return false;
+        }
+    };
+    let arbol = crate::arbol_sumatra::hw(arbol_usize);
+    let fila = match crate::arbol_sumatra::ArbolRemoto::new(arbol) {
+        Ok(remoto) => {
+            let f = remoto.fila_en(x, y);
+            drop(remoto);
+            f
+        }
+        Err(e) => {
+            avisar_error(e);
+            return false;
+        }
+    };
+    let (texto_fila, posicion, total) = match fila {
+        Ok(Some(f)) => f,
+        Ok(None) => return false, // clic en un hueco del lateral: nada que copiar
+        Err(e) => {
+            avisar_error(e);
+            return false;
+        }
+    };
+    crate::registro::registrar(&format!("fila «{texto_fila}» posición {posicion}/{total}"));
+    let titulos: Vec<String> = entradas.iter().map(|e| e.titulo.clone()).collect();
+    let Some(indice) = crate::arbol_sumatra::emparejar_fila(&texto_fila, posicion, total, &titulos) else {
+        if crate::limpieza::normalizar(&texto_fila)
+            == crate::limpieza::normalizar(&ruta.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
+        {
+            avisar_error("Esa fila es el libro entero.\nPulsa con el botón derecho sobre un capítulo.".into());
+        } else {
+            avisar_error(format!("«{texto_fila}» no es una entrada del índice de este libro.\n(¿Tienes abierto Favoritos en vez del índice?)"));
+        }
+        return false;
+    };
+    // El menú lo muestra el hilo del bucle de mensajes (como en el kit
+    // Python): el trabajador deja los datos y pide la ventana por mensaje.
+    // Devuelve true si el menú quedó pendiente en el bucle.
+    {
+        let mut pendiente = PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner());
+        *pendiente = Some(PendingMenu { x, y, ruta: ruta.clone(), entradas: entradas.clone(), indice, gen });
+    }
+    // La caducidad cuenta desde que el menú se pide, no desde el clic: un
+    // libro lento no debe hacer que un segundo clic pise a este.
+    if GENERACION.load(Ordering::Relaxed) == gen {
+        MENU_DESDE.store(ahora_ms(), Ordering::Relaxed);
+    }
+    let destino = DAEMON_HWND.load(Ordering::Relaxed);
+    if destino == 0 {
+        avisar_error("No pude abrir el menú contextual".into());
+        return false;
+    }
+    match unsafe { PostMessageW(Some(crate::arbol_sumatra::hw(destino)), WM_SHOW_MENU, WPARAM(0), LPARAM(0)) } {
+        Ok(()) => true,
+        Err(_) => {
+            avisar_error("No pude abrir el menú contextual".into());
+            false
+        }
+    }
+}
+
+/// Ejecuta la opción elegida en el menú (hilo aparte, ya con el menú cerrado).
+fn ejecutar_opcion_menu(pendiente: PendingMenu, opcion: crate::arbol_sumatra::OpcionMenu) {
+    let ruta = pendiente.ruta;
+    let entradas = pendiente.entradas;
+    let indice = pendiente.indice;
+    let opciones = crate::extractores::OpcionesExtraccion::default();
+    use crate::arbol_sumatra::OpcionMenu as O;
+    let titulo = entradas[indice].titulo.clone();
+    match opcion {
+        O::CopiarCapitulo | O::CopiarSoloSeccion => {
+            let incluir_hijos = opcion == O::CopiarCapitulo;
+            let resultado = if incluir_hijos {
+                crate::extractores::texto_capitulo(&ruta, &entradas, indice, &opciones)
+            } else {
+                crate::extractores::texto_seccion(&ruta, &entradas, indice, &opciones)
+            };
+            match resultado {
+                Ok(texto) if !texto.trim().is_empty() && texto.trim() != titulo.trim() => {
+                    entregar(texto, &ruta, &titulo);
+                }
+                Ok(_) => avisar_error(format!("«{titulo}» no trae texto legible.\nSu entrada del índice no apunta a contenido copiable.")),
+                Err(e) => avisar_error(format!("No se pudo leer el capítulo de «{}»:\n{e}", ruta.display())),
+            }
+        }
+        O::CopiarRangoPaginas => {
+            match crate::selector::pedir_texto("Copiar rango de páginas", "Páginas (ej. 12-30):") {
+                Some(rango_texto) => match parsear_rango(&rango_texto) {
+                    Some((ini, fin)) => {
+                        match crate::extractores::texto_rango_paginas(&ruta, ini, fin, &opciones) {
+                            Ok(texto) if !texto.trim().is_empty() => {
+                                entregar(texto, &ruta, &format!("páginas {ini}-{fin}"));
+                            }
+                            Ok(_) => avisar_error("Ese rango de páginas no trae texto legible.".into()),
+                            Err(e) => avisar_error(e),
+                        }
+                    }
+                    None => avisar_error("No entendí el rango: escribe algo como 12-30.".into()),
+                },
+                None => {}
+            }
+        }
+        O::CopiarIndiceCompleto => {
+            let texto = crate::extractores::a_texto(&entradas);
+            if texto.is_empty() {
+                avisar_error("Este libro no trae índice de capítulos.".into());
+            } else if let Err(e) = crate::portapapeles::copiar(&texto) {
+                avisar_error(format!("No se pudo copiar al portapapeles:\n{e}"));
+            } else {
+                let n = texto.lines().count();
+                avisar_ok(format!("Índice copiado: {n} entradas"));
+            }
+        }
+    }
+}
+
+/// «12-30», «12–30» o «12» → (ini, fin) 1-based.
+pub fn parsear_rango(texto: &str) -> Option<(u32, u32)> {
+    let limpio = texto.trim().replace('–', "-").replace('—', "-").replace(' ', "");
+    if limpio.is_empty() {
+        return None;
+    }
+    match limpio.split_once('-') {
+        Some((a, b)) => {
+            let ini: u32 = a.parse().ok()?;
+            let fin: u32 = b.parse().ok()?;
+            if ini == 0 || fin < ini {
+                None
+            } else {
+                Some((ini, fin))
+            }
+        }
+        None => {
+            let n: u32 = limpio.parse().ok()?;
+            if n == 0 { None } else { Some((n, n)) }
+        }
+    }
+}
+
+fn tarea_copiar_indice() {
+    let Some(ruta) = crate::win32_focus::libro_actual() else {
+        avisar_error("No he podido saber qué libro tienes abierto en Sumatra.\nAbre el libro y vuelve a pulsar Ctrl+Alt+T.".into());
+        return;
+    };
+    let entradas = match crate::extractores::entradas_de(&ruta) {
+        Ok(e) => e,
+        Err(e) => {
+            avisar_error(format!("No se pudo leer el índice de «{}»:\n{e}", ruta.display()));
+            return;
+        }
+    };
+    let texto = crate::extractores::a_texto(&entradas);
+    if texto.is_empty() {
+        avisar_error("Este libro no trae índice de capítulos.".into());
+        return;
+    }
+    match crate::portapapeles::copiar(&texto) {
+        Ok(()) => avisar_ok(format!("Índice copiado: {} entradas", texto.lines().count())),
+        Err(e) => avisar_error(format!("No se pudo copiar al portapapeles:\n{e}")),
+    }
+}
+
+fn bucle_trabajador(rx: Receiver<Tarea>) {
+    while let Ok(tarea) = rx.recv() {
+        // Un libro raro que haga entrar en pánico al extractor no debe matar
+        // el hilo: sin él, cada clic derecho posterior se perdería en silencio.
+        let resultado = std::panic::catch_unwind(|| match tarea {
+            Tarea::Anticlick { x, y, arbol, raiz, gen, desde } => {
+                // Un clic que esperó en la cola más de lo razonable, o que
+                // llegó con el clic derecho ya en pausa, se descarta: su menú
+                // saldría fuera de contexto, quizá con otro libro delante.
+                let vigente = !PAUSADO.load(Ordering::Relaxed)
+                    && ahora_ms().saturating_sub(desde) <= MENU_CADUCA_MS;
+                // Si el menú quedó pendiente, lo libera el hilo del bucle
+                // cuando el menú se cierra; si no hubo menú, se libera aquí.
+                if !vigente || !tarea_anticlick(x, y, arbol, raiz, gen) {
+                    liberar_menu(gen);
+                }
+            }
+            Tarea::CopiarIndice => tarea_copiar_indice(),
+        });
+        if resultado.is_err() {
+            MENU_ABIERTO.store(false, Ordering::Relaxed);
+            avisar_error("Algo falló leyendo ese libro (error interno, detalle en el log).".into());
+        }
+    }
+}
+
+// ------------------------------------------------------------------ bucle principal
+
+/// Ejecuta el daemon: devuelve el código de salida (0 = cerrado limpio,
+/// 1 = ya había otro daemon).
+pub fn daemon() -> i32 {
+    let Some(mango_mutex) = mutex_daemon() else {
+        crate::registro::registrar("daemon: ya hay otra instancia; salgo sin tocar nada");
+        return 1;
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Tarea>(64);
+    let _ = TX_TAREAS.set(tx);
+    std::thread::spawn(move || bucle_trabajador(rx));
+
+    // Ventana oculta dueña de hotkeys y de la bandeja.
+    let mut wc: WNDCLASSW = unsafe { std::mem::zeroed() };
+    wc.lpfnWndProc = Some(proc_daemon);
+    wc.hInstance = modulo_actual();
+    let clase_w: Vec<u16> = CLASE_DAEMON.encode_utf16().chain(std::iter::once(0)).collect();
+    let clase_w: &'static [u16] = Box::leak(clase_w.into_boxed_slice());
+    wc.lpszClassName = PCWSTR(clase_w.as_ptr());
+    unsafe {
+        RegisterClassW(&wc);
+    }
+    let hwnd = match unsafe {
+        windows::Win32::UI::WindowsAndMessaging::CreateWindowExW(
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+            PCWSTR(clase_w.as_ptr()),
+            w!("Sumatra Libra"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(modulo_actual()),
+            None,
+        )
+    } {
+        Ok(h) => h,
+        Err(e) => {
+            crate::registro::registrar(&format!("daemon: no pude crear la ventana oculta: {e}"));
+            unsafe {
+                let _ = CloseHandle(mango_mutex);
+            }
+            return 1;
+        }
+    };
+
+    DAEMON_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
+    let hook_foco = crate::win32_focus::instalar();
+    // En un hilo aparte: con Sumatra ocupado, WM_SETICON puede tardar
+    // segundos y este hilo es el que atiende al gancho del ratón.
+    std::thread::spawn(crate::win32_focus::aplicar_a_todas);
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, SetTimer};
+        WM_TASKBAR_CREADA.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        let _ = SetTimer(Some(hwnd), TIMER_GANCHO, TIMER_GANCHO_MS, None);
+    }
+    let gancho_ok = instalar_hook();
+    if !gancho_ok {
+        crate::registro::registrar("daemon: no pude vigilar el clic derecho en el índice");
+    }
+    let _ = crate::bandeja::instalar(hwnd);
+
+    use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, RegisterHotKey};
+    let modificadores = HOT_KEY_MODIFIERS(0x4003); // MOD_CONTROL|MOD_ALT|MOD_NOREPEAT
+    let mut fallo_hotkey: Option<&str> = None;
+    for (id, vk, nombre) in [(HOTKEY_COPIAR, VK_C, "Ctrl+Alt+C"), (HOTKEY_INDICE, VK_T, "Ctrl+Alt+T"), (HOTKEY_TEMA, VK_D, "Ctrl+Alt+D")] {
+        if unsafe { RegisterHotKey(Some(hwnd), id, modificadores, vk) }.is_err() {
+            fallo_hotkey = Some(nombre);
+        }
+    }
+    crate::registro::registrar(&format!(
+        "daemon en marcha (pid {}), gancho: {gancho_ok}",
+        std::process::id()
+    ));
+    if let Some(nombre) = fallo_hotkey {
+        crate::bandeja::aviso("Sumatra Libra", &format!("{nombre} ya lo usa otro programa"), true);
+    }
+
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    desinstalar_hook();
+    unsafe {
+        windows::Win32::UI::Accessibility::UnhookWinEvent(hook_foco);
+        let _ = CloseHandle(mango_mutex);
+    }
+    0
+}

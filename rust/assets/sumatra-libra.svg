@@ -1,0 +1,22 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Sumatra Libra">
+  <defs>
+    <linearGradient id="fondo" x1="0" y1="0" x2="0.3" y2="1">
+      <stop offset="0" stop-color="#1E7A4E"/>
+      <stop offset="1" stop-color="#0A3D27"/>
+    </linearGradient>
+  </defs>
+  <!-- Cuadrado verde bosque con esquinas redondeadas y filete interior -->
+  <rect x="10" y="10" width="236" height="236" rx="36" fill="url(#fondo)"/>
+  <rect x="22" y="22" width="212" height="212" rx="26" fill="none" stroke="#63C79A" stroke-width="2"/>
+  <!-- Sombra del glifo -->
+  <g stroke="#05231A" stroke-width="14" stroke-linecap="round" fill="none" transform="translate(2 3)">
+    <path d="M73 140 L93 116 A35 42 0 0 1 163 116 L183 140"/>
+    <path d="M73 140 H183 M74 160 H182"/>
+  </g>
+  <!-- Glifo de Libra â™Ž: arco sobre doble lÃ­nea, plateado -->
+  <g stroke="#EEF3EE" stroke-width="14" stroke-linecap="round" fill="none">
+    <path d="M73 140 L93 116 A35 42 0 0 1 163 116 L183 140"/>
+    <path d="M73 140 H183 M74 160 H182"/>
+  </g>
+</svg>
+

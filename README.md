@@ -16,7 +16,7 @@ Los colores salen del color de acento de Windows con el sistema de color de Mate
 - La página y el fondo son una sola superficie: no queda una hoja blanca flotando sobre gris.
 - Los EPUB se leen en Sitka Text, con interlineado de 1,6, párrafos separados y sin justificar. Los encabezados van en Segoe UI y las citas llevan una barra lateral.
 - Botón **Índice** (F12), historial con **Alt+H**, Lecturas recientes con **Alt+R**, y búsqueda de la palabra seleccionada en la RAE o en Wikipedia desde el menú contextual.
-- Deja **Lecturas recientes** en el menú Inicio de Windows.
+- Deja **Lecturas recientes** en el menú Inicio de Windows, con su propio ícono.
 - Antes de cambiar nada guarda un respaldo de tu configuración; `--deshacer` lo restaura.
 
 **Inicio con tapas enteras** (`inicio.py`)
@@ -30,6 +30,21 @@ Los colores salen del color de acento de Windows con el sistema de color de Mate
 - Busca por título o autor sin importar tildes ni mayúsculas, se maneja entera con el teclado y abre el libro en Sumatra donde lo dejaste.
 - Puedes quitar un libro de la lista (con Deshacer); si lo vuelves a leer, regresa solo.
 - Sigue el modo claro u oscuro de Windows, recuerda su tamaño y posición, y se actualiza sola cuando cierras un libro en Sumatra.
+
+**Sumatra Lectura, aparte del instalado** (`tema_sumatra.py -- --aparte`)
+
+- Una copia del Sumatra instalado, dentro de la carpeta del kit, con el tema en su propia configuración. Tu SumatraPDF de siempre queda como está.
+- Tiene su acceso en el menú Inicio con un ícono propio, un libro abierto en el color del tema, para no confundirla con SumatraPDF. El de Lecturas recientes es su pareja: una lista con tapas y avance.
+- Empieza con el historial y las tapas del Sumatra instalado; desde ahí cada uno guarda lo suyo. Lecturas recientes y Alt+R abren los libros en Sumatra Lectura.
+- Cuando actualizas Sumatra, el acceso pone al día la copia la próxima vez que la abres.
+
+**Copiar capítulo al portapapeles** (`copiar_indice.py`)
+
+- Con un libro abierto en Sumatra (EPUB, PDF, Markdown, texto o HTML), **clic derecho sobre un capítulo en el índice** copia su texto entero al portapapeles, listo para pegar en Obsidian o Word. Con **Ctrl+Alt+C** se abre el índice en una ventanita para buscarlo por nombre (sin tildes vale).
+- Elige un capítulo con secciones y las incluye; elige una sección y para antes del capítulo siguiente. En PDF empieza en el título, no en el borde de la página.
+- Con **Ctrl+Alt+T** copias solo la lista de títulos.
+- Detecta solo el libro que tienes en pantalla, aunque tengas varias ventanas de Sumatra abiertas, y funciona igual con la copia aparte y con el Sumatra instalado.
+- Un proceso en segundo plano arranca con Windows y escucha Ctrl+Alt+C; si algún día no responde, el acceso «Copiar capítulo» del escritorio lo abre a mano.
 
 | Noche | Inicio |
 |---|---|
@@ -64,16 +79,26 @@ calibre-debug -e inicio.py
 
 `calibre-debug` viene con calibre. Si no está en el PATH, usa la ruta completa: `"C:\Program Files\Calibre2\calibre-debug.exe"`.
 
+Si prefieres no tocar tu Sumatra, crea **Sumatra Lectura** en lugar del primer paso:
+
+```
+calibre-debug -e tema_sumatra.py -- --aparte
+calibre-debug -e inicio.py
+```
+
 Sumatra relee su configuración al instante, sin cerrarlo. Un libro que ya estaba abierto toma la tipografía nueva cuando lo vuelves a abrir.
+
+Las opciones van después de `--`, porque `calibre-debug` solo le pasa al script lo que sigue a esa marca: `calibre-debug -e tema_sumatra.py -- --oscuro`. Con otro Python no hace falta: `python tema_sumatra.py --oscuro`.
 
 | Opción de `tema_sumatra.py` | Qué hace |
 |---|---|
+| `--aparte` | crea o pone al día **Sumatra Lectura**, la copia aparte. Si ya existe, el tema se le aplica a ella aunque no pongas la opción, y el Sumatra instalado no se toca |
 | `--oscuro` | empieza en el esquema oscuro. Sin esta opción, la primera vez se usa el modo de Windows y después se respeta el que elijas con Noche |
-| `--deshacer` | restaura el último respaldo de la configuración y quita el acceso del menú Inicio |
+| `--deshacer` | restaura el último respaldo de la configuración y quita el acceso del menú Inicio. Si existe Sumatra Lectura, quita solo eso: su acceso y su carpeta, que queda en `respaldos\` con su historial |
 | `--detalle` | imprime cada par de contraste verificado |
 | `--forzar` | aplica el tema aunque Sumatra sea anterior a la 3.7 |
 
-**La ventana** se abre desde el menú Inicio de Windows (*Lecturas recientes*) o con **Alt+R** en Sumatra mientras tienes un libro abierto. En el Inicio de Sumatra, Alt+R no hace nada, porque Sumatra solo lanza programas externos sobre un documento. La primera vez la ventana lee todos tus libros, lo que puede tardar unos segundos si son muchos; después reindexa en unos 30 ms. Si mueves la carpeta del kit, vuelve a aplicar el tema para que el acceso y Alt+R apunten al lugar nuevo.
+**La ventana** se abre desde el menú Inicio de Windows (*Lecturas recientes*) o con **Alt+R** en Sumatra mientras tienes un libro abierto. En el Inicio de Sumatra, Alt+R no hace nada, porque Sumatra solo lanza programas externos sobre un documento. Si tienes Sumatra Lectura, la ventana abre los libros en ella. La primera vez la ventana lee todos tus libros, lo que puede tardar unos segundos si son muchos; después reindexa en unos 30 ms. Si mueves la carpeta del kit, vuelve a aplicar el tema para que los accesos y Alt+R apunten al lugar nuevo.
 
 | Tecla en la ventana | Qué hace |
 |---|---|
@@ -93,6 +118,7 @@ Sumatra relee su configuración al instante, sin cerrarlo. Un libro que ya estab
 - **Páginas que siguen al tema.** Sumatra 3.7 recolorea las páginas con `DocumentColorsFollowTheme = smart` solo si sus colores de página (`FixedPageUI`) quedan en negro sobre blanco de fábrica, y el tema los deja así. En ese modo se invierten el blanco y el negro pero no los demás colores, por eso los encabezados usan un tono intermedio que se lee en los dos esquemas como texto grande (3:1 o más). Los enlaces toman el color de enlace del tema.
 - **Avance.** En los PDF, Sumatra guarda la página y el total, así que el avance es exacto. En los EPUB, la 3.7 guarda una posición dentro de uno de los documentos del libro (`bm:3:…`); el índice pesa cada documento por su tamaño dentro del zip y estima el porcentaje y las páginas. Del visor de calibre se lee la última posición guardada.
 - **Rapidez.** Metadatos, tapa y estructura se calculan una vez por versión de cada archivo y se guardan en `lecturas\lecturas.json`. La ventana aparece en menos de un segundo, y el indicador de carga solo se muestra si algo tarda más de 300 ms.
+- **Una copia, no un perfil.** Sumatra reconoce sus ventanas por la ruta del ejecutable. Dos perfiles del mismo programa (`-appdata`) se mezclan: un libro enviado a uno se abre en la ventana del otro. Por eso Sumatra Lectura es una copia del ejecutable en modo portátil, con su configuración al lado, y abre sus libros en su propia ventana. Al crearla, su configuración conserva la hora de la original: el índice fecha cada cambio de página con esa hora, y así lo que leíste antes no aparece como leído hoy.
 
 ## Accesibilidad y uso
 
@@ -126,13 +152,13 @@ calibre-debug -e pruebas\pruebas.py
 calibre-debug -e pruebas\demo.py
 ```
 
-`pruebas.py` corre 16 pruebas en una carpeta temporal, sin tocar tu configuración. calibre ejecuta Python con `-OO`, que elimina las sentencias `assert`, por eso las pruebas comprueban con `comprobar()`. `demo.py` regenera las capturas de la ventana con obras de dominio público.
+`pruebas.py` corre 20 pruebas en una carpeta temporal, sin tocar tu configuración. Las de PDF usan un Python del sistema con PyMuPDF (`pruebas/pdf_copiar_indice.py`), porque el de calibre no lo incluye; si no hay ninguno, la prueba falla avisando en vez de dar un falso «ok». calibre ejecuta Python con `-OO`, que elimina las sentencias `assert`, por eso las pruebas comprueban con `comprobar()`. `demo.py` regenera las capturas de la ventana con obras de dominio público.
 
 ## Variables de entorno
 
 | Variable | Para qué |
 |---|---|
-| `SUMATRA_EXE` | ruta de `SumatraPDF.exe`, si no se encuentra sola |
+| `SUMATRA_EXE` | ruta del `SumatraPDF.exe` instalado, si no se encuentra solo |
 | `SUMATRA_AJUSTES` | ruta de `SumatraPDF-settings.txt` |
 | `CALIBRE_CONFIG` | carpeta de configuración de calibre |
 | `CALIBRE_BIN` | carpeta con `pdfinfo.exe` y `pdftoppm.exe` |
@@ -142,7 +168,7 @@ calibre-debug -e pruebas\demo.py
 
 ## Privacidad
 
-Nada sale de tu equipo. El índice, las tapas, el tamaño de la ventana y los respaldos se guardan dentro de esta carpeta (`lecturas\` y `respaldos\`), y `.gitignore` los deja fuera del repositorio. Las únicas conexiones son las que haces tú al buscar una palabra en la RAE o en Wikipedia.
+Nada sale de tu equipo. El índice, las tapas, el tamaño de la ventana, los íconos y los respaldos se guardan dentro de esta carpeta (`lecturas\`, `iconos\` y `respaldos\`), igual que Sumatra Lectura con su configuración e historial (`sumatra\`), y `.gitignore` los deja fuera del repositorio. Las únicas conexiones son las que haces tú al buscar una palabra en la RAE o en Wikipedia.
 
 ## Licencia
 

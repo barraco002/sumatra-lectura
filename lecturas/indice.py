@@ -6,7 +6,7 @@ Guarda el resultado en lecturas.json, junto a este archivo.
 Se ejecuta dentro de calibre-debug para aprovechar sus lectores de metadatos.
 Lo costoso (metadatos, portada, estructura del EPUB) se calcula una sola vez por versión de cada archivo.
 """
-import hashlib, html, json, os, re, sqlite3, subprocess, sys, tempfile, unicodedata, zipfile
+import hashlib, html, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, unicodedata, zipfile
 from datetime import datetime, timezone
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -58,7 +58,7 @@ def sin_tildes(texto):
 def leer_sumatra():
     """Archivos del historial de Sumatra, del más reciente al más antiguo, y la fecha de sus ajustes."""
     try:
-        texto = open(SUMATRA_AJUSTES, encoding='utf-8-sig').read().replace('\r\n', '\n')
+        texto = entorno.leer_ajustes(SUMATRA_AJUSTES)
     except OSError:
         return [], None
     bloque = re.search(r'^FileStates \[\n(.*?)^\]', texto, re.M | re.S)
@@ -144,14 +144,34 @@ def _desde_nombre(ruta):
     return titulo.strip() or base, [autor] if autor else []
 
 
+def _ruta_corta(ruta):
+    """El nombre 8.3 de Windows (ASCII) si el disco los tiene; si no, None."""
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(ruta, buf, len(buf))
+        return buf.value if 0 < n < len(buf) and buf.value.isascii() else None
+    except Exception:
+        return None
+
+
 def _pdf_temporal(ruta):
-    """Las herramientas de poppler no aceptan rutas con tildes: les paso una copia con nombre simple."""
+    """Las herramientas de poppler no aceptan rutas con tildes: les paso el nombre corto 8.3 o, si el disco no
+    los tiene, una copia con nombre simple (por bloques: un PDF de cientos de MB no pasa entero por memoria)."""
     if ruta.isascii():
         return ruta, None
-    carpeta = tempfile.mkdtemp(prefix='lecturas-')
+    corta = _ruta_corta(ruta)
+    if corta:
+        return corta, None
+    base = tempfile.gettempdir()
+    carpeta = tempfile.mkdtemp(prefix='lecturas-', dir=base if base.isascii() else DATOS_DIR)
     copia = os.path.join(carpeta, 'libro.pdf')
-    with open(ruta, 'rb') as a, open(copia, 'wb') as b:
-        b.write(a.read())
+    try:
+        with open(ruta, 'rb') as a, open(copia, 'wb') as b:
+            shutil.copyfileobj(a, b, 1 << 20)
+    except BaseException:
+        _limpiar(carpeta)  # sin dejar en %TEMP% una copia a medias por cada reintento
+        raise
     return copia, carpeta
 
 
@@ -182,15 +202,16 @@ def paginas_pdf(ruta):
 
 def portada_pdf(ruta):
     origen, temporal = _pdf_temporal(ruta)
-    salida = os.path.join(tempfile.gettempdir(), 'lecturas-portada')
+    # Carpeta propia por llamada: la ventana e inicio.py pueden indexar a la vez y no deben cruzarse portadas.
+    carpeta = tempfile.mkdtemp(prefix='lecturas-portada-')
+    salida = os.path.join(carpeta, 'portada')
     try:
-        _poppler('pdftoppm.exe', '-f', '1', '-l', '1', '-singlefile', '-scale-to', '560', '-jpeg', origen, salida)
-        if os.path.exists(salida + '.jpg'):
+        r = _poppler('pdftoppm.exe', '-f', '1', '-l', '1', '-singlefile', '-scale-to', '560', '-jpeg', origen, salida)
+        if r.returncode == 0 and os.path.exists(salida + '.jpg'):
             with open(salida + '.jpg', 'rb') as f:
                 return f.read()
     finally:
-        if os.path.exists(salida + '.jpg'):
-            os.remove(salida + '.jpg')
+        _limpiar(carpeta)
         _limpiar(temporal)
     return None
 
@@ -336,10 +357,16 @@ def cargar():
 
 
 def guardar(datos):
-    temporal = DATOS + '.tmp'
-    with open(temporal, 'w', encoding='utf-8') as f:
-        json.dump(datos, f, ensure_ascii=False, indent=1)
-    os.replace(temporal, DATOS)
+    # Temporal único por llamada (no por proceso): la ventana guarda desde su hilo indexador y desde la
+    # interfaz, e inicio.py puede coincidir con ambos.
+    fd, temporal = tempfile.mkstemp(prefix='lecturas-', suffix='.tmp', dir=os.path.dirname(DATOS))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(datos, f, ensure_ascii=False, indent=1)
+        os.replace(temporal, DATOS)
+    finally:
+        if os.path.exists(temporal):
+            os.unlink(temporal)
 
 
 def _registro(libros, ruta):
@@ -437,11 +464,28 @@ def actualizar():
             rec.setdefault('titulo', rec.get('titulo_calibre') or _desde_nombre(rec['ruta'])[0])
             rec.setdefault('autores', rec.get('autores_calibre') or _desde_nombre(rec['ruta'])[1])
         else:
-            _refrescar_archivo(rec)
-            pesos = rec.get('pesos')
-            rec['progreso_bm'] = progreso_bm(pesos, rec.get('pos_sumatra')) if rec.get('pagina') is None else None
-            rec['progreso_calibre'] = progreso_cfi(pesos, rec.get('cfi_calibre'))
-        _calcular(rec)
+            antes = dict(rec)
+            try:
+                _refrescar_archivo(rec)
+                pesos = rec.get('pesos')
+                rec['progreso_bm'] = progreso_bm(pesos, rec.get('pos_sumatra')) if rec.get('pagina') is None else None
+                rec['progreso_calibre'] = progreso_cfi(pesos, rec.get('cfi_calibre'))
+            except Exception as e:
+                # Un libro bloqueado (calibre editando su metadata.opf) o ilegible no congela la lista entera:
+                # se queda con lo que ya sabíamos y se reintenta en la próxima actualización.
+                # Se vuelve a lo de antes: con la huella a medio actualizar, la próxima pasada creería que
+                # el libro ya está al día y no reintentaría.
+                rec.clear()
+                rec.update(antes)
+                rec['error'] = f'{type(e).__name__}: {e}'[:200]
+                rec.setdefault('titulo', rec.get('titulo_calibre') or _desde_nombre(rec['ruta'])[0])
+                rec.setdefault('autores', rec.get('autores_calibre') or _desde_nombre(rec['ruta'])[1])
+            else:
+                rec.pop('error', None)
+        try:
+            _calcular(rec)
+        except Exception as e:
+            rec['error'] = f'{type(e).__name__}: {e}'[:200]
 
     datos['actualizado'] = ahora()
     guardar(datos)

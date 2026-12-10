@@ -444,7 +444,8 @@ class Ventana(QWidget):
         self.datos = indice.cargar()
         self.quitados = []
         self.setWindowTitle('Lecturas recientes')
-        self.setWindowIcon(QFileIconProvider().icon(QFileInfo(indice.SUMATRA_EXE)))
+        propio = os.path.join(os.path.dirname(AQUI), 'iconos', 'lecturas-recientes.ico')  # lo hace tema_sumatra.py
+        self.setWindowIcon(QIcon(propio) if os.path.isfile(propio) else QFileIconProvider().icon(QFileInfo(indice.SUMATRA_EXE)))
         self.setMinimumSize(640, 480)
         self.setObjectName('raiz')
 
@@ -513,7 +514,8 @@ class Ventana(QWidget):
         self.indexador = Indexador()
         self.indexador.listo.connect(self.al_indexar)
         self.indexador.fallo.connect(lambda e: (self.carga.correr(False),
-                                                self.aviso.mostrar('No pude actualizar la lista. Muestro la última guardada.')))
+                                                self.aviso.mostrar('No pude actualizar la lista. Muestro la última guardada.'),
+                                                self._reindexar_si_pendiente()))
         # Sumatra guarda su historial al cerrar un libro: si cambia, la lista se actualiza sola.
         self.vigia = QFileSystemWatcher([p for p in (indice.SUMATRA_AJUSTES,) if os.path.exists(p)], self)
         self.vigia.fileChanged.connect(self.ajustes_cambiaron)
@@ -578,6 +580,7 @@ class Ventana(QWidget):
     def al_indexar(self, datos):
         self.carga.correr(False)
         self.mostrar(datos)
+        self._reindexar_si_pendiente()
         if os.environ.get('LECTURAS_TIEMPOS'):
             print(f'índice listo: {(time.perf_counter() - T0) * 1000:.0f} ms desde el arranque', file=sys.stderr)
 
@@ -587,9 +590,17 @@ class Ventana(QWidget):
         self.pausa.start()  # espera a que termine de escribirlo
 
     def reindexar(self):
-        if not self.indexador.isRunning():
-            self.indexador.start()
-            QTimer.singleShot(300, lambda: self.carga.correr(True) if self.indexador.isRunning() else None)
+        if self.indexador.isRunning():
+            # Sumatra guardó mientras se indexaba: se repite al terminar, o la lista quedaría con la foto vieja.
+            self.pendiente = True
+            return
+        self.pendiente = False
+        self.indexador.start()
+        QTimer.singleShot(300, lambda: self.carga.correr(True) if self.indexador.isRunning() else None)
+
+    def _reindexar_si_pendiente(self):
+        if getattr(self, 'pendiente', False):
+            QTimer.singleShot(0, self.reindexar)
 
     def actualizar_vacio(self):
         hay = self.filtro.rowCount() > 0
@@ -618,7 +629,10 @@ class Ventana(QWidget):
         args = [indice.SUMATRA_EXE, '-reuse-instance', rec['ruta']]
         if 'sumatra' not in rec.get('fuentes', []) and rec.get('progreso') and rec.get('paginas'):
             args[1:1] = ['-page', str(max(1, round(rec['progreso'] * rec['paginas'])))]  # cerca de donde quedó en calibre
-        subprocess.Popen(args)
+        try:
+            subprocess.Popen(args)
+        except OSError:
+            self.aviso.mostrar('No encuentro SumatraPDF. Vuelve a ejecutar tema_sumatra.py para repararlo.')
 
     def actual(self):
         return self.lista.currentIndex().data(ROL)
@@ -648,16 +662,34 @@ class Ventana(QWidget):
 
     def carpeta(self, rec):
         if rec and not rec.get('falta'):
-            subprocess.Popen(['explorer', '/select,', rec['ruta']])
+            try:
+                subprocess.Popen(['explorer', '/select,', rec['ruta']])
+            except OSError:
+                self.aviso.mostrar('No pude abrir el Explorador de Windows.')
+
+    def _guardar(self):
+        try:
+            indice.guardar(self.datos)
+            return True
+        except OSError:
+            self.aviso.mostrar('No pude guardar el cambio en lecturas.json (¿carpeta de solo lectura?).')
+            return False
 
     def quitar(self, rec):
         if not rec:
             return
-        self.quitados = [r for r in self.datos['libros'].values()
-                         if indice.sin_tildes(r.get('titulo')) == indice.sin_tildes(rec.get('titulo'))]
+        # La misma clave que agrupa las filas en indice.visibles (título + primer autor): dos libros homónimos
+        # de autores distintos ya no desaparecen juntos.
+        def clave(r):
+            return indice.sin_tildes(r.get('titulo')), indice.sin_tildes((r.get('autores') or [''])[0])
+        self.quitados = [r for r in self.datos['libros'].values() if clave(r) == clave(rec)]
         for r in self.quitados:
             r['oculto'] = True
-        indice.guardar(self.datos)
+        if not self._guardar():
+            for r in self.quitados:
+                r['oculto'] = False  # no se guardó: que la lista no finja lo contrario
+            self.quitados = []
+            return
         self.mostrar(self.datos)
         self.aviso.mostrar(f'Quitaste «{rec["titulo"]}» de la lista.', 'Deshacer')
 
@@ -668,9 +700,10 @@ class Ventana(QWidget):
         for r in self.quitados:
             r['oculto'] = False
         self.quitados = []
-        indice.guardar(self.datos)
+        guardado = self._guardar()
         self.mostrar(self.datos)
-        self.aviso.ocultar()
+        if guardado:
+            self.aviso.ocultar()  # si falló, queda a la vista el aviso de que no se pudo guardar
         fila = next((i for i in range(self.filtro.rowCount()) if self.filtro.index(i, 0).data(ROL)['ruta'] in rutas), None)
         if fila is not None:  # el libro recuperado queda elegido, como antes de quitarlo
             self.lista.setCurrentIndex(self.filtro.index(fila, 0))

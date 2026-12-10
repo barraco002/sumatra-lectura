@@ -1,0 +1,547 @@
+﻿//! El índice de Sumatra es un `SysTreeView32` real: se lee la fila exacta con
+//! `TVM_HITTEST`/`TVM_GETITEMW` entre procesos (sin OCR). Paridad con
+//! `_ArbolRemoto` + `emparejar_fila` del kit Python, más el menú contextual
+//! propio con las cuatro opciones de copia.
+
+use std::ffi::c_void;
+
+#[cfg(windows)]
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, WPARAM};
+#[cfg(windows)]
+use windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW;
+
+// ------------------------------------------------------------------ puro
+
+/// Normaliza para comparar filas: sin tildes, solo alfanumérico y espacios.
+pub fn normalizar_para_ocr(texto: &str) -> String {
+    let limpio: String = crate::limpieza::sin_tildes(texto)
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect();
+    limpio.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn levenshtein(a: &[char], b: &[char]) -> usize {
+    let mut anterior: Vec<usize> = (0..=b.len()).collect();
+    let mut actual = vec![0usize; b.len() + 1];
+    for i in 1..=a.len() {
+        actual[0] = i;
+        for j in 1..=b.len() {
+            let costo = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            actual[j] = (anterior[j] + 1).min(actual[j - 1] + 1).min(anterior[j - 1] + costo);
+        }
+        std::mem::swap(&mut anterior, &mut actual);
+    }
+    anterior[b.len()]
+}
+
+fn similitud(a: &str, b: &str) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let (ac, bc): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let max = ac.len().max(bc.len()) as f64;
+    if max == 0.0 {
+        return 1.0;
+    }
+    1.0 - levenshtein(&ac, &bc) as f64 / max
+}
+
+/// La entrada del índice que mejor casa con el texto de la fila pulsada
+/// (el lateral trunca títulos largos: se puntúa también contra el prefijo,
+/// como `_mejor_coincidencia` del Python; aquí la fila viene exacta del
+/// árbol, pero la tolerancia cubre títulos repetidos y filas raíz).
+pub fn mejor_coincidencia(texto: &str, titulos: &[String]) -> (Option<usize>, f64) {
+    let mut ocr = normalizar_para_ocr(texto);
+    let partes: Vec<&str> = ocr.split_whitespace().collect();
+    if partes.len() > 1 && partes[0].chars().count() == 1 && partes[1].starts_with(|c: char| c.is_ascii_digit()) {
+        ocr = partes[1..].join(" ");
+    }
+    if ocr.chars().count() < 3 {
+        return (None, 0.0);
+    }
+    let mut mejor: Option<usize> = None;
+    let mut mejor_puntos = 0.0f64;
+    for (i, titulo) in titulos.iter().enumerate() {
+        let tn = normalizar_para_ocr(titulo);
+        let mut puntos = similitud(&ocr, &tn);
+        if tn.len() > ocr.len() {
+            let prefijo: String = tn.chars().take(ocr.chars().count()).collect();
+            puntos = puntos.max(similitud(&ocr, &prefijo));
+        }
+        if tn.starts_with(&ocr) {
+            puntos = puntos.max(0.92);
+        } else if tn.contains(&ocr) {
+            puntos = puntos.max(0.85);
+        }
+        if puntos > mejor_puntos {
+            mejor = Some(i);
+            mejor_puntos = puntos;
+        }
+    }
+    if mejor_puntos >= 0.62 {
+        (mejor, mejor_puntos)
+    } else {
+        (None, mejor_puntos)
+    }
+}
+
+/// Qué entrada del índice del libro es la fila pulsada: manda la posición si
+/// el texto coincide (títulos repetidos), con el desfase de las filas raíz
+/// que Sumatra añade en MD/HTML (0–3 de más); si no, se busca por texto.
+pub fn emparejar_fila(texto_fila: &str, posicion: usize, total_filas: usize, titulos: &[String]) -> Option<usize> {
+    let fila = normalizar_para_ocr(texto_fila);
+    let desfase = total_filas as i64 - titulos.len() as i64;
+    if (0..=3).contains(&desfase) {
+        let propio_idx = posicion as i64 - desfase;
+        if propio_idx >= 0 && (propio_idx as usize) < titulos.len() {
+            let propio = normalizar_para_ocr(&titulos[propio_idx as usize]);
+            if !fila.is_empty() && similitud(&fila, &propio) >= 0.9 {
+                return Some(propio_idx as usize);
+            }
+        }
+    }
+    mejor_coincidencia(texto_fila, titulos).0
+}
+
+// ------------------------------------------------------------------ remoto
+
+const TVM_GETNEXTITEM: u32 = 0x110A;
+const TVM_HITTEST: u32 = 0x1111;
+const TVM_GETITEMW: u32 = 0x113E;
+const TVGN_ROOT: usize = 0;
+const TVGN_NEXT: usize = 1;
+const TVGN_PARENT: usize = 3;
+const TVGN_CHILD: usize = 4;
+const TVIF_TEXT: u32 = 0x0001;
+const TVIF_HANDLE: u32 = 0x0010;
+
+#[repr(C)]
+struct TvHittestInfo {
+    pt: POINT,
+    flags: u32,
+    h_item: *mut c_void,
+}
+
+#[repr(C)]
+struct TvItemW {
+    mask: u32,
+    h_item: *mut c_void,
+    state: u32,
+    state_mask: u32,
+    psz_text: *mut u16,
+    cch_text_max: i32,
+    i_image: i32,
+    i_selected_image: i32,
+    c_children: i32,
+    l_param: isize,
+}
+
+/// Habla con el SysTreeView32 de Sumatra, que vive en otro proceso: reserva
+/// memoria allí y le manda los mensajes estándar del árbol.
+pub struct ArbolRemoto {
+    hwnd: HWND,
+    proceso: HANDLE,
+    memoria: *mut c_void,
+}
+
+const OFF_TEXTO: usize = 1024;
+const OFF_ITEM: usize = 256;
+const OFF_GOLPE: usize = 0;
+
+impl ArbolRemoto {
+    pub fn new(hwnd: HWND) -> Result<ArbolRemoto, String> {
+        use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx};
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let proceso = unsafe {
+            OpenProcess(
+                PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION,
+                false,
+                pid,
+            )
+        }
+        .map_err(|_| "No puedo hablar con Sumatra (¿está abierto como administrador?).".to_string())?;
+        if !es_64bits(proceso) {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(proceso) };
+            return Err("Este Sumatra es de 32 bits; hace falta el de 64.".to_string());
+        }
+        let memoria = unsafe {
+            VirtualAllocEx(
+                proceso,
+                None,
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        if memoria.is_null() {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(proceso) };
+            return Err("Sumatra no me deja memoria para leer el índice.".to_string());
+        }
+        Ok(ArbolRemoto { hwnd, proceso, memoria })
+    }
+
+    pub fn cerrar(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Memory::{MEM_RELEASE, VIRTUAL_FREE_TYPE, VirtualFreeEx};
+        if !self.memoria.is_null() {
+            unsafe {
+                let _ = VirtualFreeEx(self.proceso, self.memoria, 0, VIRTUAL_FREE_TYPE(MEM_RELEASE.0));
+            }
+            self.memoria = std::ptr::null_mut();
+        }
+        if !self.proceso.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.proceso);
+            }
+            self.proceso = HANDLE::default();
+        }
+    }
+
+    fn escribir(&self, desplazamiento: usize, datos: &[u8]) -> Result<(), String> {
+        use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+        let destino = unsafe { self.memoria.add(desplazamiento) };
+        unsafe {
+            WriteProcessMemory(self.proceso, destino, datos.as_ptr() as *const c_void, datos.len(), None)
+        }
+        .map_err(|_| "No pude escribir en Sumatra.".to_string())
+    }
+
+    fn escribir_struct<T>(&self, desplazamiento: usize, estructura: &T) -> Result<(), String> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(estructura as *const T as *const u8, std::mem::size_of::<T>())
+        };
+        self.escribir(desplazamiento, bytes)
+    }
+
+    fn leer(&self, desplazamiento: usize, destino: &mut [u8]) -> Result<(), String> {
+        use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        let origen = unsafe { self.memoria.add(desplazamiento) };
+        unsafe {
+            ReadProcessMemory(self.proceso, origen, destino.as_mut_ptr() as *mut c_void, destino.len(), None)
+        }
+        .map_err(|_| "No pude leer de Sumatra.".to_string())
+    }
+
+    fn mensaje(&self, mensaje: u32, wparam: usize, lparam: isize) -> Result<usize, String> {
+        use windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG;
+        let mut resultado: usize = 0;
+        let r = unsafe {
+            SendMessageTimeoutW(
+                self.hwnd,
+                mensaje,
+                WPARAM(wparam),
+                LPARAM(lparam),
+                SMTO_ABORTIFHUNG,
+                1500,
+                Some(&mut resultado),
+            )
+        };
+        if r.0 == 0 {
+            return Err("Sumatra no responde.".to_string());
+        }
+        Ok(resultado)
+    }
+
+    fn siguiente(&self, banderas: usize, item: usize) -> Result<Option<usize>, String> {
+        let r = self.mensaje(TVM_GETNEXTITEM, banderas, item as isize)?;
+        Ok(if r == 0 { None } else { Some(r) })
+    }
+
+    /// Todos los items del árbol en el orden en que se ven (con ramas contraídas).
+    pub fn filas(&self) -> Result<Vec<usize>, String> {
+        let mut resultado = Vec::new();
+        let mut item = self.siguiente(TVGN_ROOT, 0)?;
+        while let Some(it) = item {
+            if resultado.len() >= 50_000 {
+                break;
+            }
+            resultado.push(it);
+            if let Some(hijo) = self.siguiente(TVGN_CHILD, it)? {
+                item = Some(hijo);
+                continue;
+            }
+            let mut actual = Some(it);
+            while let Some(cur) = actual {
+                if let Some(hermano) = self.siguiente(TVGN_NEXT, cur)? {
+                    actual = Some(hermano);
+                    break;
+                }
+                actual = self.siguiente(TVGN_PARENT, cur)?;
+            }
+            item = actual;
+        }
+        Ok(resultado)
+    }
+
+    /// El item bajo el punto de pantalla (x, y), o None.
+    pub fn item_en(&self, x: i32, y: i32) -> Result<Option<usize>, String> {
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+        let mut punto = POINT { x, y };
+        unsafe {
+            ScreenToClient(self.hwnd, &mut punto);
+        }
+        let mut golpe = TvHittestInfo { pt: punto, flags: 0, h_item: std::ptr::null_mut() };
+        self.escribir_struct(OFF_GOLPE, &golpe)?;
+        self.mensaje(TVM_HITTEST, 0, (self.memoria as usize + OFF_GOLPE) as isize)?;
+        let mut bytes = [0u8; std::mem::size_of::<TvHittestInfo>()];
+        self.leer(OFF_GOLPE, &mut bytes)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), &mut golpe as *mut _ as *mut u8, bytes.len());
+        }
+        Ok(if golpe.h_item.is_null() { None } else { Some(golpe.h_item as usize) })
+    }
+
+    pub fn texto(&self, item: usize) -> Result<String, String> {
+        let peticion = TvItemW {
+            mask: TVIF_TEXT | TVIF_HANDLE,
+            h_item: item as *mut c_void,
+            state: 0,
+            state_mask: 0,
+            psz_text: unsafe { self.memoria.add(OFF_TEXTO) } as *mut u16,
+            cch_text_max: 512,
+            i_image: 0,
+            i_selected_image: 0,
+            c_children: 0,
+            l_param: 0,
+        };
+        self.escribir_struct(OFF_ITEM, &peticion)?;
+        self.escribir(OFF_TEXTO, &vec![0u8; 1024])?;
+        self.mensaje(TVM_GETITEMW, 0, (self.memoria as usize + OFF_ITEM) as isize)?;
+        let mut datos = vec![0u8; 1024];
+        self.leer(OFF_TEXTO, &mut datos)?;
+        let u16s: Vec<u16> = datos
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let fin = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+        Ok(String::from_utf16_lossy(&u16s[..fin]))
+    }
+
+    /// (texto de la fila, su posición en el árbol, nº total de filas) bajo (x, y).
+    pub fn fila_en(&self, x: i32, y: i32) -> Result<Option<(String, usize, usize)>, String> {
+        let Some(item) = self.item_en(x, y)? else { return Ok(None) };
+        let filas = self.filas()?;
+        let Some(posicion) = filas.iter().position(|&f| f == item) else {
+            return Ok(None);
+        };
+        Ok(Some((self.texto(item)?, posicion, filas.len())))
+    }
+}
+
+impl Drop for ArbolRemoto {
+    fn drop(&mut self) {
+        self.cerrar();
+    }
+}
+
+// SAFETY: el acceso remoto se usa desde un solo hilo trabajador a la vez.
+unsafe impl Send for ArbolRemoto {}
+
+fn es_64bits(proceso: HANDLE) -> bool {
+    // IsWow64Process: false = nativo de 64 bits (y también 32 bits nativo… hay
+    // que distinguir por el proceso actual: si somos 64 bits y él no lo es
+    // en modo Wow64, es el de 32). Para el caso real (Sumatra 64) basta.
+    use windows::Win32::System::Threading::IsWow64Process;
+    let mut wow = windows::core::BOOL(0);
+    let ok = unsafe { IsWow64Process(proceso, &mut wow) };
+    !(ok.is_ok() && wow.as_bool())
+}
+
+/// Título de la ventana de Sumatra («archivo.epub - [Título] - SumatraPDF»).
+pub fn titulo_de_ventana(hwnd: HWND) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    let largo = unsafe { GetWindowTextLengthW(hwnd) };
+    if largo <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (largo + 1) as usize];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(String::from_utf16_lossy(&buf))
+}
+
+// ------------------------------------------------------------------ menú
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpcionMenu {
+    CopiarCapitulo,
+    CopiarSoloSeccion,
+    CopiarRangoPaginas,
+    CopiarIndiceCompleto,
+}
+
+fn titulo_corto(titulo: &str, largo: usize) -> String {
+    let t = titulo.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.chars().count() <= largo {
+        t
+    } else {
+        let mut s: String = t.chars().take(largo.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Menú emergente junto al cursor con las opciones de copia. El truco de
+/// AttachThreadInput es el mismo del kit Python: para que el menú se cierre
+/// al pulsar fuera, su ventana debe compartir la cola de entrada con la que
+/// está en primer plano.
+pub fn mostrar_menu(x: i32, y: i32, titulo: &str) -> Result<Option<OpcionMenu>, String> {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::core::{PCWSTR, w};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GetForegroundWindow,
+        GetWindowThreadProcessId, PostMessageW, SetForegroundWindow, TrackPopupMenu, MENU_ITEM_FLAGS,
+        MF_GRAYED, MF_SEPARATOR, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
+    let ventana = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0x80), // WS_EX_TOOLWINDOW
+            w!("STATIC"),
+            w!("Sumatra Libra"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .map_err(|e| format!("No pude crear el menú: {e}"))?;
+    let menu = unsafe { CreatePopupMenu() }.map_err(|e| format!("No pude crear el menú: {e}"))?;
+    let primer_plano = unsafe { GetForegroundWindow() };
+    // OJO: GetWindowThreadProcessId DEVUELVE el id de hilo; el puntero es
+    // para el id de proceso. (Con el de proceso, AttachThreadInput da 87.)
+    let hilo_otro: u32 = if primer_plano.is_invalid() {
+        0
+    } else {
+        unsafe { GetWindowThreadProcessId(primer_plano, None) }
+    };
+    let hilo_propio = unsafe { GetCurrentThreadId() };
+    // Reintentos breves: el hilo de Sumatra puede estar aún procesando el
+    // clic derecho tragado cuando intentamos compartir su cola de entrada.
+    let mut unido = false;
+    let mut err_attach = 0u32;
+    if hilo_otro != 0 && hilo_otro != hilo_propio {
+        for _ in 0..20 {
+            if unsafe { AttachThreadInput(hilo_otro, hilo_propio, true) }.as_bool() {
+                unido = true;
+                break;
+            }
+            err_attach = unsafe { windows::Win32::Foundation::GetLastError() }.0;
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    let textos_ancho: Vec<Vec<u16>> = [
+        titulo_corto(titulo, 48),
+        "Copiar capítulo".to_string(),
+        "Copiar solo esta sección".to_string(),
+        "Copiar rango de páginas...".to_string(),
+        "Copiar índice completo".to_string(),
+    ]
+    .iter()
+    .map(|s| s.encode_utf16().chain(std::iter::once(0)).collect())
+    .collect();
+    let pc = |i: usize| PCWSTR(textos_ancho[i].as_ptr());
+    let resultado = (|| -> Result<u32, String> {
+        unsafe {
+            SetForegroundWindow(ventana);
+            AppendMenuW(menu, MF_GRAYED, 0, pc(0)).map_err(|e| e.to_string())?;
+            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).map_err(|e| e.to_string())?;
+            AppendMenuW(menu, MENU_ITEM_FLAGS(0), 1, pc(1)).map_err(|e| e.to_string())?;
+            AppendMenuW(menu, MENU_ITEM_FLAGS(0), 2, pc(2)).map_err(|e| e.to_string())?;
+            AppendMenuW(menu, MENU_ITEM_FLAGS(0), 3, pc(3)).map_err(|e| e.to_string())?;
+            AppendMenuW(menu, MENU_ITEM_FLAGS(0), 4, pc(4)).map_err(|e| e.to_string())?;
+        }
+        let eleccion = unsafe {
+            TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                x,
+                y,
+                Some(0),
+                ventana,
+                None,
+            )
+        };
+        unsafe {
+            PostMessageW(Some(ventana), 0, WPARAM(0), LPARAM(0)).ok();
+        }
+        Ok(eleccion.0.max(0) as u32)
+    })();
+    crate::registro::registrar(&format!(
+        "menu ctx: fg_thread={hilo_otro} propio={hilo_propio} unido={unido} err={err_attach} eleccion={}",
+        resultado.as_ref().map(|v| v.to_string()).unwrap_or_else(|_| "?".into())
+    ));
+    unsafe {
+        if unido {
+            AttachThreadInput(hilo_otro, hilo_propio, false);
+        }
+        let _ = DestroyMenu(menu);
+        let _ = DestroyWindow(ventana);
+    }
+    let eleccion = resultado?;
+    Ok(match eleccion {
+        1 => Some(OpcionMenu::CopiarCapitulo),
+        2 => Some(OpcionMenu::CopiarSoloSeccion),
+        3 => Some(OpcionMenu::CopiarRangoPaginas),
+        4 => Some(OpcionMenu::CopiarIndiceCompleto),
+        _ => None,
+    })
+}
+
+pub fn hw(hwnd_usize: usize) -> HWND {
+    HWND(hwnd_usize as *mut c_void)
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn emparejar_por_posicion_y_texto() {
+        let rep: Vec<String> = ["Introducción", "Notas", "Capítulo 1", "Notas", "Capítulo 2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(emparejar_fila("Notas", 3, 5, &rep), Some(3));
+        assert_eq!(emparejar_fila("Notas", 1, 5, &rep), Some(1));
+        assert_eq!(emparejar_fila("Capítulo 2", 3, 4, &rep), Some(4));
+        assert_eq!(emparejar_fila("Favorito cualquiera", 0, 5, &rep), None);
+        // Con fila raíz extra (MD/HTML): desfase 1.
+        assert_eq!(emparejar_fila("Capítulo 1", 3, 6, &rep), Some(2));
+    }
+
+    #[test]
+    fn coincidencia_fila_truncada() {
+        let titulos: Vec<String> = [
+            "Contenido",
+            "1. La superficie (yo y consciencia)",
+            "La ubicación del yo",
+            "2. El poblado interior (los complejos)",
+            "La irrupción de los complejos",
+            "3. Energía psíquica (teoría de la libido)",
+            "4. Las fronteras de la psique (instintos, arquetipos e inconsciente colectivo)",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (i, _) = mejor_coincidencia("V 4. Las fronteras de la psique (instintos, arquetipos", &titulos);
+        assert_eq!(i, Some(6));
+        let (i, _) = mejor_coincidencia("La irrupcion de los cormplejos", &titulos);
+        assert_eq!(i, Some(4));
+        let (i, _) = mejor_coincidencia("zz sin relacion alguna", &titulos);
+        assert_eq!(i, None);
+    }
+}

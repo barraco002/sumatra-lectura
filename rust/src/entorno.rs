@@ -1,0 +1,372 @@
+﻿//! Dónde están SumatraPDF (instalado = entorno diario; la copia del kit =
+//! sandbox de pruebas), su configuración y el libro abierto en pantalla.
+//! Paridad con `entorno.py` + `libro_abierto` de `copiar_indice.py`, sin rutas
+//! personales quemadas: todo sale de variables de entorno, el registro o las
+//! carpetas estándar de Windows.
+
+use std::path::{Path, PathBuf};
+
+fn ruta_env(nombre: &str) -> Option<PathBuf> {
+    std::env::var_os(nombre).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn registro_texto(hkey: windows::Win32::System::Registry::HKEY, ruta: &str, valor: Option<&str>) -> Option<String> {
+    use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+    use windows::core::PCWSTR;
+    let mut buf = vec![0u16; 1024];
+    let mut tam = (buf.len() * 2) as u32;
+    let ruta_w: Vec<u16> = ruta.encode_utf16().chain(std::iter::once(0)).collect();
+    let valor_w: Vec<u16> = match valor {
+        Some(v) => v.encode_utf16().chain(std::iter::once(0)).collect(),
+        None => vec![0],
+    };
+    let r = unsafe {
+        RegGetValueW(
+            hkey,
+            PCWSTR(ruta_w.as_ptr()),
+            PCWSTR(valor_w.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut tam),
+        )
+    };
+    if r.is_ok() {
+        let n = (tam as usize / 2).saturating_sub(1).min(buf.len());
+        buf.truncate(n);
+        let s = String::from_utf16_lossy(&buf);
+        let s = s.trim_end_matches('\0').trim().to_string();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// El Sumatra instalado (`C:\Program Files\SumatraPDF\SumatraPDF.exe` en un
+/// equipo típico): `SUMATRA_EXE`, el registro, las carpetas habituales o el PATH.
+pub fn sumatra_instalado() -> Option<PathBuf> {
+    if let Some(p) = ruta_env("SUMATRA_EXE") {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let mut candidatos: Vec<PathBuf> = Vec::new();
+    for hk in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        if let Some(dir) = registro_texto(hk, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SumatraPDF", Some("InstallLocation")) {
+            candidatos.push(Path::new(&dir).join("SumatraPDF.exe"));
+        }
+        if let Some(p) = registro_texto(hk, r"Software\Microsoft\Windows\CurrentVersion\App Paths\SumatraPDF.exe", None) {
+            candidatos.push(PathBuf::from(p));
+        }
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(base) = ruta_env(var) {
+            candidatos.push(base.join("SumatraPDF").join("SumatraPDF.exe"));
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidatos.push(dir.join("SumatraPDF.exe"));
+        }
+    }
+    candidatos.into_iter().find(|p| p.is_file())
+}
+
+/// El ejecutable para leer a diario: el clon `SumatraLibra.exe` (icono
+/// verde embebido) si existe junto a la suite; si no, el instalado. El clon
+/// no lleva `SumatraPDF-settings.txt` al lado, así que lee el MISMO perfil
+/// instalado (%LOCALAPPDATA%): un solo perfil, sin desincronizar.
+pub fn sumatra_para_leer() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        let clon = exe.with_file_name("SumatraLibra.exe");
+        if clon.is_file() {
+            return Some(clon);
+        }
+    }
+    sumatra_instalado()
+}
+
+/// Carpeta del perfil instalado (`%LOCALAPPDATA%\SumatraPDF`): la que hay
+/// que pasar con `-appdata` al lanzar el clon, para que lea/escriba ESTE
+/// perfil y no cree uno portátil junto al ejecutable (verificado en sandbox:
+/// sin `-appdata`, cualquier exe fuera de Program Files crea su propio
+/// `SumatraPDF-settings.txt` al lado en el primer cierre).
+pub fn dir_ajustes_instalado() -> PathBuf {
+    let ajustes = sumatra_ajustes(sumatra_instalado().as_deref());
+    ajustes
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| ajustes.clone())
+}
+
+/// Copia portátil de pruebas junto al kit (`sumatra\SumatraPDF.exe`), si existe.
+pub fn sumatra_aparte(kit_dir: Option<&Path>) -> Option<PathBuf> {
+    let base = match kit_dir {
+        Some(d) => d.to_path_buf(),
+        None => std::env::current_exe().ok()?.parent()?.to_path_buf(),
+    };
+    let exe = base.join("sumatra").join("SumatraPDF.exe");
+    let ajustes = base.join("sumatra").join("SumatraPDF-settings.txt");
+    if exe.is_file() && ajustes.is_file() {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
+/// Configuración del Sumatra instalado (el entorno diario de Sumatra Libra),
+/// o junto al exe si es la copia portátil. `SUMATRA_AJUSTES` manda.
+pub fn sumatra_ajustes(exe: Option<&Path>) -> PathBuf {
+    if let Some(p) = ruta_env("SUMATRA_AJUSTES") {
+        return p;
+    }
+    if let Some(exe) = exe {
+        let junto = exe.parent().map(|d| d.join("SumatraPDF-settings.txt"));
+        if let Some(junto) = junto {
+            if junto.is_file() {
+                return junto;
+            }
+        }
+    }
+    let mut p = ruta_env("LOCALAPPDATA").unwrap_or_default();
+    p.push("SumatraPDF");
+    p.push("SumatraPDF-settings.txt");
+    p
+}
+
+/// Todas las configuraciones donde Sumatra pudo guardar el historial: el
+/// instalado y, si existe, la copia portátil del kit. En este equipo conviven.
+pub fn ajustes_candidatos(kit_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut rutas: Vec<PathBuf> = Vec::new();
+    let mut empujar = |p: PathBuf| {
+        if !rutas.contains(&p) {
+            rutas.push(p);
+        }
+    };
+    if let Some(p) = ruta_env("SUMATRA_AJUSTES") {
+        empujar(p);
+    }
+    empujar(sumatra_ajustes(sumatra_instalado().as_deref()));
+    if let Some(aparte) = sumatra_aparte(kit_dir) {
+        empujar(sumatra_ajustes(Some(&aparte)));
+    }
+    rutas
+}
+
+pub fn leer_ajustes(ruta: &Path) -> Option<String> {
+    let datos = std::fs::read(ruta).ok()?;
+    // Como `tema_sumatra.leer` en el kit Python: saltos normalizados a \n.
+    Some(decode_text_like_python(&datos).replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// Decodifica como el Python del kit: UTF-16 si hay BOM, si no UTF-8 con
+/// respaldo cp1252 (y reemplazo al final).
+pub fn decode_text_like_python(datos: &[u8]) -> String {
+    if datos.starts_with(&[0xFF, 0xFE]) || datos.starts_with(&[0xFE, 0xFF]) {
+        let be = datos.starts_with(&[0xFE, 0xFF]);
+        let u16s: Vec<u16> = datos
+            .chunks_exact(2)
+            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+            .collect();
+        return String::from_utf16_lossy(&u16s).trim_start_matches('\u{feff}').to_string();
+    }
+    let sin_bom = datos.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(datos);
+    utf8_con_respaldo_cp1252(sin_bom)
+}
+
+/// UTF-8 por tramos: lo válido se conserva tal cual y solo los bytes sueltos
+/// inválidos se leen como cp1252. Antes, un único byte ANSI en el archivo
+/// hacía releer TODO como cp1252 y, al reescribirlo en UTF-8, cada «ú» ya
+/// correcta pasaba a «Ãº» (así nació la entrada duplicada «segÃºn»).
+pub fn utf8_con_respaldo_cp1252(datos: &[u8]) -> String {
+    let mut salida = String::with_capacity(datos.len());
+    for tramo in datos.utf8_chunks() {
+        salida.push_str(tramo.valid());
+        salida.extend(tramo.invalid().iter().map(|&b| cp1252_char(b)));
+    }
+    salida
+}
+
+/// Un byte cp1252 como carácter (tabla de la zona 0x80–0x9F; el resto es Latin-1).
+pub fn cp1252_char(b: u8) -> char {
+    match b {
+        0x80 => '€', 0x82 => '‚', 0x83 => 'ƒ', 0x84 => '„', 0x85 => '…',
+        0x86 => '†', 0x87 => '‡', 0x88 => 'ˆ', 0x89 => '‰', 0x8A => 'Š',
+        0x8B => '‹', 0x8C => 'Œ', 0x8E => 'Ž', 0x91 => '‘', 0x92 => '’',
+        0x93 => '“', 0x94 => '”', 0x95 => '•', 0x96 => '–', 0x97 => '—',
+        0x98 => '˜', 0x99 => '™', 0x9A => 'š', 0x9B => '›', 0x9C => 'œ',
+        0x9E => 'ž', 0x9F => 'Ÿ',
+        _ => b as char,
+    }
+}
+
+/// Todas las rutas `FilePath` de un texto de ajustes, en orden.
+pub fn rutas_en_ajustes(texto: &str) -> Vec<String> {
+    let mut rutas = Vec::new();
+    for linea in texto.lines() {
+        let t = linea.trim_start();
+        if let Some(resto) = t.strip_prefix("FilePath") {
+            if let Some(v) = resto.trim_start().strip_prefix('=') {
+                rutas.push(v.trim().to_string());
+            }
+        }
+    }
+    rutas
+}
+
+/// El nombre de archivo tal como lo muestra Sumatra al principio del título
+/// de su ventana («nombre.ext - [Título] - SumatraPDF»).
+pub fn nombre_en_titulo(titulo: &str) -> Option<String> {
+    let mut nombre = titulo;
+    for corte in [" - [", " - SumatraPDF"] {
+        if let Some(i) = nombre.find(corte) {
+            if i > 0 {
+                nombre = &nombre[..i];
+                break;
+            }
+        }
+    }
+    let nombre = nombre.trim();
+    if nombre.is_empty() { None } else { Some(nombre.to_string()) }
+}
+
+/// De qué archivo de `rutas` es el título de ventana dado (por el principio:
+/// el autor puede contener guiones y corchetes en el nombre).
+pub fn ruta_del_titulo(titulo: &str, rutas: &[PathBuf]) -> Option<PathBuf> {
+    let nombre = nombre_en_titulo(titulo);
+    let plano = titulo.to_lowercase();
+    for ruta in rutas {
+        let base = ruta.file_name().map(|s| s.to_string_lossy().to_lowercase());
+        if let Some(base) = base {
+            let coincide_nombre = nombre
+                .as_ref()
+                .map(|n| n.to_lowercase() == base)
+                .unwrap_or(false);
+            if coincide_nombre || plano.starts_with(&format!("{base} - ")) {
+                return Some(ruta.clone());
+            }
+        }
+    }
+    None
+}
+
+/// La ruta del libro que Sumatra tiene en pantalla (con `titulo` dado, el de
+/// esa ventana; sin dato, quien llama pasa el título del primer plano).
+pub fn libro_abierto(titulo: Option<&str>, kit_dir: Option<&Path>) -> Option<PathBuf> {
+    let titulo = titulo?;
+    let mut rutas: Vec<PathBuf> = Vec::new();
+    for ruta_ajustes in ajustes_candidatos(kit_dir) {
+        if !ruta_ajustes.is_file() {
+            continue;
+        }
+        if let Some(texto) = leer_ajustes(&ruta_ajustes) {
+            for r in rutas_en_ajustes(&texto) {
+                let p = PathBuf::from(r);
+                if p.is_file() && !rutas.contains(&p) {
+                    rutas.push(p);
+                }
+            }
+        }
+    }
+    ruta_del_titulo(titulo, &rutas)
+}
+
+/// Versión de un ejecutable de Windows como (3, 7, 0, 24414), o None.
+/// FFI directo contra version.dll (el crate `windows` 0.101 ya no lo expone).
+pub fn version_de(exe: &Path) -> Option<(u16, u16, u16, u16)> {
+    #[link(name = "version")]
+    extern "system" {
+        fn GetFileVersionInfoSizeW(nombre: *const u16, salida: *mut u32) -> u32;
+        fn GetFileVersionInfoW(nombre: *const u16, _ignorado: u32, tamano: u32, datos: *mut core::ffi::c_void) -> i32;
+        fn VerQueryValueW(datos: *const core::ffi::c_void, subbloque: *const u16, salida: *mut *mut core::ffi::c_void, largo: *mut u32) -> i32;
+    }
+    let ruta: Vec<u16> = exe.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let tam = unsafe { GetFileVersionInfoSizeW(ruta.as_ptr(), std::ptr::null_mut()) };
+    if tam == 0 {
+        return None;
+    }
+    let mut datos = vec![0u8; tam as usize];
+    let ok = unsafe { GetFileVersionInfoW(ruta.as_ptr(), 0, tam, datos.as_mut_ptr() as *mut _) };
+    if ok == 0 {
+        return None;
+    }
+    let raiz: Vec<u16> = "\\".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut puntero: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut largo: u32 = 0;
+    let ok = unsafe { VerQueryValueW(datos.as_ptr() as *const _, raiz.as_ptr(), &mut puntero, &mut largo) };
+    if ok == 0 || puntero.is_null() || largo < 52 {
+        return None;
+    }
+    // VS_FIXEDFILEINFO: dwFileVersionMS en el desplazamiento 8, LS en el 12.
+    let campos = unsafe { std::slice::from_raw_parts(puntero as *const u32, 13) };
+    let (ms, ls) = (campos[2], campos[3]);
+    Some(((ms >> 16) as u16, ms as u16, (ls >> 16) as u16, ls as u16))
+}
+
+/// Comando que Sumatra ejecuta con Alt+R («Lecturas recientes»): el propio
+/// exe con `recientes`, entrecomillado como espera la configuración.
+pub fn comando_recientes(exe: &Path) -> String {
+    format!("\"{}\" recientes", exe.display())
+}
+
+/// Carpeta de estado de Sumatra Libra: `%LOCALAPPDATA%\SumatraLibra`.
+pub fn carpeta_estado() -> PathBuf {
+    let mut p = ruta_env("LOCALAPPDATA").unwrap_or_default();
+    p.push("SumatraLibra");
+    p
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn titulo_con_guiones_y_corchetes() {
+        let rutas = vec![
+            PathBuf::from(r"D:\libros\raro - [1].epub"),
+            PathBuf::from(r"D:\libros\Autora - Libro.epub"),
+        ];
+        assert_eq!(
+            nombre_en_titulo("Autora - Libro.epub - [Título] - SumatraPDF").as_deref(),
+            Some("Autora - Libro.epub")
+        );
+        assert_eq!(
+            ruta_del_titulo("raro - [1].epub - [Título] - SumatraPDF", &rutas),
+            Some(rutas[0].clone())
+        );
+        assert_eq!(
+            ruta_del_titulo("Autora - Libro.epub - [Título] - SumatraPDF", &rutas),
+            Some(rutas[1].clone())
+        );
+        assert_eq!(ruta_del_titulo("Otro Libro.epub - [Título] - SumatraPDF", &rutas), None);
+    }
+
+    #[test]
+    fn rutas_en_ajustes_basico() {
+        let t = "\t\tFilePath = D:\\libros\\Autora - Libro.epub\n\t\tPageNo = 2\nFilePath = C:\\a.pdf\n";
+        assert_eq!(
+            rutas_en_ajustes(t),
+            vec![r"D:\libros\Autora - Libro.epub".to_string(), r"C:\a.pdf".to_string()]
+        );
+    }
+
+    #[test]
+    fn un_byte_ansi_no_estropea_el_utf8_valido() {
+        // «según» en UTF-8 + una «ó» suelta en cp1252 (0xF3) más adelante.
+        let mut datos = "FilePath = D:\\Autora - Un libro según la autora.epub\nX = ".as_bytes().to_vec();
+        datos.push(0xF3);
+        datos.extend_from_slice(b"\n");
+        let texto = decode_text_like_python(&datos);
+        assert!(texto.contains("según la autora"), "{texto}");
+        assert!(!texto.contains("Ã"), "{texto}");
+        assert!(texto.ends_with("X = ó\n"), "{texto}");
+        // UTF-16 BE con BOM.
+        let mut be = vec![0xFE, 0xFF];
+        for u in "según".encode_utf16() {
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_text_like_python(&be), "según");
+    }
+}

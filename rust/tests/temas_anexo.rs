@@ -1,0 +1,161 @@
+//! Anexo técnico: presets default/papel/noche con cirugía mínima.
+//! `default` = perfil exacto capturado; papel/noche solo tocan
+//! Theme + DocumentColorsFollowTheme (+ ergonomía solo con flags).
+
+use sumatra_libra::temas::{self, OpcionesTema, TemaKind};
+
+/// Perfil tipo el real del usuario (3.7): temas propios, FileStates, prefs.
+const AJUSTES: &str = "# For documentation, see https://www.sumatrapdfreader.org/settings/settings3-7.html\n\nTheme = Material claro\nLastLightTheme = Material claro\nLastDarkTheme = Dark\nDocumentColorsFollowTheme = smart\nMainWindowBackground = #f7f9ff\nSelectionToolbar = false\nShowCaption = true\nFixedPageUI [\n\tTextColor = #000000\n\tBackgroundColor = #ffffff\n\tSelectionColor = #7bacff\n\tInvertColors = false\n\tHideScrollbars = true\n]\nEBookUI [\n\tFontName = Sitka Text\n\tFontSize = 12\n]\nThemes [\n\t[\n\t\tName = Material claro\n\t\tTextColor = #111111\n\t]\n\t[\n\t\tName = Material oscuro\n\t\tTextColor = #eeeeee\n\t]\n\t[\n\t\tName = Substack\n\t\tTextColor = #222222\n\t]\n]\nFileStates [\n\t[\n\t\tFilePath = C:\\libros\\uno.epub\n\t\tPageNo = bm:2:3:4\n\t\tPageCount = 0\n\t]\n]\nUiLanguage = es\n";
+
+fn nombres_temas(t: &str) -> Vec<String> {
+    temas::leer_lista(t, "Themes")
+        .iter()
+        .filter_map(|e| e.iter().find(|(k, _)| k == "Name").map(|(_, v)| v.clone()))
+        .collect()
+}
+
+#[test]
+fn papel_solo_toca_theme_y_smart() {
+    let t = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Papel, &OpcionesTema::default());
+    assert!(t.contains("Theme = Light Warm"), "{t}");
+    assert!(t.contains("DocumentColorsFollowTheme = smart"));
+    // Nada más cambia: historial, temas, prefs y ergonomía intactos.
+    assert!(t.contains("\t\tFilePath = C:\\libros\\uno.epub\n\t\tPageNo = bm:2:3:4"), "FileStates intacto");
+    assert_eq!(nombres_temas(&t), nombres_temas(AJUSTES), "sin entradas nuevas en Themes");
+    assert!(t.contains("SelectionToolbar = false"));
+    assert!(t.contains("ShowCaption = true"));
+    assert!(t.contains("\tSelectionColor = #7bacff"));
+    assert!(!t.contains("\n\tScrollbars ="), "sin Scrollbars sin flag");
+    assert!(t.contains("\tFontName = Sitka Text"), "EBookUI intacto");
+    assert!(t.contains("LastDarkTheme = Dark"), "LastDarkTheme no se toca");
+}
+
+#[test]
+fn noche_usa_dark_nativo() {
+    let t = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Noche, &OpcionesTema::default());
+    assert!(t.contains("Theme = Dark"), "{t}");
+    assert!(t.contains("DocumentColorsFollowTheme = smart"));
+    assert_eq!(nombres_temas(&t), nombres_temas(AJUSTES));
+    assert!(t.contains("\t\tFilePath = C:\\libros\\uno.epub"));
+}
+
+#[test]
+fn default_restaura_snapshot_sin_revertir_filestates() {
+    // Snapshot: el perfil original. Actual: papel aplicado + otro libro leído.
+    let mut actual = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Papel, &OpcionesTema::default());
+    actual = actual.replace("uno.epub", "dos.epub");
+    let t = temas::aplicar_preset(&actual, AJUSTES, TemaKind::Default, &OpcionesTema::default());
+    assert!(t.contains("Theme = Material claro"), "{t}");
+    assert!(t.contains("dos.epub"), "el historial actual NO se revierte al snapshot");
+    assert!(!t.contains("uno.epub"));
+    assert!(t.contains("UiLanguage = es"));
+}
+
+#[test]
+fn ergonomia_solo_con_flags() {
+    let opts = OpcionesTema { scrollbars: Some("overlay".into()), seleccion: true };
+    let t = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Papel, &opts);
+    assert!(t.contains("\tScrollbars = overlay"), "{t}");
+    assert!(t.contains("\tSelectionColor = #66A8C686"));
+
+    // Papel sin flags: ergonomía intacta.
+    let t2 = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Noche, &OpcionesTema::default());
+    assert!(!t2.contains("\n\tScrollbars ="));
+    assert!(t2.contains("\tSelectionColor = #7bacff"));
+
+    // Default sin flags tras ergonomía: restaura snapshot (sin Scrollbars, color previo).
+    let t3 = temas::aplicar_preset(&t, AJUSTES, TemaKind::Default, &OpcionesTema::default());
+    assert!(t3.contains("Theme = Material claro"));
+    assert!(t3.contains("\tSelectionColor = #7bacff"));
+    assert!(!t3.contains("\n\tScrollbars ="), "el snapshot no tenía Scrollbars: la línea se quita");
+}
+
+#[test]
+fn ciclo_default_papel_noche_default() {
+    assert_eq!(temas::clasificar(AJUSTES, AJUSTES), TemaKind::Default);
+    assert_eq!(TemaKind::Default.siguiente(), TemaKind::Papel);
+    let papel = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Papel, &OpcionesTema::default());
+    assert_eq!(temas::clasificar(&papel, AJUSTES), TemaKind::Papel);
+    assert_eq!(TemaKind::Papel.siguiente(), TemaKind::Noche);
+    let noche = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Noche, &OpcionesTema::default());
+    assert_eq!(temas::clasificar(&noche, AJUSTES), TemaKind::Noche);
+    assert_eq!(TemaKind::Noche.siguiente(), TemaKind::Default);
+    // Un tema ajeno del usuario cuenta como estado default para ciclar.
+    let substack = AJUSTES.replace("Theme = Material claro", "Theme = Substack");
+    assert_eq!(temas::clasificar(&substack, AJUSTES), TemaKind::Default);
+}
+
+#[test]
+fn snapshot_y_escritura_atomica_en_temporal() {
+    let dir = std::env::temp_dir().join(format!("sumatra-libra-anexo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ruta = dir.join("SumatraPDF-settings.txt");
+    let snapshot = dir.join("tema-default.txt");
+    std::env::set_var("SUMATRA_LIBRA_TEMA_DEFAULT", &snapshot);
+    std::fs::write(&ruta, AJUSTES).unwrap();
+
+    // Primera captura: guarda el perfil actual tal cual.
+    temas::capturar_default(&ruta).unwrap();
+    assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), AJUSTES);
+
+    // Aplicar papel no sobrescribe el snapshot.
+    let aplicadas = temas::aplicar_en(&ruta, TemaKind::Papel, &OpcionesTema::default()).unwrap();
+    assert_eq!(aplicadas, TemaKind::Papel);
+    assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), AJUSTES);
+    let crudo = std::fs::read(&ruta).unwrap();
+    assert!(crudo.starts_with(&[0xEF, 0xBB, 0xBF]), "BOM como Sumatra");
+    assert!(crudo.windows(2).any(|w| w == b"\r\n"), "CRLF como Sumatra");
+    let leido = sumatra_libra::entorno::leer_ajustes(&ruta).unwrap();
+    assert!(leido.contains("Theme = Light Warm"), "{leido}");
+    assert!(leido.contains("\t\tFilePath = C:\\libros\\uno.epub"));
+
+    // Ciclar: papel -> noche -> default (restaura Material claro).
+    assert_eq!(temas::ciclar_en(&ruta, &OpcionesTema::default()).unwrap(), TemaKind::Noche);
+    assert_eq!(temas::ciclar_en(&ruta, &OpcionesTema::default()).unwrap(), TemaKind::Default);
+    let leido = sumatra_libra::entorno::leer_ajustes(&ruta).unwrap();
+    assert!(leido.contains("Theme = Material claro"), "{leido}");
+    assert!(!dir.read_dir().unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".tmp")), "sin temporales huérfanos");
+
+    // guardar-default (manual) SÍ recaptura sobre el snapshot, a diferencia
+    // de la captura automática de aplicar/ciclar (probado arriba).
+    std::fs::write(&snapshot, "snapshot viejo").unwrap();
+    temas::capturar_default(&ruta).unwrap();
+    assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), "snapshot viejo");
+    let destino = temas::guardar_default(&ruta).unwrap();
+    assert_eq!(destino, snapshot);
+    assert_eq!(
+        std::fs::read_to_string(&snapshot).unwrap(),
+        std::fs::read_to_string(&ruta).unwrap(),
+        "el snapshot queda como el ajustes actual"
+    );
+    std::env::remove_var("SUMATRA_LIBRA_TEMA_DEFAULT");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn overlay_ajusta_hide_scrollbars_y_default_lo_restaura() {
+    // Con --scrollbars=overlay explícito, HideScrollbars debe pasar a false
+    // o las barras overlay nunca se mostrarían (el fixture trae true).
+    let opts = OpcionesTema { scrollbars: Some("overlay".into()), seleccion: false };
+    let t = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Papel, &opts);
+    assert!(t.contains("\tScrollbars = overlay"), "{t}");
+    assert!(t.contains("\tHideScrollbars = false"), "{t}");
+
+    // Sin flag: HideScrollbars intacto.
+    let t2 = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Papel, &OpcionesTema::default());
+    assert!(t2.contains("\tHideScrollbars = true"));
+    assert!(!t2.contains("\n\tScrollbars ="));
+
+    // Otro valor (--scrollbars=smart/windows) NO toca HideScrollbars.
+    let opts_smart = OpcionesTema { scrollbars: Some("smart".into()), seleccion: false };
+    let t3 = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Papel, &opts_smart);
+    assert!(t3.contains("\tScrollbars = smart"));
+    assert!(t3.contains("\tHideScrollbars = true"));
+
+    // Al volver a default sin flags: HideScrollbars vuelve al del snapshot.
+    let t4 = temas::aplicar_preset(&t, AJUSTES, TemaKind::Default, &OpcionesTema::default());
+    assert!(t4.contains("Theme = Material claro"));
+    assert!(t4.contains("\tHideScrollbars = true"), "{t4}");
+    assert!(!t4.contains("\n\tScrollbars ="));
+}
+

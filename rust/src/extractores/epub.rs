@@ -1,0 +1,890 @@
+﻿//! EPUB: índice por nav (EPUB 3) o NCX (EPUB 2), con respaldo por documentos
+//! del lomo. Paridad con `entradas_epub`/`_extraer_epub` del kit Python:
+//! entidades HTML sin DTD, hrefs resueltos desde el nav, DRM detectado, y
+//! cortes por título del cuerpo cuando el índice no coincide con él.
+
+use super::{Entrada, Destino, con_titulo, siguiente_tras_valida};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+use zip::ZipArchive;
+
+type Nodo<'a> = roxmltree::Node<'a, 'a>;
+
+fn local<'x>(nodo: Nodo<'x>) -> &'x str {
+    nodo.tag_name().name()
+}
+
+fn attr_local<'x>(nodo: Nodo<'x>, nombre: &str) -> Option<&'x str> {
+    nodo.attributes()
+        .find(|a| a.name() == nombre)
+        .map(|a| a.value())
+}
+
+fn hijos<'x>(nodo: Nodo<'x>, nombre: &str) -> Vec<Nodo<'x>> {
+    nodo.children().filter(|c| c.is_element() && local(*c) == nombre).collect()
+}
+
+fn primer_hijo<'x>(nodo: Nodo<'x>, nombre: &str) -> Option<Nodo<'x>> {
+    nodo.children().find(|c| c.is_element() && local(*c) == nombre)
+}
+
+fn texto_de(nodo: Nodo<'_>) -> String {
+    let mut s = String::new();
+    for d in nodo.descendants() {
+        if d.is_text() {
+            s.push_str(d.text().unwrap_or(""));
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Decodifica el XML de un EPUB tolerando entidades HTML que el XML no define
+/// (muchos EPUB válidos usan el DTD de XHTML: `&nbsp;`, `&mdash;`…). Se
+/// sustituyen por su carácter antes de parsear; las cinco propias de XML no
+/// se tocan. Respeta el `encoding` declarado y el BOM UTF-16.
+pub fn preparar_xml(datos: &[u8]) -> String {
+    sustituir_entidades(&decodificar_bytes_xml(datos))
+}
+
+/// Parsea un texto ya preparado con `preparar_xml`. roxmltree presta del
+/// texto: quien llama conserva el `String` mientras use el documento (antes
+/// se filtraba con `Box::leak`, una fuga permanente en el daemon residente).
+pub fn parse_xml(texto: &str) -> Result<roxmltree::Document<'_>, String> {
+    roxmltree::Document::parse(texto).map_err(|e| format!("XML no válido: {e}"))
+}
+
+fn decodificar_bytes_xml(datos: &[u8]) -> String {
+    // UTF-16 con BOM (LE o BE): la misma lógica que el resto del programa.
+    if datos.starts_with(&[0xFF, 0xFE]) || datos.starts_with(&[0xFE, 0xFF]) {
+        return crate::entorno::decode_text_like_python(datos);
+    }
+    // UTF-16 sin BOM: «<» seguido o precedido de un byte cero. Así el
+    // `encoding` declarado ni se puede leer como ASCII, por eso va antes.
+    if datos.starts_with(&[0x3C, 0x00]) || datos.starts_with(&[0x00, 0x3C]) {
+        let be = datos[0] == 0;
+        let u16s: Vec<u16> = datos
+            .chunks_exact(2)
+            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    // ¿encoding declarado en los primeros 300 bytes?
+    let cabecera = String::from_utf8_lossy(&datos[..datos.len().min(300)]).to_lowercase();
+    if let Some(p) = cabecera.find("encoding") {
+        let resto = &cabecera[p + "encoding".len()..];
+        let nombre: String = resto
+            .trim_start()
+            .trim_start_matches('=')
+            .trim()
+            .trim_start_matches(['"', '\''])
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect();
+        let n = nombre.to_lowercase();
+        if n.contains("iso-8859") || n.contains("windows-125") || n.contains("latin") {
+            return datos.iter().map(|&b| crate::entorno::cp1252_char(b)).collect();
+        }
+        if n.contains("utf-16") {
+            let u16s: Vec<u16> = datos.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            return String::from_utf16_lossy(&u16s);
+        }
+    }
+    // Sin declaración fiable: UTF-8, y los bytes sueltos que no lo sean (EPUB
+    // viejos en windows-1252 que dicen ser UTF-8) como cp1252, no como U+FFFD.
+    crate::entorno::utf8_con_respaldo_cp1252(datos.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(datos))
+}
+
+fn sustituir_entidades(texto: &str) -> String {
+    let mut salida = String::with_capacity(texto.len());
+    let chars: Vec<char> = texto.chars().collect();
+    let mut i = 0;
+    const XML: &[&str] = &["amp", "lt", "gt", "quot", "apos"];
+    while i < chars.len() {
+        if chars[i] == '&' {
+            let mut j = i + 1;
+            while j < chars.len() && j - i <= 12 && (chars[j].is_alphanumeric() || chars[j] == '#') {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == ';' && j > i + 1 {
+                let nombre: String = chars[i + 1..j].iter().collect();
+                if XML.contains(&nombre.as_str()) {
+                    salida.extend(&chars[i..=j]);
+                } else if let Some(s) = super::html::decodificar_entidad(&format!("&{nombre};")) {
+                    salida.push_str(&s);
+                } else {
+                    salida.push(' ');
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        salida.push(chars[i]);
+        i += 1;
+    }
+    salida
+}
+
+fn abrir(ruta: &Path) -> Result<ZipArchive<std::fs::File>, String> {
+    let f = std::fs::File::open(ruta).map_err(|e| format!("no pude abrir «{}»: {e}", ruta.display()))?;
+    ZipArchive::new(f).map_err(|e| format!("«{}» no es un EPUB legible: {e}", ruta.display()))
+}
+
+fn leer_archivo(z: &mut ZipArchive<std::fs::File>, nombre: &str) -> Result<Vec<u8>, String> {
+    let mut entrada = z
+        .by_name(nombre)
+        .map_err(|_| format!("falta «{nombre}» dentro del EPUB"))?;
+    // Un archivo interno descomunal (EPUB dañado o malicioso) agotaría la
+    // memoria del daemon residente; ningún capítulo real se acerca a esto.
+    const TOPE: u64 = 64 * 1024 * 1024;
+    if entrada.size() > TOPE {
+        return Err(format!("«{nombre}» dentro del EPUB es demasiado grande ({} MB)", entrada.size() / (1024 * 1024)));
+    }
+    let mut datos = Vec::new();
+    entrada
+        .read_to_end(&mut datos)
+        .map_err(|e| format!("no pude leer «{nombre}»: {e}"))?;
+    Ok(datos)
+}
+
+fn contiene(z: &mut ZipArchive<std::fs::File>, nombre: &str) -> bool {
+    z.by_name(nombre).is_ok()
+}
+
+/// Decodifica %XX de un href (percent-encoding) como bytes UTF-8.
+pub fn percent_decodificar(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut salida: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 3 <= bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                salida.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        salida.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&salida).into_owned()
+}
+
+/// Une una ruta relativa del zip desde una carpeta base, normalizando `.`/`..`.
+pub fn ruta_zip(base: &str, href: &str) -> String {
+    let href = href.split('#').next().unwrap_or("");
+    let mut partes: Vec<&str> = Vec::new();
+    if !base.is_empty() {
+        partes.extend(base.split('/').filter(|p| !p.is_empty() && *p != "."));
+    }
+    for p in href.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                partes.pop();
+            }
+            otro => partes.push(otro),
+        }
+    }
+    partes.join("/")
+}
+
+struct Manifiesto {
+    base_opf: String,
+    por_id: HashMap<String, (String, String)>,
+    spine: Vec<String>,
+    toc_id: Option<String>,
+}
+
+fn manifiesto_y_spine(z: &mut ZipArchive<std::fs::File>) -> Result<Manifiesto, String> {
+    let txt_contenedor = preparar_xml(&leer_archivo(z, "META-INF/container.xml")?);
+    let contenedor = parse_xml(&txt_contenedor)?;
+    let ruta_opf = contenedor
+        .descendants()
+        .find(|e| e.is_element() && local(*e) == "rootfile")
+        .and_then(|e| attr_local(e, "full-path"))
+        .ok_or("el EPUB no dice dónde está su índice (container.xml)")?
+        .to_string();
+    let txt_opf = preparar_xml(&leer_archivo(z, &ruta_opf)?);
+    let opf = parse_xml(&txt_opf)?;
+    let mut por_id: HashMap<String, (String, String)> = HashMap::new();
+    let mut spine: Vec<String> = Vec::new();
+    let mut toc_id = None;
+    for e in opf.descendants() {
+        if !e.is_element() {
+            continue;
+        }
+        match local(e) {
+            "item" => {
+                if let Some(id) = attr_local(e, "id") {
+                    por_id.insert(
+                        id.to_string(),
+                        (
+                            attr_local(e, "href").unwrap_or("").to_string(),
+                            attr_local(e, "properties").unwrap_or("").to_string(),
+                        ),
+                    );
+                }
+            }
+            "spine" => {
+                toc_id = attr_local(e, "toc").map(|s| s.to_string());
+                spine = hijos(e, "itemref")
+                    .iter()
+                    .filter_map(|r| attr_local(*r, "idref").map(|s| s.to_string()))
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    let base_opf = ruta_opf.rsplit_once('/').map(|(b, _)| b.to_string()).unwrap_or_default();
+    Ok(Manifiesto { base_opf, por_id, spine, toc_id })
+}
+
+/// ¿El EPUB cifra capítulos (DRM)? La ofuscación de fuentes también usa
+/// encryption.xml y es normal: solo cuenta si afecta a XHTML/HTML.
+fn tiene_drm(z: &mut ZipArchive<std::fs::File>) -> bool {
+    if !contiene(z, "META-INF/encryption.xml") {
+        return false;
+    }
+    let Ok(datos) = leer_archivo(z, "META-INF/encryption.xml") else { return false };
+    let txt = preparar_xml(&datos);
+    let Ok(doc) = parse_xml(&txt) else { return false };
+    doc.descendants().any(|e| {
+        e.is_element()
+            && attr_local(e, "URI")
+                .map(|u| {
+                    let u = u.to_lowercase();
+                    u.ends_with(".xhtml") || u.ends_with(".html") || u.ends_with(".htm")
+                })
+                .unwrap_or(false)
+    })
+}
+
+fn resolver(base: &str, href: &str) -> (String, String) {
+    let (ruta, fragmento) = match href.split_once('#') {
+        Some((r, f)) => (r, f.to_string()),
+        None => (href, String::new()),
+    };
+    let ruta_dec = percent_decodificar(ruta);
+    let interna = if ruta_dec.is_empty() { String::new() } else { ruta_zip(base, &ruta_dec) };
+    (interna, percent_decodificar(&fragmento))
+}
+
+fn entradas_nav(raiz: Nodo<'_>) -> Vec<(u32, String, String)> {
+    let navs: Vec<Nodo<'_>> = raiz.descendants().filter(|e| e.is_element() && local(*e) == "nav").collect();
+    if navs.is_empty() {
+        return Vec::new();
+    }
+    let elegido = navs
+        .iter()
+        .find(|n| {
+            attr_local(**n, "type")
+                .map(|t| t.split_whitespace().any(|x| x == "toc"))
+                .unwrap_or(false)
+        })
+        .copied()
+        .unwrap_or(navs[0]);
+    let Some(ol) = primer_hijo(elegido, "ol") else { return Vec::new() };
+    let mut entradas = Vec::new();
+    recorrer_nav(ol, 0, &mut entradas);
+    entradas
+}
+
+fn recorrer_nav(ol: Nodo<'_>, nivel: u32, salida: &mut Vec<(u32, String, String)>) {
+    for li in hijos(ol, "li") {
+        let enlace = li
+            .children()
+            .find(|c| c.is_element() && (local(*c) == "a" || local(*c) == "span"));
+        let (titulo, href) = match enlace {
+            Some(a) => (
+                texto_de(a),
+                attr_local(a, "href").unwrap_or("").to_string(),
+            ),
+            None => (String::new(), String::new()),
+        };
+        if !titulo.is_empty() {
+            salida.push((nivel, titulo, href));
+        }
+        if let Some(sub) = primer_hijo(li, "ol") {
+            recorrer_nav(sub, nivel + 1, salida);
+        }
+    }
+}
+
+fn entradas_ncx(raiz: Nodo) -> Vec<(u32, String, String)> {
+    let Some(mapa) = raiz.descendants().find(|e| e.is_element() && local(*e) == "navMap") else {
+        return Vec::new();
+    };
+    let mut entradas = Vec::new();
+    recorrer_ncx(mapa, 0, &mut entradas);
+    entradas
+}
+
+fn recorrer_ncx(padre: Nodo<'_>, nivel: u32, salida: &mut Vec<(u32, String, String)>) {
+    for punto in hijos(padre, "navPoint") {
+        let titulo = primer_hijo(punto, "navLabel").map(texto_de).unwrap_or_default();
+        let href = primer_hijo(punto, "content")
+            .and_then(|c| attr_local(c, "src"))
+            .unwrap_or("")
+            .to_string();
+        if !titulo.is_empty() {
+            salida.push((nivel, titulo, href));
+        }
+        recorrer_ncx(punto, nivel + 1, salida);
+    }
+}
+
+/// Entradas del índice con su sitio en el libro: nivel, título, documento del
+/// lomo y ancla.
+pub fn entradas_epub(ruta: &Path) -> Result<Vec<Entrada>, String> {
+    let mut z = abrir(ruta)?;
+    if tiene_drm(&mut z) {
+        return Err("el EPUB está protegido con DRM y no deja leer su texto".to_string());
+    }
+    let man = manifiesto_y_spine(&mut z)?;
+    let mut por_ruta: HashMap<String, i32> = HashMap::new();
+    for (i, idref) in man.spine.iter().enumerate() {
+        if let Some((href, _)) = man.por_id.get(idref) {
+            por_ruta.insert(ruta_zip(&man.base_opf, &percent_decodificar(href)), i as i32);
+        }
+    }
+    let mut crudas: Vec<(u32, String, String)> = Vec::new();
+    let mut base_indice = man.base_opf.clone();
+    for (href, props) in man.por_id.values() {
+        if props.split_whitespace().any(|p| p == "nav") {
+            let ruta_nav = ruta_zip(&man.base_opf, &percent_decodificar(href));
+            if let Ok(datos) = leer_archivo(&mut z, &ruta_nav) {
+                let txt = preparar_xml(&datos);
+                if let Ok(doc) = parse_xml(&txt) {
+                    crudas = entradas_nav(doc.root());
+                    if !crudas.is_empty() {
+                        base_indice = ruta_nav
+                            .rsplit_once('/')
+                            .map(|(b, _)| b.to_string())
+                            .unwrap_or_default();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if crudas.is_empty() {
+        if let Some(id_ncx) = &man.toc_id {
+            if let Some((href, _)) = man.por_id.get(id_ncx) {
+                let ruta_ncx = ruta_zip(&man.base_opf, &percent_decodificar(href));
+                if let Ok(datos) = leer_archivo(&mut z, &ruta_ncx) {
+                    let txt = preparar_xml(&datos);
+                    if let Ok(doc) = parse_xml(&txt) {
+                        crudas = entradas_ncx(doc.root());
+                        if !crudas.is_empty() {
+                            base_indice = ruta_ncx
+                                .rsplit_once('/')
+                                .map(|(b, _)| b.to_string())
+                                .unwrap_or_default();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !crudas.is_empty() {
+        return Ok(crudas
+            .into_iter()
+            .map(|(nivel, titulo, href)| {
+                let (interna, fragmento) = resolver(&base_indice, &href);
+                let spine = por_ruta.get(&interna).copied().unwrap_or(-1);
+                Entrada::new(nivel, titulo, Destino::Spine { indice: spine, fragmento })
+            })
+            .collect());
+    }
+    // Sin índice usable: manda el encabezado del cuerpo de cada documento.
+    let mut entradas = Vec::new();
+    for (i, idref) in man.spine.iter().enumerate() {
+        let Some((href, _)) = man.por_id.get(idref) else { continue };
+        let interna = ruta_zip(&man.base_opf, &percent_decodificar(href));
+        let Ok(datos) = leer_archivo(&mut z, &interna) else { continue };
+        let txt = preparar_xml(&datos);
+        let Ok(doc) = parse_xml(&txt) else { continue };
+        let mut titulo = String::new();
+        for e in doc.descendants() {
+            if e.is_element() && matches!(local(e), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+                let t = texto_de(e);
+                if !t.is_empty() {
+                    titulo = t;
+                    break;
+                }
+            }
+        }
+        if titulo.is_empty() {
+            if let Some(t) = doc.descendants().find(|e| e.is_element() && local(*e) == "title") {
+                titulo = texto_de(t);
+            }
+        }
+        entradas.push(Entrada::new(
+            0,
+            if titulo.is_empty() { format!("Sección {}", i + 1) } else { titulo },
+            Destino::Spine { indice: i as i32, fragmento: String::new() },
+        ));
+    }
+    Ok(entradas)
+}
+
+const BLOQUES_XHTML: &[&str] = &[
+    "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "pre", "tr", "td", "th",
+    "figcaption", "dt", "dd", "caption", "div", "section", "article",
+];
+
+struct EstadoExtraccion {
+    activo: bool,
+    parar: bool,
+    trozos: Vec<String>,
+    actual: String,
+}
+
+impl EstadoExtraccion {
+    fn cerrar(&mut self) {
+        let texto = self.actual.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !texto.is_empty() {
+            self.trozos.push(texto);
+        }
+        self.actual.clear();
+    }
+}
+
+fn extraer_texto(doc: &roxmltree::Document, ancla_ini: Option<roxmltree::NodeId>, ancla_fin: Option<roxmltree::NodeId>) -> String {
+    let mut estado = EstadoExtraccion { activo: ancla_ini.is_none(), parar: false, trozos: Vec::new(), actual: String::new() };
+    recorrer(doc.root(), &mut estado, ancla_ini, ancla_fin);
+    estado.cerrar();
+    estado.trozos.join("\n\n")
+}
+
+fn recorrer(nodo: Nodo<'_>, estado: &mut EstadoExtraccion, ancla_ini: Option<roxmltree::NodeId>, ancla_fin: Option<roxmltree::NodeId>) {
+    if estado.parar {
+        return;
+    }
+    if let Some(fin) = ancla_fin {
+        if nodo.id() == fin {
+            estado.activo = false;
+            estado.parar = true;
+            return;
+        }
+    }
+    if let Some(ini) = ancla_ini {
+        if nodo.id() == ini {
+            estado.activo = true;
+        }
+    }
+    if nodo.is_text() {
+        if estado.activo {
+            estado.actual.push_str(nodo.text().unwrap_or(""));
+        }
+        return;
+    }
+    if !nodo.is_element() {
+        for hijo in nodo.children() {
+            recorrer(hijo, estado, ancla_ini, ancla_fin);
+            if estado.parar {
+                break;
+            }
+        }
+        return;
+    }
+    let tag = local(nodo);
+    if matches!(tag, "script" | "style" | "head") {
+        return;
+    }
+    if tag == "br" {
+        if estado.activo {
+            estado.cerrar();
+        }
+        return;
+    }
+    let es_bloque = BLOQUES_XHTML.contains(&tag);
+    if es_bloque && estado.activo {
+        estado.cerrar();
+    }
+    for hijo in nodo.children() {
+        recorrer(hijo, estado, ancla_ini, ancla_fin);
+        if estado.parar {
+            break;
+        }
+    }
+    if es_bloque && estado.activo {
+        estado.cerrar();
+    }
+}
+
+fn buscar_ancla(doc: &roxmltree::Document, fragmento: &str) -> Option<roxmltree::NodeId> {
+    if fragmento.is_empty() {
+        return None;
+    }
+    doc.descendants()
+        .find(|e| e.is_element() && (attr_local(*e, "id") == Some(fragmento) || attr_local(*e, "name") == Some(fragmento)))
+        .map(|e| e.id())
+}
+
+/// El elemento que es el comienzo de esta entrada, buscado por su texto
+/// (el título del índice y el encabezado del cuerpo no siempre coinciden).
+fn ancla_por_titulo(doc: &roxmltree::Document, titulo: &str) -> Option<roxmltree::NodeId> {
+    use crate::limpieza::{normalizar, tokens};
+    let objetivo = normalizar(titulo);
+    let tokens_obj = tokens(titulo);
+    if objetivo.is_empty() || tokens_obj.is_empty() {
+        return None;
+    }
+    let mut mejor: Option<roxmltree::NodeId> = None;
+    let mut mejor_score = 0.0f64;
+    for grupo in [&["h1", "h2", "h3", "h4", "h5", "h6"][..], &["p", "div", "strong", "b"][..]] {
+        for e in doc.descendants() {
+            if !e.is_element() || !grupo.contains(&local(e)) {
+                continue;
+            }
+            let texto_e = normalizar(&texto_de(e));
+            if texto_e.is_empty() {
+                continue;
+            }
+            if texto_e == objetivo {
+                return Some(e.id());
+            }
+            let tokens_e = tokens(&texto_de(e));
+            if tokens_e.is_empty() {
+                continue;
+            }
+            let comun = tokens_obj.intersection(&tokens_e).count() as f64;
+            let score = comun / tokens_obj.len().min(tokens_e.len()) as f64;
+            if score > mejor_score {
+                mejor_score = score;
+                mejor = Some(e.id());
+            }
+        }
+    }
+    if mejor_score >= 0.6 { mejor } else { None }
+}
+
+fn desde_el_principio(entradas: &[Entrada], i: usize) -> Option<usize> {
+    for j in (i + 1)..entradas.len() {
+        if entradas[j].nivel <= entradas[i].nivel {
+            break;
+        }
+        if let Destino::Spine { indice, .. } = entradas[j].destino {
+            if indice >= 0 {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+fn spine_de(e: &Entrada) -> i32 {
+    match e.destino {
+        Destino::Spine { indice, .. } => indice,
+        _ => -1,
+    }
+}
+
+fn fragmento_de(e: &Entrada) -> String {
+    match &e.destino {
+        Destino::Spine { fragmento, .. } => fragmento.clone(),
+        _ => String::new(),
+    }
+}
+
+fn extraer_epub(ruta: &Path, ini: &Entrada, fin: Option<&Entrada>) -> Result<String, String> {
+    let mut z = abrir(ruta)?;
+    let man = manifiesto_y_spine(&mut z)?;
+    // Alineado con el lomo completo (como `por_ruta` en `entradas_epub`): un
+    // `idref` sin entrada en el manifiesto deja hueco en vez de desplazar.
+    let documentos: Vec<Option<String>> = man
+        .spine
+        .iter()
+        .map(|r| man.por_id.get(r).map(|(h, _)| ruta_zip(&man.base_opf, &percent_decodificar(h))))
+        .collect();
+    let ini_spine = spine_de(ini);
+    let ultimo = match fin {
+        None => documentos.len() as i32 - 1,
+        Some(f) => spine_de(f),
+    };
+    let mut partes: Vec<String> = Vec::new();
+    for s in ini_spine..=ultimo {
+        if s < 0 || s as usize >= documentos.len() {
+            continue;
+        }
+        let Some(nombre) = documentos[s as usize].as_ref() else { continue };
+        let Ok(datos) = leer_archivo(&mut z, nombre) else { continue };
+        let txt = preparar_xml(&datos);
+        let Ok(doc) = parse_xml(&txt) else { continue };
+        let mut ini_el: Option<roxmltree::NodeId> = None;
+        let mut fin_el: Option<roxmltree::NodeId> = None;
+        if s == ini_spine {
+            ini_el = buscar_ancla(&doc, &fragmento_de(ini)).or_else(|| ancla_por_titulo(&doc, &ini.titulo));
+        }
+        if let Some(f) = fin {
+            if s == spine_de(f) {
+                fin_el = buscar_ancla(&doc, &fragmento_de(f)).or_else(|| ancla_por_titulo(&doc, &f.titulo));
+            }
+        }
+        if let Some(f) = fin {
+            if s == spine_de(f) && fin_el.is_none() {
+                if s == ini_spine {
+                    return Err("no se puede separar este capítulo del siguiente dentro del mismo documento (los títulos del índice no coinciden con los encabezados)".to_string());
+                }
+                fin_el = doc
+                    .descendants()
+                    .find(|e| e.is_element() && matches!(local(*e), "h1" | "h2" | "h3" | "h4" | "h5" | "h6"))
+                    .map(|e| e.id());
+                if fin_el.is_none() {
+                    continue;
+                }
+            }
+        }
+        if s == ini_spine && ini_el.is_none() && (!fragmento_de(ini).is_empty() || ini_spine > 0) {
+            return Err("no se encontró el comienzo del capítulo en el documento (su entrada del índice apunta a un ancla que no existe)".to_string());
+        }
+        let texto = extraer_texto(&doc, ini_el, fin_el);
+        if !texto.is_empty() {
+            partes.push(texto);
+        }
+    }
+    Ok(partes.join("\n\n"))
+}
+
+pub fn texto_capitulo_epub(
+    ruta: &Path,
+    entradas: &[Entrada],
+    i: usize,
+    incluir_hijos: bool,
+) -> Result<String, String> {
+    let ini = &entradas[i];
+    let fin = if incluir_hijos {
+        siguiente_tras_valida(entradas, i, |e| spine_de(e) >= 0)
+    } else {
+        entradas[i + 1..].iter().find(|e| spine_de(e) >= 0)
+    };
+    if spine_de(ini) < 0 {
+        match desde_el_principio(entradas, i) {
+            None => return Ok(ini.titulo.clone()),
+            Some(hijo) => {
+                let texto = extraer_epub(ruta, &entradas[hijo], fin)?;
+                return Ok(con_titulo(&ini.titulo, &texto));
+            }
+        }
+    }
+    let texto = extraer_epub(ruta, ini, fin)?;
+    Ok(con_titulo(&ini.titulo, &texto))
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    fn crear_epub(nombre: &str, archivos: &[(&str, &str)]) -> std::path::PathBuf {
+        let ruta = std::env::temp_dir().join(format!("sumatra-libra-{nombre}-{}", std::process::id()));
+        let f = std::fs::File::create(&ruta).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opciones = SimpleFileOptions::default();
+        for (nombre_archivo, contenido) in archivos {
+            z.start_file(*nombre_archivo, opciones).unwrap();
+            z.write_all(contenido.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+        ruta
+    }
+
+    const CONTENEDOR: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+
+    fn opf_nav() -> String {
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"id\">p</dc:identifier><dc:title>P</dc:title></metadata><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/><item id=\"c1\" href=\"c1.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/></spine></package>".to_string()
+    }
+
+    #[test]
+    fn nav_anidado_y_textos() {
+        let capitulo = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>x</title></head><body><h1>Capítulo 1</h1><p>Texto del capítulo uno.</p><h2 id=\"s\">Sección 1.1</h2><p>Texto de la sección.</p><h3 id=\"d\">Detalle</h3><p>Texto del detalle.</p><h1 id=\"cap2\">Capítulo 2</h1><p>Texto del capítulo dos.</p></body></html>";
+        let nav = "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>Nav</title></head><body><nav epub:type=\"toc\"><ol><li><a href=\"c1.xhtml\">Capítulo 1</a><ol><li><a href=\"c1.xhtml#s\">Sección 1.1</a><ol><li><a href=\"c1.xhtml#d\">Detalle</a></li></ol></li></ol></li><li><a href=\"no-existe.xhtml\">Fuera</a></li><li><a href=\"c1.xhtml#cap2\">Capítulo 2</a></li></ol></nav></body></html>";
+        let ruta = crear_epub(
+            "nav.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", &opf_nav()),
+                ("OEBPS/c1.xhtml", capitulo),
+                ("OEBPS/nav.xhtml", nav),
+            ],
+        );
+        let entradas = entradas_epub(&ruta).unwrap();
+        assert_eq!(
+            super::super::a_texto(&entradas),
+            "Capítulo 1\n  Sección 1.1\n    Detalle\nFuera\nCapítulo 2"
+        );
+        let t1 = texto_capitulo_epub(&ruta, &entradas, 0, true).unwrap();
+        assert!(t1.contains("Texto del capítulo uno.") && t1.contains("Texto del detalle."), "{t1}");
+        assert!(!t1.contains("Texto del capítulo dos."), "{t1}");
+        let tsec = texto_capitulo_epub(&ruta, &entradas, 1, true).unwrap();
+        assert!(tsec.contains("Texto de la sección.") && !tsec.contains("Texto del capítulo dos."), "{tsec}");
+        let tseccion_sola = texto_capitulo_epub(&ruta, &entradas, 1, false).unwrap();
+        assert!(tseccion_sola.contains("Texto de la sección.") && !tseccion_sola.contains("Texto del detalle."), "{tseccion_sola}");
+        assert!(matches!(entradas[3].destino, Destino::Spine { indice: -1, .. }));
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn ncx_sin_fragmentos() {
+        let opf = opf_nav()
+            .replace("id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"", "id=\"ncx\" href=\"toc.ncx\" media-type=\"application/x-dtbncx+xml\"")
+            .replace("<spine>", "<spine toc=\"ncx\">");
+        let ncx = "<html xmlns=\"http://www.daisy.org/2005/06/08/dtb/\"><head></head><docTitle><text>P</text></docTitle><navMap><navPoint id=\"n1\"><navLabel><text>Uno</text></navLabel><content src=\"c1.xhtml\"/><navPoint id=\"n2\"><navLabel><text>Dos</text></navLabel><content src=\"c1.xhtml\"/></navPoint></navPoint><navPoint id=\"n3\"><navLabel><text>Tres</text></navLabel><content src=\"c1.xhtml\"/></navPoint></navMap></html>";
+        // El NCX real no lleva prefijo <html>; se prueba también así (roxmltree lo acepta como raíz).
+        let cuerpo = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>Uno</h1><p>Texto de Uno.</p><h2>Dos</h2><p>Texto de Dos.</p><h1>Tres</h1><p>Texto de Tres.</p></body></html>";
+        let ruta = crear_epub(
+            "ncx.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", &opf),
+                ("OEBPS/c1.xhtml", cuerpo),
+                ("OEBPS/toc.ncx", ncx),
+            ],
+        );
+        let entradas = entradas_epub(&ruta).unwrap();
+        assert_eq!(super::super::a_texto(&entradas), "Uno\n  Dos\nTres");
+        let t0 = texto_capitulo_epub(&ruta, &entradas, 0, true).unwrap();
+        assert!(t0.contains("Texto de Uno.") && t0.contains("Texto de Dos.") && !t0.contains("Texto de Tres."), "{t0}");
+        let t1 = texto_capitulo_epub(&ruta, &entradas, 1, true).unwrap();
+        assert!(t1.contains("Texto de Dos.") && !t1.contains("Texto de Tres."), "{t1}");
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn entidades_subcarpeta_sin_indice_drm_y_parte() {
+        // Entidades HTML sin DTD.
+        let nav = "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><nav epub:type=\"toc\"><ol><li><a href=\"c1.xhtml\">Cap&iacute;tulo&nbsp;1</a></li></ol></nav></body></html>";
+        let ruta = crear_epub(
+            "entidades.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", &opf_nav()),
+                ("OEBPS/c1.xhtml", "<html><body><h1>Cap&iacute;tulo&nbsp;1</h1><p>Uno&mdash;dos.</p></body></html>"),
+                ("OEBPS/nav.xhtml", nav),
+            ],
+        );
+        let e = entradas_epub(&ruta).unwrap();
+        assert_eq!(e[0].titulo, "Capítulo 1");
+        assert!(texto_capitulo_epub(&ruta, &e, 0, true).unwrap().contains("Uno—dos."));
+        let _ = std::fs::remove_file(&ruta);
+
+        // Nav en subcarpeta: hrefs relativos al nav.
+        let opf2 = opf_nav().replace("href=\"nav.xhtml\"", "href=\"nav/nav.xhtml\"");
+        let nav2 = nav.replace("href=\"c1.xhtml\"", "href=\"../c1.xhtml\"");
+        let ruta2 = crear_epub(
+            "subcarpeta.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", &opf2),
+                ("OEBPS/c1.xhtml", "<html><body><h1>Capítulo 1</h1><p>Texto.</p></body></html>"),
+                ("OEBPS/nav/nav.xhtml", &nav2),
+            ],
+        );
+        let e2 = entradas_epub(&ruta2).unwrap();
+        assert!(matches!(e2[0].destino, Destino::Spine { indice: 0, .. }));
+        assert!(texto_capitulo_epub(&ruta2, &e2, 0, true).unwrap().contains("Texto."));
+        let _ = std::fs::remove_file(&ruta2);
+
+        // Sin índice: manda el h1 del cuerpo, no el <title>.
+        let opf3 = "<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\"><metadata xmlns:dc=\"http://www.idpf.org/2007/opf\"><dc:title>L</dc:title></metadata><manifest><item id=\"a\" href=\"a.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"a\"/></spine></package>";
+        let ruta3 = crear_epub(
+            "sin-indice.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", opf3),
+                ("OEBPS/a.xhtml", "<html><head><title>El libro</title></head><body><h1>Primero</h1><p>Uno.</p></body></html>"),
+            ],
+        );
+        assert_eq!(entradas_epub(&ruta3).unwrap()[0].titulo, "Primero");
+        let _ = std::fs::remove_file(&ruta3);
+
+        // DRM en XHTML: error claro. Fuentes ofuscadas: se lee igual.
+        let ruta4 = crear_epub(
+            "drm.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", opf3),
+                ("OEBPS/a.xhtml", "<html><body><h1>Uno</h1></body></html>"),
+                ("META-INF/encryption.xml", "<encryption><EncryptedData><CipherData><CipherReference URI=\"OEBPS/a.xhtml\"/></CipherData></EncryptedData></encryption>"),
+            ],
+        );
+        let err = entradas_epub(&ruta4).unwrap_err();
+        assert!(err.contains("DRM"), "{err}");
+        let ruta5 = crear_epub(
+            "fuentes.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", opf3),
+                ("OEBPS/a.xhtml", "<html><body><h1>Uno</h1></body></html>"),
+                ("META-INF/encryption.xml", "<encryption><EncryptedData><CipherData><CipherReference URI=\"OEBPS/f.otf\"/></CipherData></EncryptedData></encryption>"),
+            ],
+        );
+        assert_eq!(entradas_epub(&ruta5).unwrap()[0].titulo, "Uno");
+        let _ = std::fs::remove_file(&ruta4);
+        let _ = std::fs::remove_file(&ruta5);
+
+        // «Parte I» (span) sin destino: se copia con su capítulo.
+        let nav10 = "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><nav epub:type=\"toc\"><ol><li><span>Parte I</span><ol><li><a href=\"c1.xhtml\">Capítulo 1</a></li></ol></li></ol></nav></body></html>";
+        let ruta10 = crear_epub(
+            "parte.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", &opf_nav()),
+                ("OEBPS/c1.xhtml", "<html><body><h1>Capítulo 1</h1><p>Texto del capítulo.</p></body></html>"),
+                ("OEBPS/nav.xhtml", nav10),
+            ],
+        );
+        let e10 = entradas_epub(&ruta10).unwrap();
+        assert!(matches!(e10[0].destino, Destino::Spine { indice: -1, .. })); assert!(matches!(e10[1].destino, Destino::Spine { indice: 0, .. }));
+        let t10 = texto_capitulo_epub(&ruta10, &e10, 0, true).unwrap();
+        assert!(t10.contains("Parte I") && t10.contains("Texto del capítulo."), "{t10}");
+        let _ = std::fs::remove_file(&ruta10);
+
+        // Títulos del índice ≠ encabezados del cuerpo: aun así corta bien.
+        let nav13 = "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><nav epub:type=\"toc\"><ol><li><a href=\"c1.xhtml\">Capítulo 1</a></li><li><a href=\"c1.xhtml\">Capítulo 2</a></li></ol></nav></body></html>";
+        let ruta13 = crear_epub(
+            "titulos-distintos.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", &opf_nav()),
+                ("OEBPS/c1.xhtml", "<html><body><h1>Capítulo 1.</h1><p>Texto uno.</p><h1>2. Capítulo segundo</h1><p>Texto dos.</p></body></html>"),
+                ("OEBPS/nav.xhtml", nav13),
+            ],
+        );
+        let e13 = entradas_epub(&ruta13).unwrap();
+        let t1 = texto_capitulo_epub(&ruta13, &e13, 0, true).unwrap();
+        assert!(t1.contains("Texto uno.") && !t1.contains("Texto dos."), "{t1}");
+        let t2 = texto_capitulo_epub(&ruta13, &e13, 1, true).unwrap();
+        assert!(t2.contains("Texto dos.") && !t2.contains("Texto uno."), "{t2}");
+        let _ = std::fs::remove_file(&ruta13);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decodificar_bytes_xml;
+
+    fn utf16(texto: &str, be: bool, bom: bool) -> Vec<u8> {
+        let mut v = Vec::new();
+        if bom {
+            v.extend(if be { [0xFE, 0xFF] } else { [0xFF, 0xFE] });
+        }
+        for u in texto.encode_utf16() {
+            v.extend(if be { u.to_be_bytes() } else { u.to_le_bytes() });
+        }
+        v
+    }
+
+    #[test]
+    fn utf16_be_y_sin_bom_se_decodifican() {
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><p>Según la autora</p>";
+        for (be, bom) in [(true, true), (false, true), (true, false), (false, false)] {
+            let texto = decodificar_bytes_xml(&utf16(xml, be, bom));
+            assert_eq!(texto.trim_start_matches('\u{feff}'), xml, "be={be} bom={bom}");
+        }
+    }
+}

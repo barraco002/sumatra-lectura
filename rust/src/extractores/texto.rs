@@ -1,0 +1,188 @@
+﻿//! Markdown y texto plano: encabezados `#` (fuera de bloques de código) o
+//! líneas tipo «Capítulo N». Paridad con `entradas_texto` del kit Python.
+
+use super::{Entrada, Destino, con_titulo, nombre_sin_extension};
+use std::path::Path;
+
+pub fn leer_texto(ruta: &Path) -> Result<String, String> {
+    let datos = std::fs::read(ruta).map_err(|e| format!("no pude leer «{}»: {e}", ruta.display()))?;
+    Ok(crate::entorno::decode_text_like_python(&datos))
+}
+
+fn encabezado_md(linea: &str) -> Option<(u32, String)> {
+    let t = linea.trim_end();
+    let nivel = t.chars().take_while(|&c| c == '#').count();
+    if nivel == 0 || nivel > 6 {
+        return None;
+    }
+    let resto = &t[nivel..];
+    if !resto.starts_with(|c: char| c.is_whitespace()) && !resto.is_empty() {
+        return None;
+    }
+    let titulo = resto.trim().trim_end_matches('#').trim();
+    if titulo.is_empty() {
+        None
+    } else {
+        Some(((nivel - 1) as u32, titulo.to_string()))
+    }
+}
+
+const PALABRAS_CAPITULO: &[&str] = &[
+    "capitulo", "parte", "seccion", "libro", "prologo", "epilogo", "introduccion", "conclusion",
+    "apendice",
+];
+
+const ORDINALES: &[&str] = &[
+    "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "primero", "primera", "segundo",
+    "segunda", "tercero", "tercera", "cuarto", "cuarta", "quinto", "quinta", "sexto", "sexta",
+    "septimo", "septima", "octavo", "octava", "noveno", "novena", "decimo", "decima",
+];
+
+/// «CAPÍTULO 1», «Parte I», «Libro segundo»… pero no prosa como «parte de la casa».
+pub fn parece_encabezado(linea: &str) -> bool {
+    if linea.chars().count() >= 120 || linea.trim_end().ends_with('.') {
+        return false;
+    }
+    let recortada = linea.trim_start();
+    let primera: String = recortada.chars().take_while(|c| c.is_alphabetic()).collect();
+    if primera.is_empty() || !PALABRAS_CAPITULO.contains(&crate::limpieza::sin_tildes(&primera).as_str()) {
+        return false;
+    }
+    // La palabra clave debe ser palabra completa.
+    let tras = &recortada[primera.len()..];
+    if tras.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false) {
+        return false;
+    }
+    if linea.split_whitespace().count() > 8 {
+        return false;
+    }
+    let resto = tras.trim().trim_matches(|c| matches!(c, ' ' | '.' | ':' | '-' | '–' | '—'));
+    if resto.is_empty() {
+        return true;
+    }
+    let primero = resto.split_whitespace().next().unwrap_or("").trim_matches(|c| matches!(c, '.' | ',' | ':' | ';'));
+    let primero_ok = primero.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+        || ORDINALES.contains(&crate::limpieza::sin_tildes(primero).as_str());
+    if primero_ok {
+        return true;
+    }
+    let tiene_mayus = resto.chars().any(|c| c.is_alphabetic() && c.is_uppercase());
+    let todo_mayus = resto.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase());
+    tiene_mayus && todo_mayus
+}
+
+pub fn entradas_texto(ruta: &Path) -> Result<Vec<Entrada>, String> {
+    let lineas: Vec<String> = leer_texto(ruta)?.lines().map(|s| s.to_string()).collect();
+    let mut marcas: Vec<(u32, String, usize)> = Vec::new();
+    let mut en_codigo = false;
+    for (n, linea) in lineas.iter().enumerate() {
+        if linea.trim_start().starts_with("```") || linea.trim_start().starts_with("~~~") {
+            en_codigo = !en_codigo;
+            continue;
+        }
+        if en_codigo {
+            continue;
+        }
+        if let Some((nivel, titulo)) = encabezado_md(linea) {
+            marcas.push((nivel, titulo, n));
+        }
+    }
+    if marcas.is_empty() {
+        for (n, linea) in lineas.iter().enumerate() {
+            if parece_encabezado(linea) {
+                marcas.push((0, linea.trim().to_string(), n));
+            }
+        }
+    }
+    if marcas.is_empty() {
+        return Ok(vec![Entrada::new(0, nombre_sin_extension(ruta), Destino::Linea(0))]);
+    }
+    Ok(marcas
+        .into_iter()
+        .map(|(nivel, titulo, n)| Entrada::new(nivel, titulo, Destino::Linea(n)))
+        .collect())
+}
+
+pub fn texto_capitulo_texto(ruta: &Path, entradas: &[Entrada], i: usize, incluir_hijos: bool) -> Result<String, String> {
+    let lineas: Vec<String> = leer_texto(ruta)?.lines().map(|s| s.to_string()).collect();
+    let ini = match entradas[i].destino {
+        Destino::Linea(n) => n,
+        _ => return Err("la entrada no es de texto plano".into()),
+    };
+    let hasta = super::cierre(entradas, i, incluir_hijos, |_| true)
+        .map(|e| match e.destino { Destino::Linea(n) => n, _ => lineas.len() })
+        .unwrap_or(lineas.len());
+    let mut cuerpo: Vec<String> = Vec::new();
+    let mut en_codigo = false;
+    for linea in &lineas[ini..hasta.min(lineas.len())] {
+        if linea.trim_start().starts_with("```") || linea.trim_start().starts_with("~~~") {
+            en_codigo = !en_codigo;
+            cuerpo.push(linea.clone());
+            continue;
+        }
+        match if en_codigo { None } else { encabezado_md(linea) } {
+            Some((_, titulo)) => cuerpo.push(titulo),
+            None => cuerpo.push(linea.clone()),
+        }
+    }
+    Ok(con_titulo(&entradas[i].titulo, &cuerpo.join("\n").trim().to_string()))
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use std::io::Write;
+
+    fn temporal(nombre: &str, contenido: &[u8]) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("sumatra-libra-test-{nombre}-{}", std::process::id()));
+        std::fs::write(&p, contenido).unwrap();
+        let _ = std::io::stderr().flush();
+        p
+    }
+
+    #[test]
+    fn markdown_y_texto() {
+        let md = temporal("capitulos.md", b"# Uno\n\nTexto uno.\n\n## Uno A\n\nSub.\n\n# Dos\n\nTexto dos.\n");
+        let e = entradas_texto(&md).unwrap();
+        assert_eq!(e.iter().map(|x| x.titulo.as_str()).collect::<Vec<_>>(), vec!["Uno", "Uno A", "Dos"]);
+        assert_eq!(
+            texto_capitulo_texto(&md, &e, 0, true).unwrap(),
+            "Uno\n\nTexto uno.\n\nUno A\n\nSub."
+        );
+        assert_eq!(texto_capitulo_texto(&md, &e, 2, true).unwrap(), "Dos\n\nTexto dos.");
+        // «Copiar solo esta sección»: el padre sin sus subsecciones.
+        assert_eq!(texto_capitulo_texto(&md, &e, 0, false).unwrap(), "Uno\n\nTexto uno.");
+
+        let txt = temporal("capitulos.txt", "Introducción\n\nAlgo.\n\nCAPÍTULO 1\n\nCuerpo uno.\n\nCAPÍTULO 2\n\nCuerpo dos.\n".as_bytes());
+        let e = entradas_texto(&txt).unwrap();
+        assert_eq!(texto_capitulo_texto(&txt, &e, 1, true).unwrap(), "CAPÍTULO 1\n\nCuerpo uno.");
+
+        let codigo = temporal("codigo.md", b"# Uno\n\n```\n# no es capitulo\n```\n\n# Dos\n");
+        let e = entradas_texto(&codigo).unwrap();
+        assert_eq!(e.iter().map(|x| x.titulo.as_str()).collect::<Vec<_>>(), vec!["Uno", "Dos"]);
+
+        let prosa = temporal("prosa.txt", "parte de la casa estaba vacía.\n\nCAPÍTULO 1\n\nCuerpo.\n".as_bytes());
+        let e = entradas_texto(&prosa).unwrap();
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].titulo, "CAPÍTULO 1");
+
+        // UTF-16 del Bloc de notas.
+        let mut u16bytes = vec![0xFFu8, 0xFE];
+        for u in "CAPÍTULO 1\n\nCuerpo.\n".encode_utf16() {
+            u16bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let unico = temporal("unico.txt", &u16bytes);
+        let e = entradas_texto(&unico).unwrap();
+        assert_eq!(texto_capitulo_texto(&unico, &e, 0, true).unwrap(), "CAPÍTULO 1\n\nCuerpo.");
+        let _ = std::fs::remove_file(&md);
+    }
+
+    #[test]
+    fn encabezados_de_texto_plano() {
+        assert!(parece_encabezado("Libro segundo"));
+        assert!(parece_encabezado("Capítulo primero"));
+        assert!(!parece_encabezado("Capítulo 1 fue el mejor."));
+        assert!(!parece_encabezado("parte de la casa estaba vacía"));
+    }
+}

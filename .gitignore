@@ -5,9 +5,33 @@ lecturas/portadas/
 lecturas/ventana.ini
 respaldos/
 privado/
+# Sumatra Lectura: la copia de Sumatra con su configuración y su historial
+sumatra/
 
 # Generados
 tokens.json
+iconos/
 __pycache__/
 *.pyc
 *.tmp
+
+# Sumatra Libra (Rust): artefactos de compilación reproducibles con cargo
+rust/target/
+sumatra-libra.exe
+pdfium.dll
+rust/assets/sumatra-libra.ico
+SumatraLibra.exe
+*.dll
+*.exe
+*.log
+
+# Capturas temporales locales (nunca al repo público)
+/cap*.png
+/captura*.png
+/capturas/
+
+# Notas locales privadas (rutas personales; no subir)
+HANDOFF-COPIADOR.md
+
+# Planes locales de agentes (rutas de esta máquina; no subir)
+docs/superpowers/

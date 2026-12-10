@@ -4,7 +4,8 @@
 
 Sumatra guarda la miniatura de cada documento del Inicio como <md5 de la ruta>.png de 212x150 en sumatrapdfcache;
 aquí se reemplaza por la tapa completa. Antes de escribir la configuración se guarda un respaldo
-(se restaura con «tema_sumatra.py --deshacer»).
+(se restaura con «calibre-debug -e tema_sumatra.py -- --deshacer»).
+Si existe Sumatra Lectura (tema_sumatra.py --aparte), trabaja sobre ella y no sobre el Sumatra instalado.
 """
 import hashlib, os, re, sys
 
@@ -61,49 +62,63 @@ def main():
         print('Todavía no existe la configuración de Sumatra. Ábrelo y ciérralo una vez, y vuelve a ejecutar esto.')
         return 1
     datos = indice.actualizar()
-    original = t = tema_sumatra.leer(ajustes)
-    for clave, valor in (('NoHomeTab', 'false'), ('ShowStartPage', 'true'), ('RestoreSession', 'false'),
-                         ('HomePageSortByFrequentlyRead', 'false')):
-        t = tema_sumatra.poner(t, clave, valor)
-    if not LISTA.search(t):
-        t = t.rstrip('\n') + '\nFileStates [\n]\n'
-    m = LISTA.search(t)
-    existentes = ENTRADA.findall(m.group(1))
-    en_sumatra = {indice.clave(_ruta_de(e)) for e in existentes}
+    candidatos = [rec for rec in indice.visibles(datos) if not rec.get('falta') and not demasiado_grande(rec)]
+    # Las tapas primero (lo lento), y solo después leer-cambiar-escribir la configuración: así la ventana en la
+    # que Sumatra puede guardar su historial entre medias queda en milisegundos, no en lo que tarden las tapas.
+    portadas = sum(miniatura(os.path.join(indice.DATOS_DIR, rec['portada']), rec['ruta'])
+                   for rec in candidatos if rec.get('portada'))
+    aplicado = False
+    for _intento in range(3):
+        antes = os.path.getmtime(ajustes)
+        original = t = tema_sumatra.leer(ajustes)
+        for clave, valor in (('NoHomeTab', 'false'), ('ShowStartPage', 'true'), ('RestoreSession', 'false'),
+                             ('HomePageSortByFrequentlyRead', 'false')):
+            t = tema_sumatra.poner(t, clave, valor)
+        if not LISTA.search(t):
+            t = t.rstrip('\n') + '\nFileStates [\n]\n'
+        m = LISTA.search(t)
+        existentes = ENTRADA.findall(m.group(1))
+        en_sumatra = {indice.clave(_ruta_de(e)) for e in existentes}
 
-    portadas, nuevos = 0, []
-    for rec in indice.visibles(datos):
-        if rec.get('falta') or demasiado_grande(rec):
-            continue
-        if rec.get('portada'):
-            portadas += miniatura(os.path.join(indice.DATOS_DIR, rec['portada']), rec['ruta'])
-        # Lo leído en el visor de calibre que Sumatra todavía no tiene en su historial.
-        if indice.clave(rec['ruta']) not in en_sumatra and 'calibre' in rec.get('fuentes', []):
-            pagina = max(1, round((rec.get('progreso') or 0) * (rec.get('paginas') or 1)))
-            rec['pos_sumatra'] = str(pagina)  # así el índice no la toma por una lectura nueva en Sumatra
-            nuevos.append((rec['ultima'], f'\t[\n\t\tFilePath = {rec["ruta"]}\n\t\tOpenCount = 1\n\t\tPageNo = {pagina}\n\t]\n'))
+        nuevos = []
+        for rec in candidatos:
+            # Lo leído en el visor de calibre que Sumatra todavía no tiene en su historial.
+            if indice.clave(rec['ruta']) not in en_sumatra and 'calibre' in rec.get('fuentes', []):
+                pagina = max(1, round((rec.get('progreso') or 0) * (rec.get('paginas') or 1)))
+                rec['pos_sumatra'] = str(pagina)  # así el índice no la toma por una lectura nueva en Sumatra
+                nuevos.append((rec['ultima'], f'\t[\n\t\tFilePath = {rec["ruta"]}\n\t\tOpenCount = 1\n\t\tPageNo = {pagina}\n\t]\n'))
 
-    if nuevos and ''.join(existentes) == m.group(1):
-        # El historial de Sumatra va del más reciente al más antiguo: cada libro nuevo entra en su fecha.
-        def fecha(entrada):
-            return datos['libros'].get(indice.clave(_ruta_de(entrada)), {}).get('ultima') or ''
-        nuevos.sort(reverse=True)
-        cuerpo, i = [], 0
-        for e in existentes:
-            while i < len(nuevos) and nuevos[i][0] > fecha(e):
-                cuerpo.append(nuevos[i][1])
-                i += 1
-            cuerpo.append(e)
-        cuerpo += [texto for _, texto in nuevos[i:]]
-    else:
-        cuerpo = [m.group(1)] + [texto for _, texto in nuevos]
-    t = t[:m.start(1)] + ''.join(cuerpo) + t[m.end(1):]
+        if nuevos and ''.join(existentes) == m.group(1):
+            # El historial de Sumatra va del más reciente al más antiguo: cada libro nuevo entra en su fecha.
+            def fecha(entrada):
+                return datos['libros'].get(indice.clave(_ruta_de(entrada)), {}).get('ultima') or ''
+            nuevos.sort(reverse=True)
+            cuerpo, i = [], 0
+            for e in existentes:
+                while i < len(nuevos) and nuevos[i][0] > fecha(e):
+                    cuerpo.append(nuevos[i][1])
+                    i += 1
+                cuerpo.append(e)
+            cuerpo += [texto for _, texto in nuevos[i:]]
+        else:
+            cuerpo = [m.group(1)] + [texto for _, texto in nuevos]
+        t = t[:m.start(1)] + ''.join(cuerpo) + t[m.end(1):]
 
-    if t != original:
+        if t == original:
+            aplicado = True
+            break
         copia = tema_sumatra.respaldar(ajustes)
+        # Se comprueba después del respaldo, justo antes de escribir: la ventana restante es de milisegundos.
+        if os.path.getmtime(ajustes) != antes:
+            continue  # Sumatra acaba de guardar: se rehace sobre su versión, no se pisa
         tema_sumatra.escribir(ajustes, t)
         indice.guardar(datos)
         print('Respaldo:', copia)
+        aplicado = True
+        break
+    if not aplicado:
+        print('No pude activar Inicio: Sumatra guardó su configuración en los 3 intentos. Ciérralo y repite.')
+        return 1
     print(f'Inicio activado. Tapas: {portadas}. Agregados desde calibre: {len(nuevos)}.')
     for _, texto in nuevos:
         print('  +', os.path.basename(_ruta_de(texto)))

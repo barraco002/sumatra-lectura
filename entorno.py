@@ -2,8 +2,11 @@
 
 Cada ruta se puede forzar con una variable de entorno (SUMATRA_EXE, SUMATRA_AJUSTES, CALIBRE_CONFIG,
 CALIBRE_BIN); si no, se busca en el registro de Windows y en las ubicaciones habituales.
+
+Si existe «Sumatra Lectura» (la copia aparte que crea «tema_sumatra.py --aparte» en la carpeta sumatra\\
+del kit), el kit lee y abre los libros con ella y deja en paz el Sumatra instalado.
 """
-import ctypes, os, shutil, sys
+import codecs, ctypes, os, shutil, sys
 from ctypes import wintypes
 
 try:
@@ -12,6 +15,10 @@ except ImportError:  # fuera de Windows: solo funcionan las variables de entorno
     winreg = None
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
+# «Sumatra Lectura»: copia del Sumatra instalado con su propia configuración (modo portátil de Sumatra).
+# Una copia en otra ruta es otro programa para Sumatra: con el mismo ejecutable y -appdata, un libro
+# enviado a un perfil termina abierto en la ventana del otro.
+APARTE = os.path.join(AQUI, 'sumatra')
 
 
 def _registro(raiz, ruta, valor=''):
@@ -26,8 +33,41 @@ def _registro(raiz, ruta, valor=''):
     return None
 
 
+def _cp1252_suelto(error):
+    """Bytes sueltos que no son UTF-8, leídos como cp1252; lo que sí es UTF-8 se conserva tal cual."""
+    return error.object[error.start:error.end].decode('cp1252', errors='replace'), error.end
+
+
+codecs.register_error('sumatra_cp1252', _cp1252_suelto)
+
+
+def leer_ajustes(ruta):
+    """El texto de un SumatraPDF-settings.txt con saltos \n. Tolera un byte ANSI suelto sin reinterpretar el
+    resto: releerlo todo como cp1252 convertía «ú» en «Ãº» y Sumatra creaba entradas duplicadas."""
+    with open(ruta, 'rb') as f:
+        datos = f.read()
+    if datos[:2] in (b'\xff\xfe', b'\xfe\xff'):
+        texto = datos.decode('utf-16', errors='replace')  # un archivo cortado a medio escribir no tumba la lectura
+    else:
+        texto = datos.decode('utf-8-sig', errors='sumatra_cp1252')
+    return texto.replace('\r\n', '\n')
+
+
 def sumatra_exe():
-    if os.environ.get('SUMATRA_EXE'):
+    """El Sumatra con el que se lee: «Sumatra Lectura» si ya existe; si no, el instalado."""
+    return sumatra_aparte() or sumatra_instalado()
+
+
+def sumatra_aparte(carpeta=None):
+    """El ejecutable de «Sumatra Lectura», si ya se creó: la copia y su configuración, juntas."""
+    carpeta = carpeta or APARTE
+    exe = os.path.join(carpeta, 'SumatraPDF.exe')
+    return exe if os.path.isfile(exe) and os.path.isfile(os.path.join(carpeta, 'SumatraPDF-settings.txt')) else None
+
+
+def sumatra_instalado():
+    """El SumatraPDF del equipo: el de SUMATRA_EXE, el que dice el registro o el de las carpetas habituales."""
+    if os.environ.get('SUMATRA_EXE') and os.path.isfile(os.environ['SUMATRA_EXE']):
         return os.environ['SUMATRA_EXE']
     candidatos = []
     if winreg:
@@ -94,7 +134,9 @@ def calibre_bin():
 
 if __name__ == '__main__':
     exe = sumatra_exe()
-    print('SumatraPDF:', exe, version_de(exe))
+    print('SumatraPDF instalado:', sumatra_instalado(), version_de(sumatra_instalado()))
+    print('Sumatra Lectura:', sumatra_aparte() or 'no creado (tema_sumatra.py --aparte)')
+    print('Sumatra con el que se lee:', exe, version_de(exe))
     print('Configuración de Sumatra:', sumatra_ajustes(exe))
     print('Configuración de calibre:', calibre_config())
     print('pdfinfo/pdftoppm:', calibre_bin())

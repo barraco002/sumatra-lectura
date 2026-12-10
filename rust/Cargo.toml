@@ -1,0 +1,51 @@
+[package]
+name = "sumatra-libra"
+version = "0.1.0"
+edition = "2021"
+description = "Sumatra Libra: copiador de capítulos y temas para SumatraPDF, en Rust nativo"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "sumatra_libra"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sumatra-libra"
+path = "src/main.rs"
+
+[dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Media",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
+pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfium_latest", "thread_safe"] }
+
+[build-dependencies]
+winres = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
