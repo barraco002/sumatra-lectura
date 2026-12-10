@@ -66,6 +66,23 @@ static PAUSADO: AtomicBool = AtomicBool::new(false);
 const TIMER_GANCHO: usize = 7;
 const TIMER_GANCHO_MS: u32 = 60_000;
 static WM_TASKBAR_CREADA: AtomicU32 = AtomicU32::new(0);
+/// Gancho de foco (HWINEVENTHOOK como usize; 0 = sin gancho): el
+/// mantenimiento lo reinstala si al arrancar falló.
+static HOOK_FOCO: AtomicUsize = AtomicUsize::new(0);
+/// Atajos que no se pudieron registrar al arrancar (otro programa los tenía):
+/// el mantenimiento los reintenta cada minuto.
+static ATAJOS_PENDIENTES: Mutex<Vec<(i32, u32, &'static str)>> = Mutex::new(Vec::new());
+/// El hilo trabajador sigue vivo. Si muere, el daemon se relanza a sí mismo:
+/// sin él cada clic derecho iría al menú nativo con la bandeja en verde.
+static TRABAJADOR_VIVO: AtomicBool = AtomicBool::new(false);
+static RELANZAR_AL_SALIR: AtomicBool = AtomicBool::new(false);
+
+struct GuardiaTrabajador;
+impl Drop for GuardiaTrabajador {
+    fn drop(&mut self) {
+        TRABAJADOR_VIVO.store(false, Ordering::Relaxed);
+    }
+}
 
 fn ahora_ms() -> u64 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
@@ -118,6 +135,7 @@ struct PendingMenu {
     entradas: Vec<crate::extractores::Entrada>,
     indice: usize,
     gen: u64,
+    creado: u64,
 }
 
 static PENDING_MENU: Mutex<Option<PendingMenu>> = Mutex::new(None);
@@ -259,6 +277,39 @@ pub fn daemon_vivo() -> bool {
 }
 
 /// Si no hay daemon, lo arranca (sin ventana de consola).
+/// Si la ventana oculta del daemon no atiende mensajes en 5 s (colgado),
+/// cierra ese proceso y devuelve true. Así la vigía puede relanzarlo: el
+/// mutex solo dice que existe, no que funciona.
+pub fn terminar_si_colgado() -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK};
+    let clase: Vec<u16> = CLASE_DAEMON.encode_utf16().chain(std::iter::once(0)).collect();
+    let Ok(ventana) = (unsafe { FindWindowW(PCWSTR(clase.as_ptr()), PCWSTR::null()) }) else {
+        return false;
+    };
+    let mut resultado = 0usize;
+    let responde = unsafe {
+        SendMessageTimeoutW(ventana, 0, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, Some(&mut resultado))
+    };
+    if responde.0 != 0 {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(ventana, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    unsafe {
+        let Ok(proceso) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) else {
+            return false;
+        };
+        let ok = TerminateProcess(proceso, 3).is_ok();
+        let _ = WaitForSingleObject(proceso, 5000);
+        let _ = CloseHandle(proceso);
+        ok
+    }
+}
+
 pub fn asegurar_daemon() {
     if daemon_vivo() {
         return;
@@ -269,10 +320,7 @@ pub fn asegurar_daemon() {
 }
 
 fn spawn_sin_consola(exe: &PathBuf, args: &[&str]) {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(args).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let _ = cmd.spawn();
+    let _ = crate::entorno::lanzar_suelto(exe, args);
 }
 
 fn ajustes_instalado() -> PathBuf {
@@ -289,7 +337,20 @@ fn avisar_error(texto: String) {
     crate::bandeja::aviso("Sumatra Libra", &texto, true);
 }
 
+/// Un pánico no puede cruzar `extern "system"` (abortaría el proceso): se
+/// atrapa, se anota y el daemon sigue.
 unsafe extern "system" fn proc_daemon(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match std::panic::catch_unwind(|| unsafe { proc_daemon_interno(hwnd, msg, wparam, lparam) }) {
+        Ok(r) => r,
+        Err(_) => {
+            MENU_ABIERTO.store(false, Ordering::Relaxed);
+            crate::registro::registrar(&format!("error: pánico atendiendo el mensaje 0x{msg:X}; el daemon sigue"));
+            LRESULT(0)
+        }
+    }
+}
+
+unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
     match msg {
         WM_HOTKEY => {
@@ -340,6 +401,21 @@ unsafe extern "system" fn proc_daemon(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 crate::registro::registrar("error: no pude reinstalar el gancho (mantenimiento)");
                 crate::bandeja::cambiar_paleta(crate::icono::Paleta::Error);
             }
+            if HOOK_FOCO.load(Ordering::Relaxed) == 0 {
+                let h = crate::win32_focus::instalar();
+                if !h.is_invalid() {
+                    HOOK_FOCO.store(h.0 as usize, Ordering::Relaxed);
+                    crate::registro::registrar("gancho de foco instalado (mantenimiento)");
+                }
+            }
+            registrar_atajos(hwnd, false);
+            if !TRABAJADOR_VIVO.load(Ordering::Relaxed) {
+                crate::registro::registrar("error: el hilo trabajador murió; relanzo el daemon");
+                RELANZAR_AL_SALIR.store(true, Ordering::Relaxed);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+                }
+            }
             LRESULT(0)
         }
         x if x != 0 && x == WM_TASKBAR_CREADA.load(Ordering::Relaxed) => {
@@ -368,7 +444,7 @@ unsafe extern "system" fn proc_daemon(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             let pendiente = PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(p) = pendiente {
                 let gen = p.gen;
-                let titulo = p.entradas[p.indice].titulo.clone();
+                let titulo = p.entradas.get(p.indice).map(|e| e.titulo.clone()).unwrap_or_default();
                 // En pausa (pedida mientras se leía el libro) el menú ya no sale.
                 let eleccion = if PAUSADO.load(Ordering::Relaxed) {
                     Ok(None)
@@ -563,7 +639,15 @@ fn tarea_anticlick(x: i32, y: i32, arbol_usize: usize, raiz_usize: usize, gen: u
     // Devuelve true si el menú quedó pendiente en el bucle.
     {
         let mut pendiente = PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner());
-        *pendiente = Some(PendingMenu { x, y, ruta: ruta.clone(), entradas: entradas.clone(), indice, gen });
+        // Un menú aún sin mostrar no se pisa (saldría otro menú inesperado al
+        // cerrar el primero), salvo que sea viejo: su mensaje se perdió.
+        if pendiente
+            .as_ref()
+            .is_some_and(|p| ahora_ms().saturating_sub(p.creado) <= MENU_CADUCA_MS)
+        {
+            return false;
+        }
+        *pendiente = Some(PendingMenu { x, y, ruta: ruta.clone(), entradas: entradas.clone(), indice, gen, creado: ahora_ms() });
     }
     // La caducidad cuenta desde que el menú se pide, no desde el clic: un
     // libro lento no debe hacer que un segundo clic pise a este.
@@ -571,17 +655,13 @@ fn tarea_anticlick(x: i32, y: i32, arbol_usize: usize, raiz_usize: usize, gen: u
         MENU_DESDE.store(ahora_ms(), Ordering::Relaxed);
     }
     let destino = DAEMON_HWND.load(Ordering::Relaxed);
-    if destino == 0 {
+    let enviado = destino != 0
+        && unsafe { PostMessageW(Some(crate::arbol_sumatra::hw(destino)), WM_SHOW_MENU, WPARAM(0), LPARAM(0)) }.is_ok();
+    if !enviado {
+        PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner()).take();
         avisar_error("No pude abrir el menú contextual".into());
-        return false;
     }
-    match unsafe { PostMessageW(Some(crate::arbol_sumatra::hw(destino)), WM_SHOW_MENU, WPARAM(0), LPARAM(0)) } {
-        Ok(()) => true,
-        Err(_) => {
-            avisar_error("No pude abrir el menú contextual".into());
-            false
-        }
-    }
+    enviado
 }
 
 /// Ejecuta la opción elegida en el menú (hilo aparte, ya con el menú cerrado).
@@ -686,6 +766,7 @@ fn tarea_copiar_indice() {
 }
 
 fn bucle_trabajador(rx: Receiver<Tarea>) {
+    let _guardia = GuardiaTrabajador;
     while let Ok(tarea) = rx.recv() {
         // Un libro raro que haga entrar en pánico al extractor no debe matar
         // el hilo: sin él, cada clic derecho posterior se perdería en silencio.
@@ -720,9 +801,17 @@ pub fn daemon() -> i32 {
         crate::registro::registrar("daemon: ya hay otra instancia; salgo sin tocar nada");
         return 1;
     };
+    // Todo pánico queda en el log: si el daemon muere, que se sepa por qué.
+    let previo = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        crate::registro::registrar(&format!("pánico: {info}"));
+        previo(info);
+    }));
     let (tx, rx) = std::sync::mpsc::sync_channel::<Tarea>(64);
     let _ = TX_TAREAS.set(tx);
+    TRABAJADOR_VIVO.store(true, Ordering::Relaxed);
     std::thread::spawn(move || bucle_trabajador(rx));
+    reparar_registro_si_se_movio();
 
     // Ventana oculta dueña de hotkeys y de la bandeja.
     let mut wc: WNDCLASSW = unsafe { std::mem::zeroed() };
@@ -762,6 +851,11 @@ pub fn daemon() -> i32 {
 
     DAEMON_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
     let hook_foco = crate::win32_focus::instalar();
+    if hook_foco.is_invalid() {
+        crate::registro::registrar("aviso: gancho de foco no instalado; se reintenta cada minuto");
+    } else {
+        HOOK_FOCO.store(hook_foco.0 as usize, Ordering::Relaxed);
+    }
     // En un hilo aparte: con Sumatra ocupado, WM_SETICON puede tardar
     // segundos y este hilo es el que atiende al gancho del ratón.
     std::thread::spawn(crate::win32_focus::aplicar_a_todas);
@@ -776,33 +870,85 @@ pub fn daemon() -> i32 {
     }
     let _ = crate::bandeja::instalar(hwnd);
 
-    use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, RegisterHotKey};
-    let modificadores = HOT_KEY_MODIFIERS(0x4003); // MOD_CONTROL|MOD_ALT|MOD_NOREPEAT
-    let mut fallo_hotkey: Option<&str> = None;
-    for (id, vk, nombre) in [(HOTKEY_COPIAR, VK_C, "Ctrl+Alt+C"), (HOTKEY_INDICE, VK_T, "Ctrl+Alt+T"), (HOTKEY_TEMA, VK_D, "Ctrl+Alt+D")] {
-        if unsafe { RegisterHotKey(Some(hwnd), id, modificadores, vk) }.is_err() {
-            fallo_hotkey = Some(nombre);
-        }
-    }
+    *ATAJOS_PENDIENTES.lock().unwrap_or_else(|e| e.into_inner()) =
+        vec![(HOTKEY_COPIAR, VK_C, "Ctrl+Alt+C"), (HOTKEY_INDICE, VK_T, "Ctrl+Alt+T"), (HOTKEY_TEMA, VK_D, "Ctrl+Alt+D")];
     crate::registro::registrar(&format!(
         "daemon en marcha (pid {}), gancho: {gancho_ok}",
         std::process::id()
     ));
-    if let Some(nombre) = fallo_hotkey {
-        crate::bandeja::aviso("Sumatra Libra", &format!("{nombre} ya lo usa otro programa"), true);
-    }
+    registrar_atajos(hwnd, true);
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+    loop {
+        // 0 = WM_QUIT; -1 = error (con as_bool() el -1 giraría sin fin).
+        let r = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
+        if r == 0 || r == -1 {
+            crate::registro::registrar(&format!(
+                "daemon: fin del bucle ({}), pid {}",
+                if r == 0 { "WM_QUIT" } else { "error de GetMessageW" },
+                std::process::id()
+            ));
+            break;
+        }
         unsafe {
-            TranslateMessage(&msg);
+            let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
     desinstalar_hook();
     unsafe {
-        windows::Win32::UI::Accessibility::UnhookWinEvent(hook_foco);
+        let foco = HOOK_FOCO.swap(0, Ordering::Relaxed);
+        if foco != 0 {
+            let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(
+                windows::Win32::UI::Accessibility::HWINEVENTHOOK(foco as *mut core::ffi::c_void),
+            );
+        }
         let _ = CloseHandle(mango_mutex);
     }
+    if RELANZAR_AL_SALIR.load(Ordering::Relaxed) {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = crate::entorno::lanzar_suelto(&exe, &["daemon"]);
+        }
+    }
     0
+}
+
+/// Registra los atajos pendientes. Al arrancar avisa de los que otro
+/// programa tiene ocupados; después los reintenta en silencio cada minuto.
+fn registrar_atajos(hwnd: HWND, primera_vez: bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, RegisterHotKey};
+    let modificadores = HOT_KEY_MODIFIERS(0x4003); // MOD_CONTROL|MOD_ALT|MOD_NOREPEAT
+    let mut pendientes = ATAJOS_PENDIENTES.lock().unwrap_or_else(|e| e.into_inner());
+    if pendientes.is_empty() {
+        return;
+    }
+    let mut fallidos: Vec<&str> = Vec::new();
+    pendientes.retain(|&(id, vk, nombre)| {
+        if unsafe { RegisterHotKey(Some(hwnd), id, modificadores, vk) }.is_ok() {
+            if !primera_vez {
+                crate::registro::registrar(&format!("atajo {nombre} registrado (mantenimiento)"));
+            }
+            false
+        } else {
+            fallidos.push(nombre);
+            true
+        }
+    });
+    if primera_vez && !fallidos.is_empty() {
+        let texto = format!("{} ya lo usa otro programa (se reintenta cada minuto)", fallidos.join(", "));
+        crate::registro::registrar(&format!("aviso: {texto}"));
+        crate::bandeja::aviso("Sumatra Libra", &texto, true);
+    }
+}
+
+/// Si el kit se movió de carpeta, el «Abrir con» apunta al exe viejo: el
+/// daemon lo corrige al arrancar (solo si el programa ya estaba registrado).
+fn reparar_registro_si_se_movio() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    if crate::programa::existe() && !crate::programa::registrado(&exe) {
+        match crate::instalador::registrar_programa(&exe) {
+            Ok(()) => crate::registro::registrar(&format!("«Abrir con» actualizado a {}", exe.display())),
+            Err(e) => crate::registro::registrar(&format!("error: no pude actualizar «Abrir con»: {e}")),
+        }
+    }
 }

@@ -137,16 +137,18 @@ pub fn registrado_en(base: &str, exe: &Path) -> bool {
     let progid = format!("{base}\\Classes\\{PROGID}\\shell\\open\\command");
     let app = format!("{base}\\Classes\\Applications\\{EXE_APLICACION}\\shell\\open\\command");
     let esperado = comando_abrir(exe);
+    let asociaciones = format!("{base}\\SumatraLibra\\Capabilities\\FileAssociations");
     [progid, app]
         .iter()
         .all(|k| crate::entorno::registro_texto(HKEY_CURRENT_USER, k, None).as_deref() == Some(esperado.as_str()))
-        && crate::entorno::registro_texto(
-            HKEY_CURRENT_USER,
-            &format!("{base}\\SumatraLibra\\Capabilities\\FileAssociations"),
-            Some(".epub"),
-        )
-        .as_deref()
-            == Some(PROGID)
+        && EXTENSIONES.iter().all(|ext| {
+            crate::entorno::registro_texto(HKEY_CURRENT_USER, &asociaciones, Some(ext)).as_deref() == Some(PROGID)
+        })
+}
+
+/// ¿Se registró alguna vez (aunque sea con otra ruta)?
+pub fn existe() -> bool {
+    crate::entorno::registro_texto(HKEY_CURRENT_USER, &format!("Software\\Classes\\{PROGID}"), None).is_some()
 }
 
 /// Quita todo lo que `registrar_en` puso bajo `base` (pruebas).

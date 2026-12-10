@@ -10,6 +10,31 @@ fn ruta_env(nombre: &str) -> Option<PathBuf> {
     std::env::var_os(nombre).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+/// Lanza un proceso que debe sobrevivir a quien lo lanza: sin consola, sin
+/// heredar stdin/stdout/stderr y fuera del «job» del padre si el job lo
+/// permite. Sin esto, un daemon lanzado desde una terminal o un agente
+/// muere en silencio al cerrarse esa sesión (pasó el 2026-12-09).
+pub fn lanzar_suelto<S: AsRef<std::ffi::OsStr>>(exe: &Path, args: &[S]) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let preparar = |flags: u32| {
+        let mut c = Command::new(exe);
+        c.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags);
+        c
+    };
+    // Un job que no deja salir rechaza el flag (acceso denegado): se
+    // reintenta dentro del job, que es lo mismo que antes.
+    preparar(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+        .or_else(|_| preparar(CREATE_NO_WINDOW).spawn())
+}
+
 pub(crate) fn registro_texto(hkey: windows::Win32::System::Registry::HKEY, ruta: &str, valor: Option<&str>) -> Option<String> {
     use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
     use windows::core::PCWSTR;

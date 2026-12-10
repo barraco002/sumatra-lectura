@@ -24,6 +24,7 @@ const USO: &str = "Sumatra Libra (sumatra-libra.exe)\n\
   recientes          selector rápido de lecturas recientes\n\
   instalar           clon verde + accesos directos + programa aparte en Windows\n\
   registrar          solo registra «Sumatra Libra» en «Abrir con» (HKCU)\n\
+  asegurar           relanza el daemon si no está vivo (lo usa la tarea vigía)\n\
   clon               crea SumatraLibra.exe (copia del instalado con icono verde)\n\
   verificar          diagnostica la máquina real (OK/FALLO por ítem)\n\
   reparar            corrige lo que verificar encuentre mal\n";
@@ -162,16 +163,23 @@ fn cmd_lanzar(args: &[String]) -> u8 {
         avisar("No encuentro SumatraPDF instalado.\nInstálalo o define SUMATRA_EXE con su ruta.", "Sumatra Libra");
         return 1;
     };
-    let mut cmd = std::process::Command::new(&exe);
     // El clon sin -appdata crearía un perfil portátil propio junto al exe;
     // con -appdata usa el perfil instalado compartido (verificado).
+    let mut argumentos: Vec<std::ffi::OsString> = Vec::new();
     if exe.file_name().map(|n| n == "SumatraLibra.exe").unwrap_or(false) {
-        cmd.arg("-appdata").arg(entorno::dir_ajustes_instalado());
+        argumentos.push("-appdata".into());
+        argumentos.push(entorno::dir_ajustes_instalado().into_os_string());
     }
-    if let Some(archivo) = asegurar_ruta(args, 1) {
-        cmd.arg(&archivo);
+    match asegurar_ruta(args, 1) {
+        Some(archivo) => argumentos.push(archivo.into_os_string()),
+        None => {
+            if let Some(pedido) = args.get(1) {
+                avisar(&format!("No encuentro el libro:\n{pedido}"), "Sumatra Libra");
+                return 1;
+            }
+        }
     }
-    match cmd.spawn() {
+    match entorno::lanzar_suelto(&exe, &argumentos) {
         Ok(_) => 0,
         Err(e) => {
             avisar(&format!("No pude abrir SumatraPDF:\n{e}"), "Sumatra Libra");
@@ -334,11 +342,13 @@ fn cmd_recientes() -> u8 {
         return 1;
     };
     win32_hooks::asegurar_daemon();
-    let mut cmd_rec = std::process::Command::new(&exe);
+    let mut argumentos: Vec<std::ffi::OsString> = Vec::new();
     if exe.file_name().map(|n| n == "SumatraLibra.exe").unwrap_or(false) {
-        cmd_rec.arg("-appdata").arg(entorno::dir_ajustes_instalado());
+        argumentos.push("-appdata".into());
+        argumentos.push(entorno::dir_ajustes_instalado().into_os_string());
     }
-    match cmd_rec.arg(&lista[indice].ruta).spawn() {
+    argumentos.push(lista[indice].ruta.clone().into_os_string());
+    match entorno::lanzar_suelto(&exe, &argumentos) {
         Ok(_) => 0,
         Err(e) => {
             avisar(&format!("No pude abrir el libro:\n{e}"), "Sumatra Libra");
@@ -382,6 +392,13 @@ fn cmd_instalar() -> u8 {
         Ok(()) => println!("OK   Programa aparte «Sumatra Libra» en «Abrir con»"),
         Err(e) => {
             println!("FALLO Programa aparte — {e}");
+            todo_ok = false;
+        }
+    }
+    match instalador::registrar_vigia(&exe) {
+        Ok(()) => println!("OK   Tarea «{}» (relanza el daemon si muere)", instalador::TAREA_VIGIA),
+        Err(e) => {
+            println!("FALLO Tarea vigía — {e}");
             todo_ok = false;
         }
     }
@@ -434,6 +451,10 @@ fn cmd_reparar() -> u8 {
         Ok(()) => println!("OK   Programa aparte «Sumatra Libra» en «Abrir con»"),
         Err(e) => println!("FALLO Programa aparte — {e}"),
     }
+    match instalador::registrar_vigia(&exe) {
+        Ok(()) => println!("OK   Tarea «{}»", instalador::TAREA_VIGIA),
+        Err(e) => println!("FALLO Tarea vigía — {e}"),
+    }
     println!("--- verificar (tras reparar) ---");
     let chequeos = instalador::verificar_real(&exe);
     if imprimir_verificar(&chequeos) { 0 } else { 1 }
@@ -471,6 +492,16 @@ fn main() -> ExitCode {
         "instalar" => cmd_instalar(),
         "clon" => cmd_clon(),
         "registrar" => cmd_registrar(),
+        "asegurar" => {
+            if win32_hooks::daemon_vivo() && win32_hooks::terminar_si_colgado() {
+                registro::registrar("vigía: el daemon no respondía; lo cerré");
+            }
+            if !win32_hooks::daemon_vivo() {
+                registro::registrar("vigía: no había daemon; lo relanzo");
+                win32_hooks::asegurar_daemon();
+            }
+            0
+        }
         "verificar" => cmd_verificar(),
         "reparar" => cmd_reparar(),
         "ayuda" | "--help" | "-h" => {

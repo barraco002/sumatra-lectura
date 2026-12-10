@@ -398,9 +398,14 @@ pub fn pedir_texto(titulo: &str, _etiqueta: &str) -> Option<String> {
 
 fn bucle_mensajes() {
     let mut msg: MSG = unsafe { std::mem::zeroed() };
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+    loop {
+        // 0 = WM_QUIT; -1 = error (con as_bool() el -1 giraría sin fin).
+        let r = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
+        if r == 0 || r == -1 {
+            break;
+        }
         unsafe {
-            TranslateMessage(&msg);
+            let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }

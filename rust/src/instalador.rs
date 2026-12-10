@@ -49,20 +49,17 @@ pub fn carpetas_usuario() -> CarpetasUsuario {
     }
 }
 
-/// Los accesos que gestiona la suite. «Sumatra Libra» abre el CLON con icono
-/// verde embebido (sin argumentos: el propio clon es el lector); el resto
-/// apunta a sumatra-libra.exe con su subcomando. Sin clon, «Sumatra Libra»
-/// cae a `sumatra-libra.exe lanzar` (que prefiere el clon si existe).
+/// Los accesos que gestiona la suite. Todos apuntan a sumatra-libra.exe con
+/// su subcomando; «Sumatra Libra» usa `lanzar`, que asegura el daemon y abre
+/// el clon verde si existe (si no, el Sumatra instalado).
 pub fn accesos(exe: &Path, clon: Option<&Path>, carpetas: &CarpetasUsuario) -> Vec<AccesoSpec> {
     // El clon directo necesita -appdata al perfil instalado: sin él crearía
     // un perfil portátil propio junto al exe (verificado en sandbox).
-    let (destino_lector, args_lector) = match clon {
-        Some(c) => {
-            let dir = crate::entorno::dir_ajustes_instalado();
-            (c.to_path_buf(), format!("-appdata \"{}\"", dir.display()))
-        }
-        None => (exe.to_path_buf(), "lanzar".to_string()),
-    };
+    // Siempre por `lanzar`: asegura el daemon (clic derecho, icono, atajos)
+    // y abre el clon si existe. Apuntar al clon directo dejaba el libro sin
+    // menú si el daemon había muerto.
+    let _ = clon;
+    let (destino_lector, args_lector) = (exe.to_path_buf(), "lanzar".to_string());
     let spec = |carpeta: PathBuf, nombre: &str, destino: PathBuf, argumentos: &str, descripcion: &'static str| AccesoSpec {
         carpeta,
         nombre: nombre.into(),
@@ -590,6 +587,21 @@ pub fn verificar(exe: &Path, carpetas: &CarpetasUsuario) -> Vec<Chequeo> {
                 None => (false, format!("{} sin grupo de icono legible", ruta.display())),
             };
             chequeos.push(Chequeo { nombre: "Clon SumatraLibra.exe (icono verde)".into(), ok, detalle });
+            // Si Sumatra se actualizó, el clon queda viejo: `reparar` lo rehace.
+            if let (Some(vc), Some(vi)) = (
+                crate::entorno::version_de(ruta),
+                crate::entorno::sumatra_instalado().and_then(|i| crate::entorno::version_de(&i)),
+            ) {
+                chequeos.push(Chequeo {
+                    nombre: "Clon al día con el instalado".into(),
+                    ok: vc >= vi,
+                    detalle: format!(
+                        "clon {}.{}.{}.{} / instalado {}.{}.{}.{}{}",
+                        vc.0, vc.1, vc.2, vc.3, vi.0, vi.1, vi.2, vi.3,
+                        if vc >= vi { "" } else { " — ejecuta «sumatra-libra.exe reparar»" }
+                    ),
+                });
+            }
         }
         None => chequeos.push(Chequeo {
             nombre: "Clon SumatraLibra.exe (icono verde)".into(),
@@ -690,7 +702,58 @@ pub fn verificar_real(exe: &Path) -> Vec<Chequeo> {
             "sin registrar: ejecuta «sumatra-libra.exe registrar»".into()
         },
     });
+    let vigia = vigia_registrada(exe);
+    chequeos.push(Chequeo {
+        nombre: "Vigía del daemon (tarea cada 10 min)".into(),
+        ok: vigia,
+        detalle: if vigia {
+            format!("tarea «{TAREA_VIGIA}» → {} asegurar", exe.display())
+        } else {
+            "sin tarea: ejecuta «sumatra-libra.exe instalar» o «reparar»".into()
+        },
+    });
     chequeos
+}
+
+// Sin tilde: schtasks devuelve su salida en la página OEM de la consola.
+pub const TAREA_VIGIA: &str = "Sumatra Libra vigia";
+
+fn schtasks(args: &[&str]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let salida = std::process::Command::new("schtasks.exe")
+        .args(args)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .map_err(|e| format!("no pude ejecutar schtasks: {e}"))?;
+    // /XML sale en UTF-16; el resto en la página de la consola.
+    let decodificar = |b: &[u8]| -> String {
+        if b.len() >= 2 && b.iter().skip(1).step_by(2).take(64).filter(|&&c| c == 0).count() > 16 {
+            let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            String::from_utf16_lossy(&u).trim_start_matches('\u{feff}').to_string()
+        } else {
+            String::from_utf8_lossy(b).into_owned()
+        }
+    };
+    let texto = decodificar(&salida.stdout) + &decodificar(&salida.stderr);
+    if salida.status.success() {
+        Ok(texto)
+    } else {
+        Err(texto.trim().to_string())
+    }
+}
+
+/// Tarea programada del usuario: cada 10 minutos `sumatra-libra.exe asegurar`
+/// relanza el daemon si murió (si está vivo no hace nada ni escribe).
+pub fn registrar_vigia(exe: &Path) -> Result<(), String> {
+    let accion = format!("\"{}\" asegurar", exe.display());
+    schtasks(&["/Create", "/TN", TAREA_VIGIA, "/SC", "MINUTE", "/MO", "10", "/TR", &accion, "/F"]).map(|_| ())
+}
+
+/// ¿Existe la tarea y apunta a este exe?
+pub fn vigia_registrada(exe: &Path) -> bool {
+    schtasks(&["/Query", "/TN", TAREA_VIGIA, "/XML"])
+        .map(|xml| xml.to_lowercase().contains(&exe.display().to_string().to_lowercase()))
+        .unwrap_or(false)
 }
 
 /// Registra «Sumatra Libra» como programa propio (HKCU). Icono: el clon
