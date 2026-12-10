@@ -119,7 +119,12 @@ fn entregar(texto: &str, ruta: &Path, titulo: &str) -> bool {
     match portapapeles::copiar(&limpio) {
         Ok(()) => {
             avisar(
-                &format!("Copiado «{titulo}»\n{} caracteres · {}", limpio.chars().count(), ruta.display()),
+                &format!(
+                    "Copiado «{titulo}»\n{} caracteres · {}{}",
+                    limpio.chars().count(),
+                    ruta.display(),
+                    entorno::nota_homonimos(ruta)
+                ),
                 "Sumatra Libra",
             );
             true

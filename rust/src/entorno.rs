@@ -282,7 +282,31 @@ pub fn ruta_del_titulo(titulo: &str, rutas: &[PathBuf]) -> Option<PathBuf> {
             coincidencias[0].display()
         ));
     }
-    coincidencias.first().map(|r| (*r).clone())
+    let elegido = coincidencias.first().map(|r| (*r).clone());
+    if let Some(r) = &elegido {
+        HOMONIMOS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(r.clone(), coincidencias.len());
+    }
+    elegido
+}
+
+/// Cuántos libros del historial se llamaban igual cuando se eligió cada ruta.
+static HOMONIMOS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Nota para el aviso de copia si esa ruta se eligió entre varios libros con
+/// el mismo nombre (el título de Sumatra no dice la carpeta): el usuario ve
+/// qué archivo se usó. Vacía en el caso normal.
+pub fn nota_homonimos(ruta: &Path) -> String {
+    match HOMONIMOS.lock().unwrap_or_else(|e| e.into_inner()).get(ruta) {
+        Some(&n) if n > 1 => format!(
+            "\nOjo: hay {n} libros con este nombre; usé el abierto más recientemente:\n{}",
+            ruta.display()
+        ),
+        _ => String::new(),
+    }
 }
 
 /// La ruta del libro que Sumatra tiene en pantalla (con `titulo` dado, el de
@@ -380,6 +404,8 @@ mod pruebas {
             ruta_del_titulo("Libro.epub - [Título] - SumatraPDF", &dobles).as_deref(),
             Some(Path::new(r"D:\nuevo\Libro.epub"))
         );
+        assert!(nota_homonimos(Path::new(r"D:\nuevo\Libro.epub")).contains("hay 2 libros"));
+        assert!(nota_homonimos(Path::new(r"D:\otro\Unico.epub")).is_empty());
     }
 
     #[test]

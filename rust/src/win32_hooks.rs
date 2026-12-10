@@ -684,7 +684,7 @@ fn entregar(texto: String, ruta: &std::path::Path, titulo: &str) -> bool {
             crate::registro::registrar(&format!("copiado «{titulo}» ({} car.) de {}", limpio.chars().count(), ruta.display()));
             crate::bandeja::aviso(
                 "Sumatra Libra",
-                &format!("copiado «{titulo}» ({} car.)", limpio.chars().count()),
+                &format!("copiado «{titulo}» ({} car.){}", limpio.chars().count(), crate::entorno::nota_homonimos(ruta)),
                 false,
             );
             true
@@ -693,6 +693,15 @@ fn entregar(texto: String, ruta: &std::path::Path, titulo: &str) -> bool {
             avisar_error(format!("No se pudo copiar al portapapeles:\n{e}"));
             false
         }
+    }
+}
+
+/// Pide a Sumatra su menú contextual del índice en (x, y) de pantalla.
+fn menu_nativo(arbol: HWND, x: i32, y: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU;
+    let punto = ((x as u32 & 0xFFFF) | ((y as u32 & 0xFFFF) << 16)) as isize;
+    unsafe {
+        let _ = PostMessageW(Some(arbol), WM_CONTEXTMENU, WPARAM(arbol.0 as usize), LPARAM(punto));
     }
 }
 
@@ -728,9 +737,11 @@ fn tarea_anticlick(x: i32, y: i32, arbol_usize: usize, raiz_usize: usize, gen: u
     let (texto_fila, posicion, total) = match fila {
         Ok(Some(f)) => f,
         Ok(None) => {
-            // Clic en un hueco del lateral: la bajada ya se tragó y no se puede
-            // devolver; al menos queda constancia.
-            crate::registro::registrar("clic derecho en un hueco del índice (sin fila): nada que copiar");
+            // Clic en un hueco del lateral: nada que copiar. La bajada ya se
+            // tragó, así que se le pide a Sumatra su propio menú (Expandir
+            // todo, Contraer…) en ese punto, como si el clic hubiera pasado.
+            crate::registro::registrar("clic derecho en un hueco del índice: menú normal de Sumatra");
+            menu_nativo(arbol, x, y);
             return false;
         }
         Err(e) => {
@@ -744,7 +755,9 @@ fn tarea_anticlick(x: i32, y: i32, arbol_usize: usize, raiz_usize: usize, gen: u
         if crate::limpieza::normalizar(&texto_fila)
             == crate::limpieza::normalizar(&ruta.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
         {
-            avisar_error("Esa fila es el libro entero.\nPulsa con el botón derecho sobre un capítulo.".into());
+            // La fila del libro entero no es un capítulo: menú normal de Sumatra.
+            crate::registro::registrar("clic derecho en la fila del libro: menú normal de Sumatra");
+            menu_nativo(arbol, x, y);
         } else {
             avisar_error(format!("«{texto_fila}» no es una entrada del índice de este libro.\n(¿Tienes abierto Favoritos en vez del índice?)"));
         }
@@ -829,7 +842,7 @@ fn ejecutar_opcion_menu(pendiente: PendingMenu, opcion: crate::arbol_sumatra::Op
                 avisar_error(format!("No se pudo copiar al portapapeles:\n{e}"));
             } else {
                 let n = texto.lines().count();
-                avisar_ok(format!("Índice copiado: {n} entradas"));
+                avisar_ok(format!("Índice copiado: {n} entradas{}", crate::entorno::nota_homonimos(&ruta)));
             }
         }
     }
@@ -876,7 +889,7 @@ fn tarea_copiar_indice() {
         return;
     }
     match crate::portapapeles::copiar(&texto) {
-        Ok(()) => avisar_ok(format!("Índice copiado: {} entradas", texto.lines().count())),
+        Ok(()) => avisar_ok(format!("Índice copiado: {} entradas{}", texto.lines().count(), crate::entorno::nota_homonimos(&ruta))),
         Err(e) => avisar_error(format!("No se pudo copiar al portapapeles:\n{e}")),
     }
 }

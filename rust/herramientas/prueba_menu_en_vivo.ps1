@@ -1,7 +1,9 @@
-﻿param([int]$Fila = 3, [int]$Item = 2)
+﻿param([int]$Fila = 3, [int]$Item = 2, [switch]$SoloVer)
 # Prueba en vivo: clic derecho en una fila del índice de Sumatra → «Copiar capítulo».
 # Necesita el daemon en marcha y una ventana de Sumatra con el índice visible.
 # Uso: .\prueba_menu_en_vivo.ps1 -Fila 1 -Item 2   (Item 2 = «Copiar capítulo»)
+#      .\prueba_menu_en_vivo.ps1 -Fila 10 -SoloVer  (lista el menú que sale y lo cierra con Esc)
+# Ojo: abrir libros de prueba los deja en el historial de Sumatra; quítalos después.
 # Guarda y restaura portapapeles (texto), cursor y ventana en primer plano.
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
@@ -24,6 +26,7 @@ public static class P {
   [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool GetMenuItemRect(IntPtr h, IntPtr m, uint i, out RECT r);
   [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr m);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetMenuString(IntPtr m, uint id, StringBuilder s, int n, uint f);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int cx, int cy, uint f);
   public static void Arriba(IntPtr h) { SetWindowPos(h, new IntPtr(-1), 0,0,0,0, 0x0013); SetWindowPos(h, new IntPtr(-2), 0,0,0,0, 0x0013); }
   public delegate bool EnumProc(IntPtr h, IntPtr l);
@@ -68,6 +71,14 @@ try {
   if ($menu -eq [IntPtr]::Zero) { throw 'no apareció ningún menú' }
   $hm = [P]::SendMessage($menu, 0x01E1, [IntPtr]::Zero, [IntPtr]::Zero)
   "items en el menú: $([P]::GetMenuItemCount($hm))"
+  $textos = for ($k = 0; $k -lt [P]::GetMenuItemCount($hm); $k++) { $sb = New-Object System.Text.StringBuilder 128; [P]::GetMenuString($hm, $k, $sb, 128, 0x400) | Out-Null; $sb.ToString() }
+  "textos: " + ($textos -join ' | ')
+  if ($SoloVer) {
+    [P]::keybd_event(0x1B, 0, 0, [UIntPtr]::Zero); [P]::keybd_event(0x1B, 0, 2, [UIntPtr]::Zero)  # Esc cierra el menú
+    Start-Sleep -Milliseconds 400
+    "--- log ---"; Get-Content $log -Encoding UTF8 | Select-Object -Skip $antesLog
+    return
+  }
   $ir = New-Object P+RECT
   if (-not [P]::GetMenuItemRect([IntPtr]::Zero, $hm, $Item, [ref]$ir)) { throw 'no pude medir el ítem' }
   [P]::SetCursorPos([int](($ir.L + $ir.R) / 2), [int](($ir.T + $ir.B) / 2)) | Out-Null
