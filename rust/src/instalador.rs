@@ -75,13 +75,9 @@ pub fn accesos(exe: &Path, clon: Option<&Path>, carpetas: &CarpetasUsuario) -> V
             &args_lector,
             "Sumatra Libra — lee con SumatraPDF y el tema verde",
         ),
-        spec(
-            carpetas.inicio.clone(),
-            "Lecturas recientes.lnk",
-            exe.to_path_buf(),
-            "recientes",
-            "Lecturas recientes de Sumatra y calibre",
-        ),
+        // «Lecturas recientes.lnk» NO se gestiona aquí: es de la app Python
+        // (lecturas\abrir.vbs, la crea tema_sumatra.py). Pisarlo cambiaba la
+        // ventana del usuario por el selector de Rust (pasó el 2026-12-10).
         spec(
             carpetas.escritorio.clone(),
             "Sumatra Libra.lnk",
