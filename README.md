@@ -14,7 +14,7 @@ Los colores salen del color de acento de Windows con el sistema de color de Mate
 
 - Dos temas, *Material claro* y *Material oscuro*. El botón **Noche** de la barra (o **Shift+I**) cambia de uno a otro y recolorea también las páginas.
 - La página y el fondo son una sola superficie: no queda una hoja blanca flotando sobre gris.
-- Los EPUB se leen en Sitka Text, con interlineado de 1,6, párrafos separados y sin justificar. Los encabezados van en Segoe UI y las citas llevan una barra lateral.
+- Los EPUB se leen en Sitka Text. El botón **Letra** (**Ctrl+Shift+L**) abre la configuración de eBook de Sumatra para cambiar la fuente, el tamaño y el interlineado, de ese libro o de todos. El kit ya no pone CSS propio, porque Sumatra 3.7 desactiva la lista de fuentes mientras haya CSS personalizado.
 - Botón **Índice** (F12), historial con **Alt+H**, Lecturas recientes con **Alt+R**, y búsqueda de la palabra seleccionada en la RAE o en Wikipedia desde el menú contextual.
 - Deja **Lecturas recientes** en el menú Inicio de Windows, con su propio ícono.
 - Antes de cambiar nada guarda un respaldo de tu configuración; `--deshacer` lo restaura.

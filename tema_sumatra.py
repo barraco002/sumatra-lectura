@@ -112,23 +112,16 @@ def tema(nombre, e):
     }
 
 
-def css(encabezado):
-    """CSS de lectura para EPUB: Sitka, párrafos separados (WCAG 1.4.8) y encabezados de texto grande."""
-    return ('html, body { background-color: #ffffff !important; color: #000000 !important; } '
-            "body { font-family: 'Sitka Text', serif !important; line-height: 1.6 !important; text-align: left !important; } "
-            'p { margin: 0 0 0.85em 0 !important; text-indent: 0 !important; } '
-            # Encabezados en tamaño de «texto grande» (>= 18 pt, o >= 14 pt en negrita): con 3:1 basta en ambos esquemas.
-            "h1, h2, h3, h4, h5, h6 { font-family: 'Segoe UI', sans-serif !important; font-weight: 700 !important; "
-            f'color: {encabezado} !important; line-height: 1.25 !important; text-align: left !important; }} '
-            'h1 { font-size: 1.75em !important; font-weight: 600 !important; margin: 1.2em 0 0.8em !important; } '
-            'h2 { font-size: 1.4em !important; margin: 1.4em 0 0.5em !important; } '
-            'h3, h4, h5, h6 { font-size: 1.2em !important; margin: 1.2em 0 0.4em !important; } '
-            f'blockquote {{ margin: 1em 0 !important; padding-left: 1em !important; border-left: 3px solid {encabezado}; '
-            'font-style: italic !important; } '
-            # Sumatra 3.7 pinta los enlaces con el LinkColor del tema; esto es solo el respaldo.
-            'a { color: #000000 !important; text-decoration: underline !important; } '
-            'pre, code, tt, kbd { font-family: Consolas, monospace !important; font-size: 0.9em !important; } '
-            'img { max-width: 100% !important; }')
+# El CSS que ponían las versiones anteriores del kit. Sumatra 3.7 apaga la lista «Fuente» de su diálogo
+# «Configuración de eBook» mientras haya CSS personalizado, así que el kit ya no lo pone y quita el suyo.
+CSS_ANTERIOR_DEL_KIT = "html, body { background-color: #ffffff !important; color: #000000 !important; } body { font-family: 'Sitka Text'"
+
+
+def quitar_en(t, bloque, clave, si=lambda valor: True):
+    m = _bloque(t, bloque)
+    patron = re.compile(r'^\t' + re.escape(clave) + r' = (.*)\n', re.M)
+    cuerpo = patron.sub(lambda c: '' if si(c.group(1)) else c.group(0), m.group(1), count=1)
+    return t[:m.start(1)] + cuerpo + t[m.end(1):]
 
 
 def aplicar(t, tok, abrir_vbs, oscuro=False):
@@ -150,7 +143,8 @@ def aplicar(t, tok, abrir_vbs, oscuro=False):
     for clave, valor in (('TextColor', '#000000'), ('BackgroundColor', '#ffffff'), ('SelectionColor', P['primary']['70']),
                          ('InvertColors', 'false'), ('WindowMargin', '10 72 10 72'), ('PageSpacing', '12 12')):
         t = poner_en(t, 'FixedPageUI', clave, valor)
-    t = poner_en(t, 'EBookUI', 'CustomCSS', css(P['primary']['50']))  # tono 50: ~4,2:1 sobre claro y sobre oscuro
+    # Sin CSS propio del kit: así la fuente, el tamaño y el interlineado se eligen con el botón «Letra».
+    t = quitar_en(t, 'EBookUI', 'CustomCSS', lambda v: v.startswith(CSS_ANTERIOR_DEL_KIT))
     t = poner_en(t, 'EBookUI', 'FontName', 'Sitka Text')
     for clave, valor in (('HighlightColor', '#ffd966'), ('UnderlineColor', P['primary']['50']),
                          ('SquigglyColor', P['tertiary']['50']), ('StrikeOutColor', P['error']['50'])):
@@ -159,7 +153,9 @@ def aplicar(t, tok, abrir_vbs, oscuro=False):
     atajos = [
         {'Cmd': 'CmdToggleBookmarks', 'Key': 'F12', 'Name': 'Mostrar u ocultar el índice', 'ToolbarText': 'Índice'},
         {'Cmd': 'CmdToggleLightDarkTheme', 'Key': 'Shift + I', 'Name': 'Cambiar entre claro y noche', 'ToolbarText': 'Noche'},
-        {'Cmd': 'CmdCommandPalette #', 'Key': 'Alt + H', 'Name': 'Historial de documentos'}]
+        {'Cmd': 'CmdCommandPalette #', 'Key': 'Alt + H', 'Name': 'Historial de documentos'},
+        {'Cmd': 'CmdChangeEbookSettings', 'Key': 'Ctrl + Shift + L', 'Name': 'Letra y tamaño del libro',
+         'ToolbarText': 'Letra'}]
     t = fusionar_lista(t, 'Shortcuts', atajos, lambda e: e.get('Cmd') in {a['Cmd'] for a in atajos})
     t = fusionar_lista(t, 'ExternalViewers', [{'CommandLine': rf'C:\Windows\System32\wscript.exe "{abrir_vbs}"',
                                                'Name': '&Lecturas recientes', 'Filter': '*', 'Key': 'Alt + R'}],

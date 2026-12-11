@@ -153,7 +153,13 @@ def tema_aplica_lo_esencial_y_respeta_lo_demas():
     comprobar('\t\tFilePath = C:\\libros\\uno.epub\n\t\tPageNo = bm:2:3:4' in t, 'el historial no se toca')
     comprobar('ToolbarText = Noche' in t and 'CmdToggleLightDarkTheme' in t)
     comprobar('wscript.exe "C:\\kit\\lecturas\\abrir.vbs"' in t)
-    comprobar('color: ' + tok['paletas']['primary']['50'] in t)
+    comprobar('CmdChangeEbookSettings' in t and 'ToolbarText = Letra' in t, 'falta el botón Letra')
+    comprobar('CustomCSS = body { color: red }' in t, 'el CSS propio del usuario se queda')
+    # El CSS de versiones anteriores del kit se quita: con él Sumatra apaga la lista «Fuente».
+    viejo = tema_sumatra.poner_en(_ajustes(), 'EBookUI', 'CustomCSS',
+                                  tema_sumatra.CSS_ANTERIOR_DEL_KIT + ", serif !important; } h1 { color: #0178d7; }")
+    sin = tema_sumatra.aplicar(viejo, tok, 'C:\\kit\\lecturas\\abrir.vbs')
+    comprobar('CustomCSS' not in sin and 'FontSize = 12' in sin, 'el CSS anterior del kit debe irse')
     comprobar('LastLightTheme = Material claro' in t and 'LastDarkTheme = Material oscuro' in t,
               'Noche alterna entre los dos temas del kit, aunque antes se hubiera elegido otro')
 
