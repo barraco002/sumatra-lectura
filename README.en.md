@@ -15,6 +15,7 @@ The colors come from your Windows accent color through the Material 3 color syst
 - Two themes, *Material claro* (light) and *Material oscuro* (dark). The **Noche** toolbar button (or **Shift+I**) switches between them and recolors the pages too.
 - Page and background are one surface, so there's no white sheet floating on gray.
 - EPUBs render in Sitka Text. The **Letra** button (**Ctrl+Shift+L**) opens Sumatra's eBook settings to change font, size and line spacing for that book or for all of them. The kit no longer sets custom CSS, because Sumatra 3.7 disables the font list while custom CSS is set.
+- A **Página** (page) button (**Ctrl+Shift+P**): a panel with a preview to pick the page format (A4, A5, Letter, book, pocket…), its width, height and margins, for that book or for all of them. Each change shows at once and Sumatra keeps your reading position (`pagina.py`, run with calibre's Python).
 - An **Índice** (contents) toolbar button (F12), history on **Alt+H**, Recent reads on **Alt+R**, and look-ups of the selected word in the RAE dictionary or Wikipedia from the context menu.
 - Adds **Lecturas recientes** to the Windows Start menu, with its own icon.
 - It backs up your settings before changing anything; `--deshacer` restores the backup.

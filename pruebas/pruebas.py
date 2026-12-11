@@ -280,6 +280,72 @@ def sumatra_lectura_aparte_sin_tocar_el_instalado():
                 os.environ[k] = v
 
 
+# ------------------------------------------------------------------ panel «Página»
+
+@prueba
+def pagina_para_todos_para_un_libro_y_deshacer():
+    import pagina
+    t = _ajustes('C:\\libros\\uno.epub', 'C:\\libros\\dos.pdf')
+    comprobar(pagina.leer_pagina(t, 'uno.epub') == {'ancho': 595, 'alto': 842, 'margen': 72, 'propio': False},
+              'sin ajustes: A4 con márgenes de 2,54 cm')
+    comprobar(pagina.archivo_del_titulo('Libro.epub - [Un título] - SumatraPDF') == 'Libro.epub')
+    comprobar(pagina.archivo_del_titulo('Libro.epub - SumatraPDF') == 'Libro.epub')
+    comprobar(pagina.archivo_del_titulo('SumatraPDF') is None, 'la pestaña de inicio no tiene libro')
+    # Para todos: el bloque general; el historial no se toca.
+    una = pagina.escribir_pagina(t, pagina.pt(11), pagina.pt(17.8), pagina.pt(1.5), 'uno.epub')
+    comprobar('\tLayoutDx = 312\n\tLayoutDy = 505\n\tMargin = 43\n' in una, una)
+    comprobar(una.split('FileStates [')[1] == t.split('FileStates [')[1], 'para todos no toca el historial')
+    # Solo un libro: su propio EBookUI, antes de FilePath; los demás siguen con el general.
+    dos = pagina.escribir_pagina(una, 400, 400, 30, 'C:\\otra\\carpeta\\UNO.EPUB', solo_libro=True)
+    comprobar('\t\tEBookUI [\n\t\t\tFontSize = 0\n' in dos and dos.index('\t\tEBookUI [') < dos.index('FilePath = C:\\libros\\uno'))
+    comprobar(pagina.leer_pagina(dos, 'uno.epub') == {'ancho': 400, 'alto': 400, 'margen': 30, 'propio': True})
+    comprobar(pagina.leer_pagina(dos, 'dos.pdf')['ancho'] == 312, 'el otro libro sigue con el general')
+    comprobar(tema_sumatra.aplicar(dos, tk.generar('#0078d7'), 'C:\\kit\\abrir.vbs').count('\t\tEBookUI [') == 1,
+              'el tema no rompe el bloque del libro')
+    # Para todos otra vez: el libro abierto deja de tener página propia, si no el cambio no se vería.
+    tres = pagina.escribir_pagina(dos, 595, 842, 72, 'uno.epub')
+    comprobar(pagina.leer_pagina(tres, 'uno.epub') == {'ancho': 595, 'alto': 842, 'margen': 72, 'propio': False})
+    # Deshacer deja exactamente lo de antes, también el libro sin bloque propio.
+    comprobar(pagina.restaurar_bloques(tres, pagina.bloques_de_pagina(una, 'uno.epub'), 'uno.epub') == una)
+    comprobar(pagina.restaurar_bloques(una, pagina.bloques_de_pagina(dos, 'uno.epub'), 'uno.epub') == dos)
+    try:
+        pagina.escribir_pagina(t, 1, 1, 1, 'no-esta.epub', solo_libro=True)
+        comprobar(False, 'un libro que no está en el historial tiene que avisar')
+    except KeyError:
+        pass
+
+
+@prueba
+def pagina_panel_aplica_y_deshace():
+    import pagina
+    ruta = os.path.join(TMP, 'pagina-ajustes.txt')
+    tema_sumatra.escribir(ruta, _ajustes('C:\\libros\\uno.epub'))
+    original = tema_sumatra.leer(ruta)
+    os.environ['PAGINA_LIBRO'] = 'uno.epub'
+    try:
+        panel = pagina.construir(0, ruta)  # sin ventana de Sumatra: no se recarga nada
+    finally:
+        os.environ.pop('PAGINA_LIBRO')
+    comprobar(panel.formato.currentText() == 'A4' and panel.todos.isChecked())
+    panel.formato.setCurrentIndex(4)
+    comprobar(panel.reloj.isActive(), 'el cambio espera un momento antes de guardarse')
+    panel.reloj.stop()
+    panel.aplicar()
+    comprobar(pagina.leer_pagina(tema_sumatra.leer(ruta), 'uno.epub')['ancho'] == 312)
+    panel.solo.setChecked(True)
+    panel.controles['margen'].setValue(3.0)
+    panel.reloj.stop()
+    panel.aplicar()
+    v = pagina.leer_pagina(tema_sumatra.leer(ruta), 'uno.epub')
+    comprobar(v['propio'] and v['margen'] == 85, v)
+    comprobar(panel.deshacer.isEnabled())
+    panel.volver()
+    comprobar(tema_sumatra.leer(ruta) == original, 'deshacer deja la configuración como estaba')
+    comprobar(not panel.grab().isNull())
+    panel.hide()
+    panel.deleteLater()
+
+
 @prueba
 def iconos_validos_y_del_color_del_tema():
     import icono

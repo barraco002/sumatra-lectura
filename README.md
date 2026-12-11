@@ -15,6 +15,7 @@ Los colores salen del color de acento de Windows con el sistema de color de Mate
 - Dos temas, *Material claro* y *Material oscuro*. El botón **Noche** de la barra (o **Shift+I**) cambia de uno a otro y recolorea también las páginas.
 - La página y el fondo son una sola superficie: no queda una hoja blanca flotando sobre gris.
 - Los EPUB se leen en Sitka Text. El botón **Letra** (**Ctrl+Shift+L**) abre la configuración de eBook de Sumatra para cambiar la fuente, el tamaño y el interlineado, de ese libro o de todos. El kit ya no pone CSS propio, porque Sumatra 3.7 desactiva la lista de fuentes mientras haya CSS personalizado.
+- Botón **Página** (**Ctrl+Shift+P**): un panel con vista previa para elegir el formato de la hoja (A4, A5, Carta, Libro, Bolsillo…), su ancho, su alto y los márgenes, de ese libro o de todos. Cada cambio se ve al momento y Sumatra conserva la página en la que ibas (`pagina.py`, con el Python de calibre).
 - Botón **Índice** (F12), historial con **Alt+H**, Lecturas recientes con **Alt+R**, y búsqueda de la palabra seleccionada en la RAE o en Wikipedia desde el menú contextual.
 - Deja **Lecturas recientes** en el menú Inicio de Windows, con su propio ícono.
 - Antes de cambiar nada guarda un respaldo de tu configuración; `--deshacer` lo restaura.
