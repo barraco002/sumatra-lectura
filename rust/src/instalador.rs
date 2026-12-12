@@ -736,7 +736,43 @@ pub fn verificar_real(exe: &Path) -> Vec<Chequeo> {
             "sin tarea: ejecuta «sumatra-libra.exe instalar» o «reparar»".into()
         },
     });
+    chequeos.push(chequeo_pesados());
     chequeos
+}
+
+/// Informativo (nunca falla): qué libros del historial de Sumatra son
+/// demasiado grandes para él. Al abrirlos con Sumatra Libra se avisa antes,
+/// y si Sumatra se cuelga igual, el vigía del daemon ofrece cerrarlo.
+fn chequeo_pesados() -> Chequeo {
+    let ajustes = crate::entorno::sumatra_ajustes(crate::entorno::sumatra_instalado().as_deref());
+    let libre = crate::pesado::ram_libre();
+    let mut pesados: Vec<String> = Vec::new();
+    if let Some(texto) = crate::entorno::leer_ajustes(&ajustes) {
+        let mut vistas: Vec<String> = Vec::new();
+        for r in crate::entorno::rutas_en_ajustes(&texto) {
+            // La misma ruta sale en el historial y en la sesión.
+            if vistas.iter().any(|v| v.eq_ignore_ascii_case(&r)) {
+                continue;
+            }
+            vistas.push(r.clone());
+            let p = Path::new(&r);
+            if let Some(peso) = crate::pesado::medir(p) {
+                if crate::pesado::es_pesado(&peso, libre) {
+                    let nombre = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or(r.clone());
+                    pesados.push(format!("{nombre} ({} de texto)", crate::pesado::tamano_legible(peso.texto)));
+                }
+            }
+        }
+    }
+    Chequeo {
+        nombre: "Libros demasiado grandes para Sumatra".into(),
+        ok: true,
+        detalle: if pesados.is_empty() {
+            "ninguno en el historial; si abres uno, se avisa antes".into()
+        } else {
+            format!("{}: se avisa antes de abrirlos y el vigía ofrece cerrar Sumatra si se cuelga", pesados.join(", "))
+        },
+    }
 }
 
 // Sin tilde: schtasks devuelve su salida en la página OEM de la consola.

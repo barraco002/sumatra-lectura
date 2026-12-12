@@ -8,7 +8,9 @@ use std::process::ExitCode;
 
 use sumatra_libra::entorno;
 use sumatra_libra::extractores::{self, OpcionesExtraccion};
-use sumatra_libra::{instalador, portapapeles, recientes, registro, selector, temas, win32_hooks, win32_focus};
+use sumatra_libra::{
+    guardia, instalador, pesado, portapapeles, recientes, registro, selector, temas, win32_focus, win32_hooks,
+};
 
 const USO: &str = "Sumatra Libra (sumatra-libra.exe)\n\
 \n\
@@ -22,6 +24,12 @@ const USO: &str = "Sumatra Libra (sumatra-libra.exe)\n\
                      y noche (Dark) son opcionales; Ctrl+Alt+D cicla en caliente\n\
   tema guardar-default  recaptura tu perfil actual como default (manual)\n\
   recientes          selector rápido de lecturas recientes\n\
+  revisar <libro>    antes de abrirlo: si es demasiado grande para Sumatra,\n\
+                     pregunta qué hacer. Sale 0 = ábrelo, 3 = abre la ruta que\n\
+                     imprime (el PDF elegido), 1 = ya resuelto o cancelado\n\
+  peso <libro>       cuánto texto tiene y si Sumatra lo aguantaría\n\
+  libro-de-proceso <pid>  qué libro tiene abierto ese Sumatra\n\
+  rescate <hwnd> [s] ofrece cerrar una ventana de Sumatra colgada (la usa el vigía)\n\
   instalar           clon verde + accesos directos + programa aparte en Windows\n\
   registrar          solo registra «Sumatra Libra» en «Abrir con» (HKCU)\n\
   asegurar           relanza el daemon si no está vivo (lo usa la tarea vigía)\n\
@@ -176,7 +184,13 @@ fn cmd_lanzar(args: &[String]) -> u8 {
         argumentos.push(entorno::dir_ajustes_instalado().into_os_string());
     }
     match asegurar_ruta(args, 1) {
-        Some(archivo) => argumentos.push(archivo.into_os_string()),
+        Some(archivo) => match guardia::revisar(&archivo) {
+            guardia::Decision::Abrir(elegido) => {
+                pesado::anotar_lanzado(&elegido);
+                argumentos.push(elegido.into_os_string());
+            }
+            guardia::Decision::Nada => return 0,
+        },
         None => {
             if let Some(pedido) = args.get(1) {
                 avisar(&format!("No encuentro el libro:\n{pedido}"), "Sumatra Libra");
@@ -352,11 +366,74 @@ fn cmd_recientes() -> u8 {
         argumentos.push("-appdata".into());
         argumentos.push(entorno::dir_ajustes_instalado().into_os_string());
     }
-    argumentos.push(lista[indice].ruta.clone().into_os_string());
+    match guardia::revisar(&lista[indice].ruta) {
+        guardia::Decision::Abrir(elegido) => {
+            pesado::anotar_lanzado(&elegido);
+            argumentos.push(elegido.into_os_string());
+        }
+        guardia::Decision::Nada => return 0,
+    }
     match entorno::lanzar_suelto(&exe, &argumentos) {
         Ok(_) => 0,
         Err(e) => {
             avisar(&format!("No pude abrir el libro:\n{e}"), "Sumatra Libra");
+            1
+        }
+    }
+}
+
+/// Para quien abre libros por su cuenta (la ventana de Lecturas recientes):
+/// el código de salida dice qué hacer y, con 3, la ruta va por stdout.
+fn cmd_revisar(args: &[String]) -> u8 {
+    let Some(ruta) = asegurar_ruta(args, 1) else {
+        return 0; // sin libro que revisar: que siga como siempre
+    };
+    match guardia::revisar(&ruta) {
+        guardia::Decision::Abrir(elegido) if elegido == ruta => 0,
+        guardia::Decision::Abrir(otro) => {
+            use std::io::Write;
+            let mut salida = std::io::stdout();
+            let _ = writeln!(salida, "{}", otro.display());
+            let _ = salida.flush();
+            3
+        }
+        guardia::Decision::Nada => 1,
+    }
+}
+
+fn cmd_peso(args: &[String]) -> u8 {
+    let Some(ruta) = asegurar_ruta(args, 1) else {
+        println!("uso: peso <libro>");
+        return 2;
+    };
+    let libre = pesado::ram_libre();
+    match pesado::medir(&ruta) {
+        Some(p) => {
+            let veredicto = if pesado::es_pesado(&p, libre) { "PESADO: se avisa antes de abrirlo" } else { "normal" };
+            println!("{}\n{}\n{veredicto}", ruta.display(), pesado::describir(&p, libre));
+            0
+        }
+        None => {
+            println!("{}\nno es un formato que Sumatra maquete entero (PDF, DjVu, cómics…): normal", ruta.display());
+            0
+        }
+    }
+}
+
+/// Diagnóstico del vigía: qué libro tiene abierto un proceso de Sumatra.
+fn cmd_libro_de_proceso(args: &[String]) -> u8 {
+    let Some(pid) = args.get(1).and_then(|a| a.parse::<u32>().ok()) else {
+        println!("uso: libro-de-proceso <pid>");
+        return 2;
+    };
+    let t = std::time::Instant::now();
+    match guardia::libro_del_proceso(pid) {
+        Some(l) => {
+            println!("{} ({} ms)", l.display(), t.elapsed().as_millis());
+            0
+        }
+        None => {
+            println!("ninguno reconocido ({} ms)", t.elapsed().as_millis());
             1
         }
     }
@@ -482,7 +559,7 @@ fn main() -> ExitCode {
     let primero = args.first().map(|s| normalizar(s)).unwrap_or("");
     let es_consola = matches!(
         primero,
-        "verificar" | "reparar" | "tema" | "instalar" | "registrar" | "clon" | "ayuda" | "--help" | "-h"
+        "verificar" | "reparar" | "tema" | "instalar" | "registrar" | "clon" | "peso" | "libro-de-proceso" | "ayuda" | "--help" | "-h"
     );
     if es_consola {
         adjuntar_consola();
@@ -494,6 +571,14 @@ fn main() -> ExitCode {
         "copiar-indice" => cmd_copiar_indice(&args),
         "tema" => cmd_tema(&args),
         "recientes" => cmd_recientes(),
+        "revisar" => cmd_revisar(&args),
+        "peso" => cmd_peso(&args),
+        "libro-de-proceso" => cmd_libro_de_proceso(&args),
+        "rescate" => {
+            let hwnd = args.get(1).and_then(|a| a.parse::<usize>().ok()).unwrap_or(0);
+            let segundos = args.get(2).and_then(|a| a.parse::<u64>().ok()).unwrap_or(0);
+            if hwnd == 0 { 2 } else { guardia::rescatar(hwnd, segundos) }
+        }
         "instalar" => cmd_instalar(),
         "clon" => cmd_clon(),
         "registrar" => cmd_registrar(),

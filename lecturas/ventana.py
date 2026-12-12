@@ -548,7 +548,7 @@ class Ventana(QWidget):
             QScrollBar::handle:vertical:hover {{ background: {t.alfa('onSurfaceVariant', 0.6).name(argb)}; }}
             QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ background: none; height: 0; }}
         ''')
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(int(self.winId()), 20, ctypes.byref(ctypes.c_int(t.esquema == 'oscuro')), 4)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(int(self.winId())), 20, ctypes.byref(ctypes.c_int(t.esquema == 'oscuro')), 4)
         if self.aviso.isVisible():
             self.aviso.estilo()
         self.vacio.mostrar(self.busqueda.text().strip())
@@ -626,7 +626,13 @@ class Ventana(QWidget):
         if self.ultima_apertura[0] == rec['ruta'] and time.monotonic() - self.ultima_apertura[1] < 1.5:
             return  # segundo clic de un doble clic
         self.ultima_apertura = (rec['ruta'], time.monotonic())
-        args = [indice.SUMATRA_EXE, '-reuse-instance', rec['ruta']]
+        # Un EPUB enorme cuelga Sumatra: Sumatra Libra pregunta antes (PDF hermano, calibre o abrir igual).
+        ruta = indice.entorno.revisar_libro(rec['ruta'])
+        if not ruta:
+            return
+        if ruta != rec['ruta']:
+            rec = {'ruta': ruta, 'fuentes': ['sumatra']}  # el PDF elegido no hereda la página de calibre
+        args = [indice.SUMATRA_EXE, '-reuse-instance', ruta]
         if 'sumatra' not in rec.get('fuentes', []) and rec.get('progreso') and rec.get('paginas'):
             args[1:1] = ['-page', str(max(1, round(rec['progreso'] * rec['paginas'])))]  # cerca de donde quedó en calibre
         try:
@@ -780,10 +786,13 @@ class Ventana(QWidget):
 
 
 def main():
+    # Los HWND pueden pasar de 2³¹: sin restype ctypes los trunca a int y sin
+    # c_void_p al pasarlos lanza OverflowError (la ventana caía al abrirse).
+    ctypes.windll.user32.FindWindowW.restype = ctypes.c_void_p
     abierta = ctypes.windll.user32.FindWindowW(None, 'Lecturas recientes')
     if abierta and not os.environ.get('LECTURAS_CAPTURA'):  # ya hay una ventana: la traigo al frente
-        ctypes.windll.user32.ShowWindow(abierta, 9)
-        ctypes.windll.user32.SetForegroundWindow(abierta)
+        ctypes.windll.user32.ShowWindow(ctypes.c_void_p(abierta), 9)
+        ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(abierta))
         return
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName('Lecturas recientes')
@@ -820,8 +829,8 @@ def main():
         return
     w.show()
     # Si nos lanzaron con la consola oculta, Windows aplica ese «oculto» al primer ShowWindow: lo corrijo.
-    ctypes.windll.user32.ShowWindow(int(w.winId()), 3 if w.isMaximized() else 9)  # SW_SHOWMAXIMIZED / SW_RESTORE
-    ctypes.windll.user32.SetForegroundWindow(int(w.winId()))
+    ctypes.windll.user32.ShowWindow(ctypes.c_void_p(int(w.winId())), 3 if w.isMaximized() else 9)  # SW_SHOWMAXIMIZED / SW_RESTORE
+    ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(int(w.winId())))
     app.exec()
 
 

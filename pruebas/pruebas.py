@@ -952,6 +952,27 @@ def copiar_indice_bordes():
     comprobar(ci.emparejar_fila('Favorito cualquiera', 0, 5, rep) is None, 'fila que no es del libro: no casa')
 
 
+@prueba
+def revisar_libro_sigue_la_respuesta_de_sumatra_libra():
+    import entorno
+    libro = os.path.join(TMP, 'obra.epub')
+    pdf_ = os.path.join(TMP, 'obra-con-indice.pdf')
+    for r in (libro, pdf_):
+        open(r, 'wb').close()
+
+    def falso(nombre, cuerpo):
+        ruta = os.path.join(TMP, nombre)
+        with open(ruta, 'w', encoding='ascii') as f:
+            f.write('@echo off\r\n' + cuerpo + '\r\n')
+        return ruta
+
+    comprobar(entorno.revisar_libro(libro, falso('normal.cmd', 'exit /b 0')) == libro, '0 = se abre tal cual')
+    comprobar(entorno.revisar_libro(libro, falso('pdf.cmd', f'echo {pdf_}\r\nexit /b 3')) == pdf_, '3 = el PDF elegido')
+    comprobar(entorno.revisar_libro(libro, falso('nada.cmd', 'exit /b 1')) is None, '1 = cancelado o resuelto')
+    comprobar(entorno.revisar_libro(libro, falso('roto.cmd', 'exit /b 7')) == libro, 'un fallo nunca impide abrir')
+    comprobar(entorno.revisar_libro(libro, os.path.join(TMP, 'no-existe.exe')) == libro, 'sin exe se abre igual')
+
+
 if __name__ == '__main__':
     fallos = 0
     for f in PRUEBAS:

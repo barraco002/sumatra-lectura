@@ -31,9 +31,24 @@ fn primer_hijo<'x>(nodo: Nodo<'x>, nombre: &str) -> Option<Nodo<'x>> {
 
 fn texto_de(nodo: Nodo<'_>) -> String {
     let mut s = String::new();
+    let mut padre_previo = None;
     for d in nodo.descendants() {
         if d.is_text() {
-            s.push_str(d.text().unwrap_or(""));
+            let t = d.text().unwrap_or("");
+            // `<span>Fundamentos<span>Lo que hay…</span></span>` salía
+            // «FundamentosLo que hay…»: entre textos de etiquetas distintas
+            // va un espacio si el nuevo empieza en mayúscula (no parte
+            // palabras como `<em>pala</em>bra`).
+            let padre = d.parent().map(|p| p.id());
+            if padre_previo.is_some()
+                && padre != padre_previo
+                && !s.ends_with(char::is_whitespace)
+                && t.chars().next().is_some_and(char::is_uppercase)
+            {
+                s.push(' ');
+            }
+            s.push_str(t);
+            padre_previo = padre;
         }
     }
     s.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -763,6 +778,19 @@ mod pruebas {
         assert!(tseccion_sola.contains("Texto de la sección.") && !tseccion_sola.contains("Texto del detalle."), "{tseccion_sola}");
         assert!(matches!(entradas[3].destino, Destino::Spine { indice: -1, .. }));
         let _ = std::fs::remove_file(&ruta);
+    }
+
+    /// Etiquetas anidadas en una entrada del índice (pasó con la SEP: «FundamentosLo que hay…»).
+    #[test]
+    fn texto_de_separa_etiquetas_sin_partir_palabras() {
+        let doc = parse_xml(
+            "<r><span>Fundamentos<span>Lo que hay que leer primero.</span></span><a>pala<em>bra</em> y <em>Otra</em></a></r>",
+        )
+        .unwrap();
+        let raiz = doc.root_element();
+        let hijos: Vec<_> = raiz.children().filter(|n| n.is_element()).collect();
+        assert_eq!(texto_de(hijos[0]), "Fundamentos Lo que hay que leer primero.");
+        assert_eq!(texto_de(hijos[1]), "palabra y Otra");
     }
 
     /// EPUB 3 normal: cada XHTML abre con `<!DOCTYPE html>` y el índice
