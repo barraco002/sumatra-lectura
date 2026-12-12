@@ -77,6 +77,24 @@ static PAUSADO: AtomicBool = AtomicBool::new(false);
 /// equipo muy cargado) y no avisa; reinstalarlo es barato e idempotente.
 const TIMER_GANCHO: usize = 7;
 const TIMER_GANCHO_MS: u32 = 60_000;
+/// Vigía de ventanas de Sumatra colgadas (libros enormes, sobre todo EPUB).
+/// Va en un hilo propio que duerme entre vueltas, no con WM_TIMER: con el
+/// daemon ocioso el aviso no salía en 2 de 3 pruebas (2026-12-11; salía si
+/// algo le mandaba mensajes al daemon). Con el hilo salió 3 de 3.
+const VIGIA_INTERVALO: std::time::Duration = std::time::Duration::from_secs(3);
+/// Tras cuánto sin responder se ofrece cerrarla.
+const COLGADA_AVISO_MS: u64 = 20_000;
+/// Cuánto tiene que responder seguida una ventana para dar por terminado el
+/// episodio. Mientras maqueta un libro enorme Sumatra atiende mensajes de vez
+/// en cuando: un «responde» suelto reiniciaba la cuenta y el aviso no llegaba.
+const COLGADA_RECUPERADA_MS: u64 = 10_000;
+/// Estado de una ventana de Sumatra que dejó de responder.
+struct Episodio {
+    desde: u64,
+    ultima_colgada: u64,
+    ofrecido: bool,
+}
+static COLGADAS: Mutex<Option<std::collections::HashMap<usize, Episodio>>> = Mutex::new(None);
 static WM_TASKBAR_CREADA: AtomicU32 = AtomicU32::new(0);
 /// Gancho de foco (HWINEVENTHOOK como usize; 0 = sin gancho): el
 /// mantenimiento lo reinstala si al arrancar falló.
@@ -592,6 +610,68 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
     }
 }
 
+/// Ventanas principales de Sumatra abiertas ahora.
+fn ventanas_sumatra() -> Vec<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+    unsafe extern "system" fn una(h: HWND, datos: LPARAM) -> windows::core::BOOL {
+        let lista = unsafe { &mut *(datos.0 as *mut Vec<HWND>) };
+        if crate::win32_focus::es_sumatra(h) {
+            lista.push(h);
+        }
+        windows::core::BOOL(1)
+    }
+    let mut lista: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(una), LPARAM(&mut lista as *mut _ as isize));
+    }
+    lista
+}
+
+/// Una pasada del vigía: lleva la cuenta de cuánto lleva colgada cada
+/// ventana y, a los 20 s, lanza `rescate` (proceso aparte: su diálogo no
+/// frena el bucle del daemon). Una vez por episodio: si vuelve a responder,
+/// la cuenta se borra y un cuelgue posterior vuelve a avisar.
+fn vigilar_colgadas() {
+    let ahora = ahora_ms();
+    let ventanas = ventanas_sumatra();
+    let mut lanzar: Vec<(usize, u64)> = Vec::new();
+    let mut nuevas: Vec<usize> = Vec::new();
+    {
+        let mut guard = COLGADAS.lock().unwrap_or_else(|e| e.into_inner());
+        let mapa = guard.get_or_insert_with(Default::default);
+        mapa.retain(|h, _| ventanas.iter().any(|v| v.0 as usize == *h));
+        for v in ventanas {
+            let clave = v.0 as usize;
+            if crate::guardia::colgada(v) {
+                let e = mapa.entry(clave).or_insert_with(|| {
+                    nuevas.push(clave);
+                    Episodio { desde: ahora, ultima_colgada: ahora, ofrecido: false }
+                });
+                e.ultima_colgada = ahora;
+                if !e.ofrecido && ahora.saturating_sub(e.desde) >= COLGADA_AVISO_MS {
+                    e.ofrecido = true;
+                    lanzar.push((clave, (ahora - e.desde) / 1000));
+                }
+            } else if mapa
+                .get(&clave)
+                .is_some_and(|e| ahora.saturating_sub(e.ultima_colgada) >= COLGADA_RECUPERADA_MS)
+            {
+                mapa.remove(&clave);
+            }
+        }
+    }
+    for h in nuevas {
+        crate::registro::registrar(&format!("vigía: ventana 0x{h:X} dejó de responder; cuento"));
+    }
+    for (h, s) in lanzar {
+        crate::registro::registrar(&format!("vigía: ventana 0x{h:X} sin responder hace {s} s"));
+        if let Ok(exe) = std::env::current_exe() {
+            let (hs, ss) = (h.to_string(), s.to_string());
+            spawn_sin_consola(&exe, &["rescate", &hs, &ss]);
+        }
+    }
+}
+
 fn manejar_comando_bandeja(hwnd: HWND, comando: crate::bandeja::ComandoBandeja) {
     use crate::bandeja::ComandoBandeja as C;
     match comando {
@@ -711,7 +791,9 @@ fn tarea_anticlick(x: i32, y: i32, arbol_usize: usize, raiz_usize: usize, gen: u
         avisar_error("No he podido saber qué libro es este.\nAbre el libro en Sumatra y pulsa de nuevo.".into());
         return false;
     };
-    let Some(ruta) = crate::entorno::libro_abierto(Some(&titulo_ventana), None) else {
+    let Some(ruta) = crate::guardia::libro_de_titulo(&titulo_ventana)
+        .or_else(|| crate::guardia::libro_del_proceso(crate::guardia::pid_de(raiz)))
+    else {
         avisar_error("No he podido saber qué libro es este.\nAbre el libro en Sumatra y pulsa de nuevo.".into());
         return false;
     };
@@ -993,6 +1075,10 @@ pub fn daemon() -> i32 {
         WM_TASKBAR_CREADA.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         let _ = SetTimer(Some(hwnd), TIMER_GANCHO, TIMER_GANCHO_MS, None);
     }
+    std::thread::spawn(|| loop {
+        std::thread::sleep(VIGIA_INTERVALO);
+        vigilar_colgadas();
+    });
     let gancho_ok = instalar_hook();
     if !gancho_ok {
         crate::registro::registrar("daemon: no pude vigilar el clic derecho en el índice");

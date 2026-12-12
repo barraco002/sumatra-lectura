@@ -33,6 +33,21 @@ fn main() {
             res.set_toolkit_path(&rc_dir);
         }
     }
+    // comctl32 v6: controles con el estilo actual de Windows (selector) y
+    // TaskDialog (aviso de libros pesados). Sin cambiar el modo de PPP: el
+    // gancho del índice trabaja con coordenadas de pantalla tal como están.
+    res.set_manifest(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="SumatraLibra" version="1.0.0.0" processorArchitecture="*"/>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
+        processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+</assembly>"#,
+    );
     res.set_icon(ruta.to_string_lossy().as_ref())
         .set("ProductName", "Sumatra Libra")
         .set("FileDescription", "Sumatra Libra — lectura y copia de capítulos para SumatraPDF")

@@ -46,6 +46,14 @@ Los colores salen del color de acento de Windows con el sistema de color de Mate
 - Con **Ctrl+Alt+T** copias solo la lista de títulos.
 - Detecta solo el libro que tienes en pantalla, aunque tengas varias ventanas de Sumatra abiertas, y funciona igual con la copia aparte y con el Sumatra instalado.
 - Un proceso en segundo plano arranca con Windows y escucha Ctrl+Alt+C; si algún día no responde, el acceso «Copiar capítulo» del escritorio lo abre a mano.
+- La ventanita de Ctrl+Alt+C muestra los niveles del índice con sangría, cuenta los resultados del filtro («12 de 1.935»), se puede agrandar y acepta doble clic.
+
+**Libros demasiado grandes para Sumatra** (`sumatra-libra.exe`)
+
+- Sumatra maqueta un EPUB (y un FB2 o MOBI/AZW3) entero en memoria antes de dejarte leer: uno de cientos de MB lo deja «No responde» y puede agotar la memoria. Ningún ajuste de Sumatra lo evita.
+- Antes de abrir un libro (Abrir con → Sumatra Libra, sus accesos, Lecturas recientes) se mide su texto en milisegundos. Si es demasiado grande, un aviso ofrece el PDF del mismo libro que haya en su carpeta (primero uno con «indice» en el nombre), el visor de calibre o abrirlo igual, con la opción de no volver a preguntar por ese libro.
+- Si Sumatra se cuelga igual (por ejemplo, abriste el libro desde su propio Inicio), a los 20 segundos el proceso en segundo plano ofrece cerrarlo y abrir la alternativa. El aviso cuenta los segundos y se cierra solo si Sumatra vuelve a responder.
+- `sumatra-libra.exe peso <libro>` dice cuánto texto tiene y si Sumatra lo aguantaría; `verificar` lista los libros pesados de tu historial.
 
 | Noche | Inicio |
 |---|---|
@@ -153,7 +161,7 @@ calibre-debug -e pruebas\pruebas.py
 calibre-debug -e pruebas\demo.py
 ```
 
-`pruebas.py` corre 20 pruebas en una carpeta temporal, sin tocar tu configuración. Las de PDF usan un Python del sistema con PyMuPDF (`pruebas/pdf_copiar_indice.py`), porque el de calibre no lo incluye; si no hay ninguno, la prueba falla avisando en vez de dar un falso «ok». calibre ejecuta Python con `-OO`, que elimina las sentencias `assert`, por eso las pruebas comprueban con `comprobar()`. `demo.py` regenera las capturas de la ventana con obras de dominio público.
+`pruebas.py` corre 24 pruebas en una carpeta temporal, sin tocar tu configuración. Las de PDF usan un Python del sistema con PyMuPDF (`pruebas/pdf_copiar_indice.py`), porque el de calibre no lo incluye; si no hay ninguno, la prueba falla avisando en vez de dar un falso «ok». calibre ejecuta Python con `-OO`, que elimina las sentencias `assert`, por eso las pruebas comprueban con `comprobar()`. `demo.py` regenera las capturas de la ventana con obras de dominio público.
 
 ## Variables de entorno
 
@@ -166,6 +174,8 @@ calibre-debug -e pruebas\demo.py
 | `CALIBRE_DEBUG` | ruta de `calibre-debug.exe`, para `abrir.vbs` |
 | `LECTURAS_DATOS` | carpeta donde guardar `lecturas.json` y las tapas |
 | `LECTURAS_ESQUEMA` | `claro` u `oscuro`, para forzar el esquema de la ventana |
+| `SUMATRA_LIBRA_EXE` | ruta de `sumatra-libra.exe`, si no está junto al kit (Lecturas recientes lo consulta antes de abrir) |
+| `CALIBRE_VIEWER` | ruta de `ebook-viewer.exe`, la alternativa para EPUB demasiado grandes |
 
 ## Privacidad
 

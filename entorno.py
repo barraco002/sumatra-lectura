@@ -58,6 +58,35 @@ def sumatra_exe():
     return sumatra_aparte() or sumatra_instalado()
 
 
+def libra_exe():
+    """sumatra-libra.exe (la parte en Rust del kit), si está: SUMATRA_LIBRA_EXE o junto a este archivo."""
+    for ruta in (os.environ.get('SUMATRA_LIBRA_EXE'), os.path.join(AQUI, 'sumatra-libra.exe')):
+        if ruta and os.path.isfile(ruta):
+            return ruta
+    return None
+
+
+def revisar_libro(ruta, exe=None):
+    """Antes de abrir un libro en Sumatra: un EPUB enorme lo cuelga (lo maqueta entero en memoria).
+    Sumatra Libra lo mide y, si hace falta, pregunta qué hacer. Devuelve la ruta que se debe abrir
+    (la misma o el PDF que eligió el usuario) o None si ya se resolvió (calibre) o se canceló.
+    Sin sumatra-libra.exe, o si falla, devuelve la ruta tal cual: nunca impide abrir."""
+    import subprocess
+    exe = exe or libra_exe()
+    if not exe:
+        return ruta
+    try:
+        r = subprocess.run([exe, 'revisar', ruta], capture_output=True, text=True, encoding='utf-8',
+                           errors='replace', creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except OSError:
+        return ruta
+    if r.returncode == 3 and r.stdout.strip() and os.path.isfile(r.stdout.strip()):
+        return r.stdout.strip()
+    if r.returncode == 1:
+        return None
+    return ruta
+
+
 def sumatra_aparte(carpeta=None):
     """El ejecutable de «Sumatra Lectura», si ya se creó: la copia y su configuración, juntas."""
     carpeta = carpeta or APARTE

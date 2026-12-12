@@ -220,8 +220,7 @@ pub fn titulo_actual() -> Option<String> {
 
 /// La ruta del libro abierto en la ventana de Sumatra relevante ahora.
 pub fn libro_actual() -> Option<std::path::PathBuf> {
-    let titulo = titulo_actual()?;
-    crate::entorno::libro_abierto(Some(&titulo), None)
+    crate::guardia::libro_de_ventana(hwnd_actual()?)
 }
 
 unsafe extern "system" fn proc_foreground(

@@ -39,6 +39,13 @@ The colors come from your Windows accent color through the Material 3 color syst
 - It starts with the installed Sumatra's history and Home covers; from then on each keeps its own. Recent reads and Alt+R open books in Sumatra Lectura.
 - When you update Sumatra, the Start menu entry brings the copy up to date the next time you open it.
 
+**Books too big for Sumatra** (`sumatra-libra.exe`)
+
+- Sumatra lays out a whole EPUB (or FB2, MOBI/AZW3) in memory before you can read it, so one with hundreds of MB of text leaves it "Not responding" and can run out of memory. No Sumatra setting avoids this.
+- Before a book opens (Open with → Sumatra Libra, its shortcuts, Recent reads), its text is measured in milliseconds. If it's too big, a dialog offers a PDF of the same book from its folder (one with "indice" in the name first), the calibre viewer, or opening it anyway, with an option to stop asking for that book.
+- If Sumatra hangs anyway (say, you opened the book from its own Home tab), after 20 seconds the background process offers to close it and open the alternative. The dialog counts the seconds and closes by itself if Sumatra responds again.
+- `sumatra-libra.exe peso <book>` tells how much text a book has and whether Sumatra can take it; `verificar` lists the heavy books in your history.
+
 Screenshots of every state are in the [Spanish README](README.md#qué-trae) and in [`docs/capturas`](docs/capturas).
 
 ## Requirements
@@ -131,7 +138,7 @@ calibre-debug -e pruebas\pruebas.py
 calibre-debug -e pruebas\demo.py
 ```
 
-`pruebas.py` runs 18 tests in a temporary folder without touching your settings. calibre runs Python with `-OO`, which strips `assert` statements, so the tests check with `comprobar()`. `demo.py` regenerates the window screenshots using public-domain books.
+`pruebas.py` runs 24 tests in a temporary folder without touching your settings. calibre runs Python with `-OO`, which strips `assert` statements, so the tests check with `comprobar()`. `demo.py` regenerates the window screenshots using public-domain books.
 
 ## Environment variables
 
