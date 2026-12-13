@@ -26,6 +26,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: never
+
 jobs:
   rust:
     name: Compilar y probar (x86_64-pc-windows-msvc)
