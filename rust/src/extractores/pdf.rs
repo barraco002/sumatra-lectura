@@ -148,6 +148,25 @@ fn lineas_de_pagina(documento: &PdfDocument, indice: u32) -> Result<Vec<LineaPag
     Ok(lineas)
 }
 
+/// Texto de una página de una sola llamada a PDFium, con sus saltos de
+/// línea. Para las páginas del medio, donde no hay título que buscar: ir
+/// carácter a carácter (posición y tamaño de letra) es lo que hacía lento
+/// copiar un libro entero (≈1 s cada 800 páginas).
+fn texto_de_pagina(documento: &PdfDocument, indice: u32) -> Result<String, String> {
+    let pagina = documento
+        .pages()
+        .get(indice as PdfPageIndex)
+        .map_err(|e| format!("no pude abrir la página {}: {e}", indice + 1))?;
+    let texto = pagina.text().map_err(|e| format!("no pude leer la página {}: {e}", indice + 1))?;
+    let todo = texto.all();
+    Ok(todo
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
 /// La línea del título «de verdad»: contiene todas las palabras del título;
 /// entre candidatas manda la grafía exacta y luego la letra mayor. Si ninguna
 /// línea sola las contiene (título partido en 2 líneas físicas), se prueba
@@ -227,6 +246,12 @@ fn paginas_como_textos(
 ) -> Result<Vec<String>, String> {
     let mut planas: Vec<String> = Vec::new();
     for p in ini..=fin.min(total.saturating_sub(1)) {
+        let busca_inicio = p == ini && titulo_ini.is_some();
+        let busca_cierre = p == fin && titulo_fin.is_some();
+        if !busca_inicio && !busca_cierre {
+            planas.push(texto_de_pagina(documento, p)?);
+            continue;
+        }
         let lineas = lineas_de_pagina(documento, p)?;
         let mut desde = 0usize;
         let mut ini_encontrado: Option<usize> = None;
@@ -269,6 +294,8 @@ fn paginas_como_textos(
         let mut pagina = texto.clone();
         if opciones.unir_guiones {
             pagina = crate::limpieza::unir_guiones(&pagina);
+        } else {
+            pagina = crate::limpieza::marcas_a_guion(&pagina);
         }
         if opciones.marcar_paginas {
             pagina = format!("[p. {}]\n{pagina}", ini + n as u32 + 1);
