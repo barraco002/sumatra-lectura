@@ -37,6 +37,21 @@ pub fn entidad_con_nombre(nombre: &str) -> Option<String> {
         "larr" => "←", "rarr" => "→", "uarr" => "↑", "darr" => "↓", "harr" => "↔",
         "dagger" => "†", "Dagger" => "‡", "permil" => "‰",
         "prime" => "′", "Prime" => "″",
+        // Variantes en mayúscula de HTML5 y espacios/guiones invisibles que
+        // traen muchos EPUB (antes se perdían como un espacio).
+        "AMP" => "&", "LT" => "<", "GT" => ">", "QUOT" => "\"",
+        "shy" => "\u{ad}", "zwnj" => "\u{200c}", "zwj" => "\u{200d}", "lrm" => "", "rlm" => "",
+        "thinsp" => "\u{2009}", "ensp" => "\u{2002}", "emsp" => "\u{2003}",
+        "sbquo" => "‚", "bdquo" => "„", "sect" => "§", "para" => "¶", "ordf" => "ª", "ordm" => "º",
+        "sup1" => "¹", "sup2" => "²", "sup3" => "³", "not" => "¬", "micro" => "µ",
+        "acute" => "´", "uml" => "¨", "cedil" => "¸", "macr" => "¯", "curren" => "¤", "brvbar" => "¦",
+        "minus" => "−", "lowast" => "∗", "sim" => "∼", "asymp" => "≈", "equiv" => "≡",
+        "Alpha" => "Α", "Beta" => "Β", "Gamma" => "Γ", "Delta" => "Δ", "Omega" => "Ω",
+        "epsilon" => "ε", "zeta" => "ζ", "eta" => "η", "theta" => "θ", "iota" => "ι", "kappa" => "κ",
+        "lambda" => "λ", "mu" => "μ", "nu" => "ν", "xi" => "ξ", "omicron" => "ο", "pi" => "π",
+        "rho" => "ρ", "sigma" => "σ", "sigmaf" => "ς", "tau" => "τ", "upsilon" => "υ", "phi" => "φ",
+        "chi" => "χ", "psi" => "ψ", "Theta" => "Θ", "Lambda" => "Λ", "Pi" => "Π", "Sigma" => "Σ",
+        "Phi" => "Φ", "Psi" => "Ψ",
         _ => return None,
     };
     Some(s.to_string())

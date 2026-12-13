@@ -30,6 +30,13 @@ fn primer_hijo<'x>(nodo: Nodo<'x>, nombre: &str) -> Option<Nodo<'x>> {
 }
 
 fn texto_de(nodo: Nodo<'_>) -> String {
+    texto_acotado(nodo, usize::MAX).unwrap_or_default()
+}
+
+/// Como `texto_de`, pero se rinde (None) en cuanto el texto pasa de `max`
+/// bytes: buscar un título no necesita leer entero un `<div>` que envuelve
+/// medio libro.
+fn texto_acotado(nodo: Nodo<'_>, max: usize) -> Option<String> {
     let mut s = String::new();
     let mut padre_previo = None;
     for d in nodo.descendants() {
@@ -49,9 +56,12 @@ fn texto_de(nodo: Nodo<'_>) -> String {
             }
             s.push_str(t);
             padre_previo = padre;
+            if s.len() > max {
+                return None;
+            }
         }
     }
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    Some(s.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// Decodifica el XML de un EPUB tolerando entidades HTML que el XML no define
@@ -118,33 +128,77 @@ fn decodificar_bytes_xml(datos: &[u8]) -> String {
     crate::entorno::utf8_con_respaldo_cp1252(datos.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(datos))
 }
 
-fn sustituir_entidades(texto: &str) -> String {
-    let mut salida = String::with_capacity(texto.len());
-    let chars: Vec<char> = texto.chars().collect();
-    let mut i = 0;
-    const XML: &[&str] = &["amp", "lt", "gt", "quot", "apos"];
-    while i < chars.len() {
-        if chars[i] == '&' {
-            let mut j = i + 1;
-            while j < chars.len() && j - i <= 12 && (chars[j].is_alphanumeric() || chars[j] == '#') {
-                j += 1;
-            }
-            if j < chars.len() && chars[j] == ';' && j > i + 1 {
-                let nombre: String = chars[i + 1..j].iter().collect();
-                if XML.contains(&nombre.as_str()) {
-                    salida.extend(&chars[i..=j]);
-                } else if let Some(s) = super::html::decodificar_entidad(&format!("&{nombre};")) {
-                    salida.push_str(&s);
-                } else {
-                    salida.push(' ');
-                }
-                i = j + 1;
-                continue;
-            }
-        }
-        salida.push(chars[i]);
-        i += 1;
+/// ¿Admite XML 1.0 este carácter? Fuera quedan los de control salvo
+/// tabulador y saltos, y U+FFFE/U+FFFF.
+fn caracter_xml_valido(c: char) -> bool {
+    !matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}')
+}
+
+/// Escribe un carácter ya decodificado de modo que el XML siga siendo válido.
+fn empujar_escapado(salida: &mut String, c: char) {
+    match c {
+        '&' => salida.push_str("&amp;"),
+        '<' => salida.push_str("&lt;"),
+        '>' => salida.push_str("&gt;"),
+        '"' => salida.push_str("&quot;"),
+        '\'' => salida.push_str("&apos;"),
+        c if !caracter_xml_valido(c) => salida.push(' '),
+        c => salida.push(c),
     }
+}
+
+/// Deja el texto en XML que roxmltree acepte sin perder caracteres:
+/// - entidades HTML con nombre (`&nbsp;`, `&mdash;`, `&CounterClockwiseContourIntegral;`)
+///   pasan a su carácter, escapado si es `&`, `<`, `>` o comillas;
+/// - las numéricas (`&#38;`, `&#x3C;`) también se decodifican y escapan: antes
+///   `&#38;` se volvía un `&` suelto y el capítulo entero fallaba;
+/// - un `&` que no abre ninguna entidad («AT&T», «Barnes & Noble») pasa a `&amp;`;
+/// - los caracteres de control que XML prohíbe (salto de página, U+0001…) pasan
+///   a espacio, también los que llegan como `&#1;`.
+/// Recorre el texto una sola vez y sin copiarlo a un `Vec<char>` (con un
+/// capítulo de 20 MB eso eran 80 MB de más por copia).
+fn sustituir_entidades(texto: &str) -> String {
+    const XML: &[&str] = &["amp", "lt", "gt", "quot", "apos"];
+    // El nombre de entidad HTML más largo tiene 31 letras.
+    const MAX_NOMBRE: usize = 32;
+    let mut salida = String::with_capacity(texto.len() + texto.len() / 64);
+    let mut resto = texto;
+    while let Some(p) = resto.find(|c: char| c == '&' || (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{fffe}' || c == '\u{ffff}') {
+        salida.push_str(&resto[..p]);
+        let c = resto[p..].chars().next().unwrap_or(' ');
+        if c != '&' {
+            salida.push(' ');
+            resto = &resto[p + c.len_utf8()..];
+            continue;
+        }
+        let tras = &resto[p + 1..];
+        let largo = tras
+            .char_indices()
+            .take_while(|&(i, c)| i < MAX_NOMBRE && (c.is_ascii_alphanumeric() || (i == 0 && c == '#')))
+            .last()
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        if largo > 0 && tras[largo..].starts_with(';') {
+            let nombre = &tras[..largo];
+            if XML.contains(&nombre) {
+                salida.push('&');
+                salida.push_str(nombre);
+                salida.push(';');
+            } else if let Some(s) = super::html::decodificar_entidad(&format!("&{nombre};")) {
+                for c in s.chars() {
+                    empujar_escapado(&mut salida, c);
+                }
+            } else {
+                // Entidad desconocida: un espacio (como antes) en vez de romper el XML.
+                salida.push(' ');
+            }
+            resto = &tras[largo + 1..];
+        } else {
+            salida.push_str("&amp;");
+            resto = tras;
+        }
+    }
+    salida.push_str(resto);
     salida
 }
 
@@ -562,21 +616,42 @@ fn ancla_por_titulo(doc: &roxmltree::Document, titulo: &str) -> Option<roxmltree
     if objetivo.is_empty() || tokens_obj.is_empty() {
         return None;
     }
+    // Un encabezado real mide poco más que su título. Un elemento mucho más
+    // largo (el `<div>` que envuelve el libro, un párrafo entero) no es el
+    // comienzo del capítulo aunque contenga sus palabras: antes ganaba con
+    // puntuación 1,0 y la copia empezaba en el capítulo equivocado; además,
+    // leer su texto entero por cada elemento hacía tardar segundos en libros
+    // de un solo archivo grande.
+    let max = titulo.len() * 3 + 120;
+    const ENCABEZADOS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
     let mut mejor: Option<roxmltree::NodeId> = None;
     let mut mejor_score = 0.0f64;
-    for grupo in [&["h1", "h2", "h3", "h4", "h5", "h6"][..], &["p", "div", "strong", "b"][..]] {
+    for (n_grupo, grupo) in [ENCABEZADOS, &["p", "div", "strong", "b"][..]].into_iter().enumerate() {
+        // Se prefieren los encabezados (como dice el kit Python): si uno ya
+        // se parece lo bastante, un párrafo o `<div>` no le quita el sitio.
+        if n_grupo == 1 && mejor_score >= 0.6 {
+            break;
+        }
         for e in doc.descendants() {
             if !e.is_element() || !grupo.contains(&local(e)) {
                 continue;
             }
-            let texto_e = normalizar(&texto_de(e));
+            // Un contenedor de bloques (un `<div>` con encabezados o párrafos
+            // dentro) no es un título, aunque reúna sus palabras.
+            if n_grupo == 1
+                && e.descendants().skip(1).any(|d| d.is_element() && matches!(local(d), "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "div"))
+            {
+                continue;
+            }
+            let Some(crudo) = texto_acotado(e, max) else { continue };
+            let texto_e = normalizar(&crudo);
             if texto_e.is_empty() {
                 continue;
             }
             if texto_e == objetivo {
                 return Some(e.id());
             }
-            let tokens_e = tokens(&texto_de(e));
+            let tokens_e = tokens(&crudo);
             if tokens_e.is_empty() {
                 continue;
             }
@@ -827,6 +902,41 @@ mod pruebas {
         let t1 = texto_capitulo_epub(&ruta, &entradas, 1, true).unwrap();
         assert!(t1.contains("Texto de los agradecimientos") && !t1.contains("prólogo"), "{t1}");
         let _ = std::fs::remove_file(&ruta);
+    }
+
+    /// Caracteres especiales que rompían el XML y dejaban el capítulo sin
+    /// copiar («XML no válido»): `&#38;` y `&#x3C;` (se decodificaban a un `&`
+    /// o `<` suelto), un `&` suelto («AT&T»), entidades de nombre largo o en
+    /// mayúsculas y caracteres de control (salto de página, `&#1;`).
+    #[test]
+    fn caracteres_especiales_no_rompen_el_capitulo() {
+        let casos = [
+            ("<p>Simon &#38; Garfunkel, a &#60; b, AT&#x26;T, &#34;cita&#34;.</p>", "Simon & Garfunkel, a < b, AT&T, \"cita\"."),
+            ("<p>Barnes & Noble y R&D, también &amp; normal.</p>", "Barnes & Noble y R&D, también & normal."),
+            ("<p>x &LT; y &QUOT;z&QUOT; &CounterClockwiseContourIntegral; w</p>", "x < y \"z\""),
+            ("<p>uno\u{0C}dos\u{01}tres &#1; cuatro</p>", "uno dos tres"),
+        ];
+        for (n, (cuerpo, esperado)) in casos.iter().enumerate() {
+            let xhtml = format!("<?xml version='1.0' encoding='utf-8'?>\n<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title></head><body><h1>Capítulo 1</h1>{cuerpo}</body></html>");
+            let ruta = crear_epub(
+                &format!("especiales-{n}.epub"),
+                &[("META-INF/container.xml", CONTENEDOR), ("OEBPS/content.opf", &opf_nav()), ("OEBPS/c1.xhtml", &xhtml), ("OEBPS/nav.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><nav><ol><li><a href=\"c1.xhtml\">Capítulo 1</a></li></ol></nav></body></html>")],
+            );
+            let entradas = entradas_epub(&ruta).unwrap();
+            let t = texto_capitulo_epub(&ruta, &entradas, 0, true).unwrap();
+            assert!(t.contains(esperado), "caso {n}: {t}");
+            let _ = std::fs::remove_file(&ruta);
+        }
+    }
+
+    /// El índice no coincide con el encabezado y un `<div>` envuelve todo el
+    /// documento: el `<div>` reunía las palabras del título y ganaba, así que
+    /// la copia empezaba en el capítulo anterior. Manda el encabezado.
+    #[test]
+    fn el_envoltorio_no_gana_al_encabezado() {
+        let doc = parse_xml("<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><div><h2>I. El comienzo</h2><p>Habla de la sombra y del viento negro.</p><h2 id=\"dos\">II. La sombra del viento rojo</h2><p>Texto dos.</p></div></body></html>").unwrap();
+        let ancla = ancla_por_titulo(&doc, "La sombra del viento negro").unwrap();
+        assert_eq!(attr_local(doc.get_node(ancla).unwrap(), "id"), Some("dos"));
     }
 
     /// Entrada sin ancla que es la primera de su documento y cuyo título no

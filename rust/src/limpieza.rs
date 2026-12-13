@@ -5,13 +5,15 @@
 use std::collections::{HashMap, HashSet};
 
 /// Quita guiones suaves (U+00AD), la marca de orden de byte y los espacios
-/// duros; normaliza los saltos de línea a `\n`.
+/// duros y los caracteres nulos; normaliza los saltos de línea a `\n`.
 pub fn limpiar_texto(texto: &str) -> String {
     let normalizado = texto.replace("\r\n", "\n").replace('\r', "\n");
     let mut s = String::with_capacity(normalizado.len());
     for c in normalizado.chars() {
         match c {
-            '\u{ad}' | '\u{feff}' => {}
+            // U+0000 corta el texto en el portapapeles de Windows (CF_UNICODETEXT
+            // termina en el primer cero): lo que venía detrás se perdía al pegar.
+            '\u{ad}' | '\u{feff}' | '\u{0}' => {}
             '\u{a0}' => s.push(' '),
             _ => s.push(c),
         }
@@ -199,6 +201,8 @@ mod pruebas {
     fn limpia_invisibles() {
         assert_eq!(limpiar_texto("a\u{ad}gua\u{a0}y\u{feff}b"), "agua yb");
         assert_eq!(limpiar_texto("uno\r\ndos\rtres"), "uno\ndos\ntres");
+        // Un nulo en medio cortaba lo pegado desde el portapapeles.
+        assert_eq!(limpiar_texto("antes\u{0}después"), "antesdespués");
     }
 
     #[test]
