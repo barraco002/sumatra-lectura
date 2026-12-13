@@ -100,13 +100,34 @@ pub fn siguiente_tras_valida<'a>(
 }
 
 /// Antepone el título salvo que el texto ya empiece por él (sin duplicar el
-/// encabezado del cuerpo cuando coincide).
+/// encabezado del cuerpo cuando coincide). En PDF el encabezado llega como
+/// primera línea (o partido en dos o tres) sin línea en blanco detrás, así
+/// que se comparan también las primeras líneas, no solo el primer párrafo.
 pub fn con_titulo(titulo: &str, texto: &str) -> String {
     if texto.is_empty() {
         return titulo.to_string();
     }
+    use crate::limpieza::normalizar;
+    let objetivo = normalizar(titulo);
     let primer_bloque = texto.split("\n\n").next().unwrap_or("");
-    let mismo = crate::limpieza::normalizar(primer_bloque) == crate::limpieza::normalizar(titulo);
+    let mut mismo = normalizar(primer_bloque) == objetivo;
+    if !mismo && !objetivo.is_empty() {
+        let mut acumulado = String::new();
+        for linea in texto.lines().filter(|l| !l.trim().is_empty()).take(3) {
+            if !acumulado.is_empty() {
+                acumulado.push(' ');
+            }
+            acumulado.push_str(linea);
+            let n = normalizar(&acumulado);
+            if n == objetivo {
+                mismo = true;
+                break;
+            }
+            if n.len() >= objetivo.len() {
+                break;
+            }
+        }
+    }
     if mismo {
         texto.to_string()
     } else {
@@ -192,4 +213,22 @@ pub fn nombre_sin_extension(ruta: &Path) -> String {
 
 pub fn ruta_string(p: &Path) -> PathBuf {
     p.to_path_buf()
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::con_titulo;
+
+    #[test]
+    fn el_titulo_no_se_duplica() {
+        // EPUB: el encabezado es su propio párrafo.
+        assert_eq!(con_titulo("Capítulo 1", "Capítulo 1\n\nTexto."), "Capítulo 1\n\nTexto.");
+        // PDF: el encabezado es la primera línea, pegada al cuerpo.
+        assert_eq!(con_titulo("Capítulo 21", "Capítulo 21\nLa niña leyó."), "Capítulo 21\nLa niña leyó.");
+        // PDF: el encabezado partido en dos líneas.
+        assert_eq!(con_titulo("Libro I. El origen", "LIBRO I.\nEl origen\nTexto."), "LIBRO I.\nEl origen\nTexto.");
+        // El cuerpo empieza con la misma palabra pero no es el encabezado.
+        assert_eq!(con_titulo("Casa", "Casa grande era.\nOtra."), "Casa\n\nCasa grande era.\nOtra.");
+        assert_eq!(con_titulo("Título", ""), "Título");
+    }
 }

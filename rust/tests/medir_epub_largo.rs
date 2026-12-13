@@ -86,3 +86,17 @@ fn medir_libro_largo() {
         println!("  indice {:?}  capitulo {:?}  ({})", t_ind, t1.elapsed(), match &res { Ok(t) => format!("{} bytes, empieza «{}»", t.len(), t.chars().take(40).collect::<String>()), Err(e) => e.clone() });
     }
 }
+
+#[test]
+#[ignore]
+fn medir_libro_entero() {
+    let parrafo = "<p>En un lugar de la Mancha, de cuyo nombre no quiero acordarme, no ha mucho tiempo que vivía un hidalgo &mdash; adarga antigua.</p>";
+    let r = libro("entero", 800, |i| xhtml(&format!("Capítulo {i}"), &parrafo.repeat(200)));
+    let mut e = extractores::entradas_de(&r).unwrap();
+    for x in e.iter_mut().skip(1) { x.nivel = 1; }
+    for _ in 0..3 {
+        let t = Instant::now();
+        let s = extractores::texto_capitulo(&r, &e, 0, &OpcionesExtraccion::default()).unwrap();
+        println!("libro entero: {} MB en {:?}", s.len() / (1024*1024), t.elapsed());
+    }
+}

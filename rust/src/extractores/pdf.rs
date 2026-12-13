@@ -143,6 +143,25 @@ fn lineas_de_pagina(documento: &PdfDocument, indice: u32) -> Result<Vec<LineaPag
     Ok(lineas)
 }
 
+/// Texto de una página de una sola llamada a PDFium, con sus saltos de
+/// línea. Para las páginas del medio, donde no hay título que buscar: ir
+/// carácter a carácter (posición y tamaño de letra) es lo que hacía lento
+/// copiar un libro entero (≈1 s cada 800 páginas).
+fn texto_de_pagina(documento: &PdfDocument, indice: u32) -> Result<String, String> {
+    let pagina = documento
+        .pages()
+        .get(indice as PdfPageIndex)
+        .map_err(|e| format!("no pude abrir la página {}: {e}", indice + 1))?;
+    let texto = pagina.text().map_err(|e| format!("no pude leer la página {}: {e}", indice + 1))?;
+    let todo = texto.all();
+    Ok(todo
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
 /// La línea del título «de verdad»: contiene todas las palabras del título;
 /// entre candidatas manda la grafía exacta y luego la letra mayor.
 fn linea_del_titulo(lineas: &[LineaPagina], titulo: &str, desde: usize) -> Option<usize> {
@@ -196,6 +215,13 @@ fn paginas_como_trozos(
     let mut trozos: Vec<String> = Vec::new();
     let mut crudas: Vec<Vec<String>> = Vec::new();
     for p in ini..=fin.min(total.saturating_sub(1)) {
+        let busca_inicio = p == ini && titulo_ini.is_some();
+        let busca_cierre = p == fin && titulo_fin.is_some();
+        if !busca_inicio && !busca_cierre {
+            crudas.push(vec![texto_de_pagina(documento, p)?]);
+            trozos.push(String::new());
+            continue;
+        }
         let lineas = lineas_de_pagina(documento, p)?;
         let mut desde = 0usize;
         let mut hasta = lineas.len();
@@ -236,6 +262,8 @@ fn paginas_como_trozos(
         let mut trozo = texto.clone();
         if opciones.unir_guiones {
             trozo = crate::limpieza::unir_guiones(&trozo);
+        } else {
+            trozo = crate::limpieza::marcas_a_guion(&trozo);
         }
         if opciones.marcar_paginas {
             trozo = format!("[p. {}]\n{trozo}", ini + n as u32 + 1);
@@ -277,11 +305,7 @@ pub fn texto_capitulo_pdf(
         .map_err(|e| format!("no pude abrir el PDF «{}»: {e}", ruta.display()))?;
     let total = documento.pages().len() as u32;
     let fin = super::cierre(entradas, i, incluir_hijos, |e| matches!(e.destino, Destino::Pagina(p) if p < total));
-    let protegidos: Vec<String> = entradas[i..]
-        .iter()
-        .take_while(|_| true)
-        .map(|e| e.titulo.clone())
-        .collect();
+    let protegidos: Vec<String> = entradas[i..].iter().map(|e| e.titulo.clone()).collect();
     let (hasta, titulo_fin_corte): (u32, Option<String>) = match fin {
         None => (total.saturating_sub(1), None),
         Some(f) => {
