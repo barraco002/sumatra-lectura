@@ -58,7 +58,9 @@ jobs:
         run: cargo build --release
       - name: Mediciones de EPUB largo
         if: github.event_name != 'workflow_dispatch' || inputs.medir
-        run: cargo test --release --test medir_epub_largo -- --ignored --nocapture 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\medir.txt"; exit $LASTEXITCODE
+        run: |
+          if (-not (Test-Path tests\medir_epub_largo.rs)) { "Esta rama no tiene mediciones."; exit 0 }
+          cargo test --release --test medir_epub_largo -- --ignored --nocapture 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\medir.txt"; exit $LASTEXITCODE
       - name: Preparar el paquete
         run: |
           $sha = git rev-parse --short HEAD
