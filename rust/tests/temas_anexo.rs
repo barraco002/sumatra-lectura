@@ -18,6 +18,14 @@ fn nombres_temas(t: &str) -> Vec<String> {
         .collect()
 }
 
+fn tiene_scrollbars_top(t: &str) -> bool {
+    t.lines().any(|l| l.starts_with("Scrollbars ="))
+}
+
+fn tiene_scrollbars_en_bloque(t: &str) -> bool {
+    t.lines().any(|l| l.starts_with("\tScrollbars ="))
+}
+
 #[test]
 fn papel_solo_toca_theme_y_smart() {
     let t = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Papel, &OpcionesTema::default());
@@ -29,7 +37,8 @@ fn papel_solo_toca_theme_y_smart() {
     assert!(t.contains("SelectionToolbar = false"));
     assert!(t.contains("ShowCaption = true"));
     assert!(t.contains("\tSelectionColor = #7bacff"));
-    assert!(!t.contains("\n\tScrollbars ="), "sin Scrollbars sin flag");
+    assert!(!tiene_scrollbars_top(&t), "sin Scrollbars sin flag");
+    assert!(!tiene_scrollbars_en_bloque(&t), "sin Scrollbars dentro de FixedPageUI");
     assert!(t.contains("\tFontName = Sitka Text"), "EBookUI intacto");
     assert!(t.contains("LastDarkTheme = Dark"), "LastDarkTheme no se toca");
 }
@@ -59,19 +68,21 @@ fn default_restaura_snapshot_sin_revertir_filestates() {
 fn ergonomia_solo_con_flags() {
     let opts = OpcionesTema { scrollbars: Some("overlay".into()), seleccion: true };
     let t = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Papel, &opts);
-    assert!(t.contains("\tScrollbars = overlay"), "{t}");
+    assert!(t.contains("\nScrollbars = overlay\n"), "{t}");
+    assert!(!t.contains("\n\tScrollbars ="), "Scrollbars es top-level, no de FixedPageUI: {t}");
     assert!(t.contains("\tSelectionColor = #66A8C686"));
 
     // Papel sin flags: ergonomía intacta.
     let t2 = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Noche, &OpcionesTema::default());
-    assert!(!t2.contains("\n\tScrollbars ="));
+    assert!(!tiene_scrollbars_top(&t2));
+    assert!(!tiene_scrollbars_en_bloque(&t2));
     assert!(t2.contains("\tSelectionColor = #7bacff"));
 
     // Default sin flags tras ergonomía: restaura snapshot (sin Scrollbars, color previo).
     let t3 = temas::aplicar_preset(&t, AJUSTES, TemaKind::Default, &OpcionesTema::default());
     assert!(t3.contains("Theme = Material claro"));
     assert!(t3.contains("\tSelectionColor = #7bacff"));
-    assert!(!t3.contains("\n\tScrollbars ="), "el snapshot no tenía Scrollbars: la línea se quita");
+    assert!(!tiene_scrollbars_top(&t3) && !tiene_scrollbars_en_bloque(&t3), "el snapshot no tenía Scrollbars: la línea se quita");
 }
 
 #[test]
@@ -139,29 +150,54 @@ fn snapshot_y_escritura_atomica_en_temporal() {
 
 #[test]
 fn overlay_ajusta_hide_scrollbars_y_default_lo_restaura() {
-    // Con --scrollbars=overlay explícito, HideScrollbars debe pasar a false
-    // o las barras overlay nunca se mostrarían (el fixture trae true).
+    // Con --scrollbars=overlay explícito, Scrollbars es top-level y HideScrollbars
+    // pasa a false o las barras overlay nunca se mostrarían (el fixture trae true).
     let opts = OpcionesTema { scrollbars: Some("overlay".into()), seleccion: false };
     let t = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Papel, &opts);
-    assert!(t.contains("\tScrollbars = overlay"), "{t}");
+    assert!(t.contains("\nScrollbars = overlay\n"), "{t}");
+    assert!(!t.contains("\n\tScrollbars ="), "{t}");
     assert!(t.contains("\tHideScrollbars = false"), "{t}");
 
     // Sin flag: HideScrollbars intacto.
     let t2 = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Papel, &OpcionesTema::default());
     assert!(t2.contains("\tHideScrollbars = true"));
-    assert!(!t2.contains("\n\tScrollbars ="));
+    assert!(!tiene_scrollbars_top(&t2) && !tiene_scrollbars_en_bloque(&t2));
 
     // Otro valor (--scrollbars=smart/windows) NO toca HideScrollbars.
     let opts_smart = OpcionesTema { scrollbars: Some("smart".into()), seleccion: false };
     let t3 = temas::aplicar_preset(AJUSTES, AJUSTES, TemaKind::Papel, &opts_smart);
-    assert!(t3.contains("\tScrollbars = smart"));
+    assert!(t3.contains("\nScrollbars = smart\n"));
+    assert!(!tiene_scrollbars_en_bloque(&t3));
     assert!(t3.contains("\tHideScrollbars = true"));
 
     // Al volver a default sin flags: HideScrollbars vuelve al del snapshot.
     let t4 = temas::aplicar_preset(&t, AJUSTES, TemaKind::Default, &OpcionesTema::default());
     assert!(t4.contains("Theme = Material claro"));
     assert!(t4.contains("\tHideScrollbars = true"), "{t4}");
-    assert!(!t4.contains("\n\tScrollbars ="));
+    assert!(!tiene_scrollbars_top(&t4) && !tiene_scrollbars_en_bloque(&t4));
+}
+
+#[test]
+fn scrollbars_top_level_existente_se_actualiza_y_se_restaura_antes_de_no_reconocidas() {
+    let con_scrollbars = format!(
+        "Scrollbars = windows\n{AJUSTES}\n# Settings below are not recognized by the current version\n"
+    );
+    let opts = OpcionesTema { scrollbars: Some("overlay".into()), seleccion: false };
+    let t = temas::aplicar_preset(&con_scrollbars, &con_scrollbars, TemaKind::Papel, &opts);
+    assert!(t.contains("Scrollbars = overlay\n"), "{t}");
+    assert!(!t.contains("Scrollbars = windows"), "{t}");
+    assert!(!t.contains("\n\tScrollbars ="), "{t}");
+
+    // Clave nueva insertada antes de la línea de no reconocidos.
+    let sin_scrollbars = format!("{AJUSTES}\n# Settings below are not recognized by the current version\n");
+    let t_nuevo = temas::aplicar_preset(&sin_scrollbars, &sin_scrollbars, TemaKind::Papel, &opts);
+    let pos_scroll = t_nuevo.find("Scrollbars = overlay").expect("debe insertar Scrollbars");
+    let pos_marca = t_nuevo.find("# Settings below are not recognized").unwrap();
+    assert!(pos_scroll < pos_marca, "Scrollbars debe quedar antes del marcador de no reconocidos:\n{t_nuevo}");
+
+    // Default restaura Scrollbars = windows del snapshot.
+    let t_def = temas::aplicar_preset(&t, &con_scrollbars, TemaKind::Default, &OpcionesTema::default());
+    assert!(t_def.contains("Scrollbars = windows\n"), "{t_def}");
 }
 
 #[test]

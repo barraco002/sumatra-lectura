@@ -101,6 +101,7 @@ fn elegir_actual(estado: &mut EstadoSelector) {
 
 struct EstadoPrompt {
     texto: Option<String>,
+    etiqueta: String,
     edit: HWND,
 }
 
@@ -177,11 +178,6 @@ fn anchos(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn clase_estatica(nombre: &str) -> PCWSTR {
-    let v: &'static [u16] = Box::leak(anchos(nombre).into_boxed_slice());
-    PCWSTR(v.as_ptr())
-}
-
 /// Adquiere el mutex del selector para esta llamada. Si ya hay otro selector
 /// vivo devuelve `YaExiste` (y cierra el mango duplicado que devolvió
 /// `CreateMutexW`): el llamador trae el selector existente al frente y
@@ -206,10 +202,11 @@ fn adquirir_mutex_selector() -> Result<AdquisicionMutexSelector, String> {
 fn registrar_clase(nombre: &str, proc: windows::Win32::UI::WindowsAndMessaging::WNDPROC) -> Result<(), String> {
     use windows::Win32::Graphics::Gdi::HBRUSH;
     use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, LoadCursorW};
+    let clase_w = anchos(nombre);
     let mut wc: WNDCLASSW = unsafe { std::mem::zeroed() };
     wc.lpfnWndProc = proc;
     wc.hInstance = instancia();
-    wc.lpszClassName = clase_estatica(nombre);
+    wc.lpszClassName = PCWSTR(clase_w.as_ptr());
     // Fondo y cursor propios: sin ellos los márgenes quedaban sin pintar.
     wc.hbrBackground = HBRUSH((5 + 1) as *mut c_void); // COLOR_WINDOW + 1
     wc.hCursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
@@ -566,11 +563,12 @@ fn crear_ventana_principal(
     alto: i32,
     estado: *const c_void,
 ) -> Result<HWND, String> {
+    let clase_w = anchos(clase);
     let titulo_w = anchos(titulo);
     unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0x08), // WS_EX_TOPMOST
-            clase_estatica(clase),
+            PCWSTR(clase_w.as_ptr()),
             PCWSTR(titulo_w.as_ptr()),
             estilo,
             x,
@@ -683,14 +681,14 @@ unsafe extern "system" fn proc_prompt(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             let inst = instancia();
             let edit = unsafe {
                 CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
+                    WINDOW_EX_STYLE(0x200), // WS_EX_CLIENTEDGE
                     w!("EDIT"),
                     PCWSTR::null(),
                     WS_VISIBLE | WS_CHILD | WINDOW_STYLE(0x80),
                     12,
-                    14,
+                    12,
                     296,
-                    26,
+                    28,
                     Some(hwnd),
                     None,
                     Some(inst),
@@ -700,7 +698,10 @@ unsafe extern "system" fn proc_prompt(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             if let Ok(edit) = edit {
                 estado.edit = edit;
                 poner_fuente(edit);
+                let guia = anchos(&estado.etiqueta);
                 unsafe {
+                    SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(guia.as_ptr() as isize)));
+                    SendMessageW(edit, EM_SETMARGINS, Some(WPARAM(3)), Some(LPARAM((8 | (8 << 16)) as isize)));
                     let _ = SetWindowSubclass(edit, Some(sub_edit_prompt), 1, estado_ptr as usize);
                 }
                 return LRESULT(0);
@@ -721,7 +722,7 @@ unsafe extern "system" fn proc_prompt(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 /// `Ok(Some(t))` = texto, `Ok(None)` = Esc, Enter vacío o ya había un
 /// selector/prompt abierto (se trae el prompt existente al frente, como en
 /// `elegir`), `Err(_)` = no se pudo crear la ventana/clase.
-pub fn pedir_texto(titulo: &str, _etiqueta: &str) -> Result<Option<String>, String> {
+pub fn pedir_texto(titulo: &str, etiqueta: &str) -> Result<Option<String>, String> {
     // El mismo mutex de instancia única que `elegir`: sin él, dos prompts
     // (p. ej. dos clics en «Copiar rango de páginas») abrían dos ventanas.
     let _guardia = match adquirir_mutex_selector()? {
@@ -732,7 +733,7 @@ pub fn pedir_texto(titulo: &str, _etiqueta: &str) -> Result<Option<String>, Stri
         AdquisicionMutexSelector::Guardia(guardia) => guardia,
     };
     registrar_clase(CLASE_PROMPT, Some(proc_prompt))?;
-    let mut estado = EstadoPrompt { texto: None, edit: HWND::default() };
+    let mut estado = EstadoPrompt { texto: None, etiqueta: etiqueta.to_string(), edit: HWND::default() };
     let mut punto = POINT { x: 0, y: 0 };
     unsafe {
         let _ = GetCursorPos(&mut punto);
@@ -743,8 +744,8 @@ pub fn pedir_texto(titulo: &str, _etiqueta: &str) -> Result<Option<String>, Stri
         WINDOW_STYLE(0x00CA0000),
         (punto.x - 160).max(0),
         (punto.y - 20).max(0),
-        320,
-        70,
+        336,
+        88,
         &mut estado as *mut _ as *const c_void,
     )?;
     unsafe {
@@ -754,6 +755,7 @@ pub fn pedir_texto(titulo: &str, _etiqueta: &str) -> Result<Option<String>, Stri
             let _ = SetFocus(Some(estado.edit));
         }
     }
+    traer_al_frente_hwnd(hwnd);
     bucle_mensajes();
     Ok(estado.texto)
 }
@@ -775,8 +777,9 @@ fn bucle_mensajes() {
 
 fn traer_al_frente(clase: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, SW_RESTORE};
+    let clase_w = anchos(clase);
     unsafe {
-        if let Ok(hwnd) = FindWindowW(clase_estatica(clase), PCWSTR::null()) {
+        if let Ok(hwnd) = FindWindowW(PCWSTR(clase_w.as_ptr()), PCWSTR::null()) {
             if !hwnd.is_invalid() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);

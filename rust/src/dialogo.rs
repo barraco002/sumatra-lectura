@@ -65,9 +65,24 @@ type FnTaskDialogIndirect = unsafe extern "system" fn(
 
 fn task_dialog_indirect() -> Option<FnTaskDialogIndirect> {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    let modulo = unsafe { LoadLibraryW(windows::core::w!("comctl32.dll")) }.ok()?;
-    let f = unsafe { GetProcAddress(modulo, windows::core::s!("TaskDialogIndirect")) }?;
-    Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, FnTaskDialogIndirect>(f) })
+    static CACHE: std::sync::OnceLock<Option<FnTaskDialogIndirect>> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let modulo = unsafe { LoadLibraryW(windows::core::w!("comctl32.dll")) }.ok()?;
+        let f = unsafe { GetProcAddress(modulo, windows::core::s!("TaskDialogIndirect")) }?;
+        Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, FnTaskDialogIndirect>(f) })
+    })
+}
+
+struct IconoGuard(Option<windows::Win32::UI::WindowsAndMessaging::HICON>);
+
+impl Drop for IconoGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h);
+            }
+        }
+    }
 }
 
 fn icono_app() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
@@ -151,7 +166,8 @@ pub fn mostrar(d: Dialogo) -> Respuesta {
         ..Default::default()
     };
     let mut banderas = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER;
-    if let Some(icono) = icono_app() {
+    let _icono_guard = IconoGuard(icono_app());
+    if let Some(icono) = _icono_guard.0 {
         banderas |= TDF_USE_HICON_MAIN;
         cfg.Anonymous1 = windows::Win32::UI::Controls::TASKDIALOGCONFIG_0 { hMainIcon: icono };
     }

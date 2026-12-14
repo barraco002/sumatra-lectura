@@ -10,13 +10,14 @@
 //! - `noche`: `Theme = Dark` (nativo, validado igual).
 //!   Ambos solo añaden `DocumentColorsFollowTheme = smart`.
 //!
-//! Claves gestionadas (ninguna más): top-level `Theme` y
-//! `DocumentColorsFollowTheme`; con flags, `FixedPageUI.Scrollbars` y
-//! `FixedPageUI.SelectionColor`. No se toca `SelectionToolbar`,
-//! `ShowCaption`, `EBookUI`, atajos, temas del usuario ni márgenes.
-//! Validado en sandbox 3.7.0.24414: `Scrollbars = overlay` y
-//! `SelectionColor = #66A8C686` (alfa) se retienen; `Scrollbars = smart`
-//! lo normaliza la build a `windows`. Las claves inventadas acabarían tras
+//! Claves gestionadas (ninguna más): top-level `Theme`,
+//! `DocumentColorsFollowTheme` y (con flags) `Scrollbars`; dentro de
+//! `FixedPageUI`, `HideScrollbars` y `SelectionColor`. No se toca
+//! `SelectionToolbar`, `ShowCaption`, `EBookUI`, atajos, temas del usuario
+//! ni márgenes. Validado en la build 3.7.0.24414: `Scrollbars` es clave
+//! top-level (`Scrollbars = overlay` se retiene con `HideScrollbars = false`;
+//! `Scrollbars = smart` lo normaliza a `windows`) y `SelectionColor = #66A8C686`
+//! (alfa) se retiene. Las claves inventadas acabarían tras
 //! `# Settings below are not recognized by the current version`: aquí no
 //! se inventa ninguna.
 //!
@@ -93,7 +94,7 @@ impl TemaKind {
 /// Ergonomía opcional, solo con flags explícitos del CLI.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OpcionesTema {
-    /// `FixedPageUI.Scrollbars` (p. ej. `overlay`); None = no tocar.
+    /// Top-level `Scrollbars` (p. ej. `overlay`); None = no tocar.
     pub scrollbars: Option<String>,
     /// Aplicar `FixedPageUI.SelectionColor = #66A8C686`.
     pub seleccion: bool,
@@ -162,6 +163,13 @@ fn poner_top(lineas: &mut Vec<String>, clave: &str, valor: &str) {
     let prefijo = format!("{clave} =");
     if let Some(pos) = lineas.iter().position(|l| l.starts_with(&prefijo)) {
         lineas[pos] = format!("{clave} = {valor}");
+    } else if let Some(pos) = lineas
+        .iter()
+        .position(|l| l.starts_with("# Settings below are not recognized"))
+    {
+        // Insertar antes del marcador de no reconocidos para que Sumatra 3.7
+        // la parsee como clave válida.
+        lineas.insert(pos, format!("{clave} = {valor}"));
     } else {
         if lineas.last().map(|l| l.is_empty()).unwrap_or(false) {
             lineas.pop();
@@ -306,19 +314,23 @@ pub fn aplicar_preset(actual: &str, snapshot: &str, kind: TemaKind, opts: &Opcio
         }
     }
     // Ergonomía: con flags manda el flag; sin flags, `default` restaura el
-    // snapshot y papel/noche no tocan nada. Con --scrollbars=overlay hay que
-    // poner además HideScrollbars=false, o las barras nunca se mostrarán;
-    // al volver a `default` ese valor también se restaura del snapshot.
+    // snapshot y papel/noche no tocan nada. En Sumatra 3.7 `Scrollbars` es
+    // clave top-level; con --scrollbars=overlay hay que poner además
+    // `FixedPageUI.HideScrollbars = false`, o las barras nunca se mostrarán;
+    // al volver a `default` ambos valores se restauran del snapshot (limpiando
+    // cualquier `\tScrollbars` residual dentro de `FixedPageUI`).
     match &opts.scrollbars {
         Some(v) => {
-            poner_en(&mut lineas, "FixedPageUI", "Scrollbars", v);
+            poner_top(&mut lineas, "Scrollbars", v);
+            quitar_en(&mut lineas, "FixedPageUI", "Scrollbars");
             if v.eq_ignore_ascii_case("overlay") {
                 poner_en(&mut lineas, "FixedPageUI", "HideScrollbars", "false");
             }
         }
         None if kind == TemaKind::Default => {
-            let v = valor_en(snapshot, "FixedPageUI", "Scrollbars");
-            fijar_en(&mut lineas, "FixedPageUI", "Scrollbars", v.as_deref());
+            let v = valor_top(snapshot, "Scrollbars");
+            fijar_top(&mut lineas, "Scrollbars", v.as_deref());
+            quitar_en(&mut lineas, "FixedPageUI", "Scrollbars");
             let oculta = valor_en(snapshot, "FixedPageUI", "HideScrollbars");
             fijar_en(&mut lineas, "FixedPageUI", "HideScrollbars", oculta.as_deref());
         }

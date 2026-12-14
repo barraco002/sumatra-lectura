@@ -306,10 +306,14 @@ fn elegir_libro(
 /// Candidatas del título juntando las dos fuentes de nombres (historial de
 /// Sumatra y libros lanzados por Sumatra Libra), sin elegir ninguna: si
 /// entre las dos aparece otro homónimo, la ambigüedad se ve igual.
+/// Filtra primero por título en memoria para hacer `is_file()` solo sobre
+/// las 1-2 rutas coincidentes y no sobre todo el historial.
 fn candidatas_del_titulo(titulo: &str) -> Vec<PathBuf> {
-    let mut rutas = crate::entorno::rutas_del_historial(None);
+    let mut rutas = crate::entorno::rutas_del_historial_crudas(None);
     rutas.extend(pesado::lanzados());
-    crate::entorno::coincidencias_del_titulo(titulo, &rutas)
+    let mut coincidentes = crate::entorno::coincidencias_del_titulo(titulo, &rutas);
+    coincidentes.retain(|p| p.is_file());
+    coincidentes
 }
 
 /// El libro de una ventana de Sumatra: el título manda (una coincidencia
@@ -319,10 +323,14 @@ fn candidatas_del_titulo(titulo: &str) -> Vec<PathBuf> {
 /// o desambiguación cuando ninguno de los dos decide.
 pub fn libro_de_ventana(hwnd: windows::Win32::Foundation::HWND) -> Option<PathBuf> {
     let titulo = crate::arbol_sumatra::titulo_de_ventana(hwnd).unwrap_or_default();
+    libro_de_ventana_con_titulo(hwnd, &titulo)
+}
+
+pub fn libro_de_ventana_con_titulo(hwnd: windows::Win32::Foundation::HWND, titulo: &str) -> Option<PathBuf> {
     let pid = pid_de(hwnd);
     let exacta = libro_por_linea_de_comandos(pid);
-    let por_titulo = candidatas_del_titulo(&titulo);
-    let nombre_titulo = crate::entorno::nombre_en_titulo(&titulo)
+    let por_titulo = candidatas_del_titulo(titulo);
+    let nombre_titulo = crate::entorno::nombre_en_titulo(titulo)
         .filter(|n| !n.eq_ignore_ascii_case("SumatraPDF"));
     // Restart Manager solo cuando hace falta: nunca con título único (manda
     // el título) ni con una exacta que ya decide (entre las candidatas, o
@@ -349,7 +357,11 @@ pub fn libro_de_ventana(hwnd: windows::Win32::Foundation::HWND) -> Option<PathBu
     let hace_falta_rm =
         titulos.len() != 1 && !exacta_en_titulos && !exacta_valida_sin_candidatas && !exacta_discrepante;
     let respaldo = if hace_falta_rm {
-        libro_por_restart_manager(pid)
+        if !titulos.is_empty() {
+            libro_por_restart_manager_en(pid, &titulos)
+        } else {
+            libro_por_restart_manager(pid)
+        }
     } else {
         None
     };
@@ -367,6 +379,18 @@ fn libro_por_linea_de_comandos(pid: u32) -> Option<PathBuf> {
     linea_de_comandos(pid).and_then(|c| libro_en_argumentos(&c))
 }
 
+fn libro_por_restart_manager_en(pid: u32, candidatos: &[PathBuf]) -> Option<PathBuf> {
+    if candidatos.is_empty() || !reinicio::usan(candidatos).contains(&pid) {
+        return None;
+    }
+    let usados: Vec<PathBuf> = candidatos
+        .iter()
+        .filter(|c| reinicio::usan(std::slice::from_ref(c)).contains(&pid))
+        .cloned()
+        .collect();
+    elegir_unico(&usados)
+}
+
 /// Lo que el Administrador de reinicio de Windows ve abierto por el proceso
 /// entre los libros del historial: sirve si abrió el libro desde el Inicio
 /// de Sumatra (su línea de comandos no lo trae). Es una vía separada de la
@@ -376,15 +400,7 @@ fn libro_por_restart_manager(pid: u32) -> Option<PathBuf> {
         .into_iter()
         .filter(|p| pesado::medible(p) && std::fs::metadata(p).is_ok_and(|m| m.len() >= 1_000_000))
         .collect();
-    // Una sola consulta con todos descarta rápido el caso «ninguno».
-    if candidatos.is_empty() || !reinicio::usan(&candidatos).contains(&pid) {
-        return None;
-    }
-    let usados: Vec<PathBuf> = candidatos
-        .into_iter()
-        .filter(|c| reinicio::usan(std::slice::from_ref(c)).contains(&pid))
-        .collect();
-    elegir_unico(&usados)
+    libro_por_restart_manager_en(pid, &candidatos)
 }
 
 /// El libro que tiene abierto el proceso de Sumatra, sin mirar su ventana:
@@ -411,6 +427,35 @@ fn candidatos_del_historial() -> Vec<PathBuf> {
     rutas
 }
 
+fn es_archivo_lectura(ruta: &Path) -> bool {
+    if pesado::medible(ruta) {
+        return true;
+    }
+    let ext = ruta
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "pdf"
+            | "djvu"
+            | "xps"
+            | "oxps"
+            | "chm"
+            | "cbz"
+            | "cbr"
+            | "cb7"
+            | "cbt"
+            | "md"
+            | "markdown"
+            | "txt"
+            | "text"
+            | "html"
+            | "htm"
+            | "xhtml"
+    )
+}
+
 /// Argumentos que son un libro existente (se saltan el exe y opciones como
 /// `-appdata <carpeta>`, que no es un archivo).
 fn libro_en_argumentos(linea: &str) -> Option<PathBuf> {
@@ -425,7 +470,7 @@ fn libro_en_argumentos(linea: &str) -> Option<PathBuf> {
     for i in 1..n.max(0) as usize {
         let arg = unsafe { (*argv.add(i)).to_string() }.unwrap_or_default();
         let p = PathBuf::from(&arg);
-        if !arg.starts_with('-') && pesado::medible(&p) && p.is_file() {
+        if !arg.starts_with('-') && es_archivo_lectura(&p) && p.is_file() {
             hallado = Some(p);
         }
     }
@@ -793,4 +838,21 @@ mod pruebas {
         assert!(error.contains("prueba-15.pdf"), "el error debe nombrar el archivo: {error}");
     }
 
+    #[test]
+    fn libro_en_argumentos_reconoce_pdf_md_html_y_salta_appdata() {
+        let dir = std::env::temp_dir().join(format!("libra-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for ext in ["pdf", "md", "html"] {
+            let libro = dir.join(format!("muestra.{ext}"));
+            std::fs::write(&libro, b"contenido").unwrap();
+            let linea = format!(
+                "\"C:\\Program Files\\SumatraPDF\\SumatraPDF.exe\" -appdata \"{}\" \"{}\"",
+                dir.display(),
+                libro.display()
+            );
+            assert_eq!(libro_en_argumentos(&linea).as_deref(), Some(libro.as_path()), "ext={ext}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

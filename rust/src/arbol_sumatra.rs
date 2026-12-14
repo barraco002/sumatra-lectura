@@ -502,7 +502,15 @@ pub fn mostrar_menu(x: i32, y: i32, titulo: &str) -> Result<Option<OpcionMenu>, 
         )
     }
     .map_err(|e| format!("No pude crear el menú: {e}"))?;
-    let menu = unsafe { CreatePopupMenu() }.map_err(|e| format!("No pude crear el menú: {e}"))?;
+    let menu = match unsafe { CreatePopupMenu() } {
+        Ok(m) => m,
+        Err(e) => {
+            unsafe {
+                let _ = DestroyWindow(ventana);
+            }
+            return Err(format!("No pude crear el menú: {e}"));
+        }
+    };
     let primer_plano = unsafe { GetForegroundWindow() };
     // OJO: GetWindowThreadProcessId DEVUELVE el id de hilo; el puntero es
     // para el id de proceso. (Con el de proceso, AttachThreadInput da 87.)
@@ -514,16 +522,21 @@ pub fn mostrar_menu(x: i32, y: i32, titulo: &str) -> Result<Option<OpcionMenu>, 
     let hilo_propio = unsafe { GetCurrentThreadId() };
     // Reintentos breves: el hilo de Sumatra puede estar aún procesando el
     // clic derecho tragado cuando intentamos compartir su cola de entrada.
+    // Acotado a 5 × 15 ms (≤ 75 ms, bajo el LowLevelHooksTimeout de Windows) y
+    // sin insistir ante errores no transitorios (5 = acceso denegado, 87 = param).
     let mut unido = false;
     let mut err_attach = 0u32;
     if hilo_otro != 0 && hilo_otro != hilo_propio {
-        for _ in 0..20 {
+        for _ in 0..5 {
             if unsafe { AttachThreadInput(hilo_otro, hilo_propio, true) }.as_bool() {
                 unido = true;
                 break;
             }
             err_attach = unsafe { windows::Win32::Foundation::GetLastError() }.0;
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            if err_attach == 5 || err_attach == 87 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
     }
     let textos_ancho: Vec<Vec<u16>> = [

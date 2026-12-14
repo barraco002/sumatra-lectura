@@ -345,8 +345,9 @@ pub fn nota_homonimos(ruta: &Path) -> String {
 }
 
 /// Todas las rutas de libros del historial de Sumatra (en orden de ajustes,
-/// sin duplicados y solo las existentes).
-pub fn rutas_del_historial(kit_dir: Option<&Path>) -> Vec<PathBuf> {
+/// sin duplicados), sin consultar aún en disco si existen: permite filtrar
+/// por nombre en memoria antes de hacer `stat()`.
+pub fn rutas_del_historial_crudas(kit_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut rutas: Vec<PathBuf> = Vec::new();
     for ruta_ajustes in ajustes_candidatos(kit_dir) {
         if !ruta_ajustes.is_file() {
@@ -355,12 +356,20 @@ pub fn rutas_del_historial(kit_dir: Option<&Path>) -> Vec<PathBuf> {
         if let Some(texto) = leer_ajustes(&ruta_ajustes) {
             for r in rutas_en_ajustes(&texto) {
                 let p = PathBuf::from(r);
-                if p.is_file() && !rutas.contains(&p) {
+                if !rutas.iter().any(|x| misma_ruta(x, &p)) {
                     rutas.push(p);
                 }
             }
         }
     }
+    rutas
+}
+
+/// Todas las rutas de libros del historial de Sumatra (en orden de ajustes,
+/// sin duplicados y solo las existentes).
+pub fn rutas_del_historial(kit_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut rutas = rutas_del_historial_crudas(kit_dir);
+    rutas.retain(|p| p.is_file());
     rutas
 }
 

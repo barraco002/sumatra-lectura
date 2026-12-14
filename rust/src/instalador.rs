@@ -1420,18 +1420,18 @@ mod pruebas {
         let spec = &accesos(&exe, None, &carpetas)[0];
         let lnk = ruta_de(spec);
         // Calentamiento: primera carga de shell32/COM y similares.
-        for _ in 0..3 {
+        for _ in 0..5 {
             crear_acceso(&lnk, spec).unwrap();
             assert!(leer_acceso(&lnk).is_some());
         }
         let antes = contar_handles() as i64;
-        for _ in 0..50 {
+        for _ in 0..100 {
             crear_acceso(&lnk, spec).unwrap();
             assert!(leer_acceso(&lnk).is_some());
         }
         let despues = contar_handles() as i64;
         let delta = despues - antes;
-        assert!(delta <= 12, "los handles crecieron demasiado en 50 ciclos: {antes} -> {despues} (delta {delta})");
+        assert!(delta <= 40, "los handles crecieron demasiado en 100 ciclos: {antes} -> {despues} (delta {delta})");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -75,6 +75,9 @@ static GENERACION: AtomicU64 = AtomicU64::new(0);
 static TEMA_EN_CURSO: Mutex<()> = Mutex::new(());
 /// Pausa pedida desde la bandeja: el gancho deja pasar todo.
 static PAUSADO: AtomicBool = AtomicBool::new(false);
+/// El gancho falló al instalarse en el último intento y dejó la bandeja en rojo;
+/// permite restaurar a verde en cuanto el mantenimiento logre reinstalarlo.
+static GANCHO_EN_ERROR: AtomicBool = AtomicBool::new(false);
 /// Temporizador de mantenimiento: reinstala el gancho cada minuto. Windows
 /// retira en silencio un WH_MOUSE_LL si una vez tarda demasiado (p. ej. con el
 /// equipo muy cargado) y no avisa; reinstalarlo es barato e idempotente.
@@ -671,9 +674,15 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     crate::bandeja::cambiar_paleta(crate::icono::Paleta::Atenuado);
                 }
             }
-            if !PAUSADO.load(Ordering::Relaxed) && !instalar_hook() {
-                crate::registro::registrar("error: no pude reinstalar el gancho (mantenimiento)");
-                crate::bandeja::cambiar_paleta(crate::icono::Paleta::Error);
+            if !PAUSADO.load(Ordering::Relaxed) {
+                if !instalar_hook() {
+                    GANCHO_EN_ERROR.store(true, Ordering::Relaxed);
+                    crate::registro::registrar("error: no pude reinstalar el gancho (mantenimiento)");
+                    crate::bandeja::cambiar_paleta(crate::icono::Paleta::Error);
+                } else if GANCHO_EN_ERROR.swap(false, Ordering::Relaxed) {
+                    crate::bandeja::cambiar_paleta(crate::icono::Paleta::Verde);
+                    crate::registro::registrar("bandeja: gancho recuperado (mantenimiento)");
+                }
             }
             if HOOK_FOCO.load(Ordering::Relaxed) == 0 {
                 let h = crate::win32_focus::instalar();
@@ -858,6 +867,7 @@ fn manejar_comando_bandeja(hwnd: HWND, comando: crate::bandeja::ComandoBandeja) 
                 avisar_ok("Clic derecho en pausa: Sumatra usa su menú normal".to_string());
             } else {
                 let ok = instalar_hook();
+                GANCHO_EN_ERROR.store(!ok, Ordering::Relaxed);
                 crate::bandeja::cambiar_paleta(if ok { crate::icono::Paleta::Verde } else { crate::icono::Paleta::Error });
                 avisar_ok("Clic derecho en el índice activo otra vez".to_string());
             }
@@ -867,9 +877,11 @@ fn manejar_comando_bandeja(hwnd: HWND, comando: crate::bandeja::ComandoBandeja) 
             limpiar_menu_pendiente();
             crate::bandeja::marcar_pausa(false);
             if instalar_hook() {
+                GANCHO_EN_ERROR.store(false, Ordering::Relaxed);
                 crate::bandeja::cambiar_paleta(crate::icono::Paleta::Verde);
                 avisar_ok("Gancho del índice reinstalado".to_string());
             } else {
+                GANCHO_EN_ERROR.store(true, Ordering::Relaxed);
                 avisar_error("No pude reinstalar el gancho del índice".to_string());
             }
         }
@@ -1047,20 +1059,9 @@ fn tarea_anticlick(x: i32, y: i32, arbol_usize: usize, raiz_usize: usize, gen: u
     // (línea de comandos exacta primero, título solo si desambigua y
     // Restart Manager acotado a las candidatas del título), no una
     // composición título-o-proceso que copie otro libro con título ambiguo.
-    let Some(_titulo_legible) = crate::arbol_sumatra::titulo_de_ventana(raiz) else {
-        crate::registro::registrar(&linea_rendimiento(
-            "anticlick",
-            &etapas_rendimiento(&[
-                ("resolver_libro", Some(t_resolver.elapsed().as_millis())),
-                ("leer_entradas", None),
-                ("leer_arbol", None),
-            ]),
-            crate::arbol_sumatra::tomar_contador_mensajes_win32(),
-        ));
-        avisar_error("No he podido saber qué libro es este.\nAbre el libro en Sumatra y pulsa de nuevo.".into());
-        return false;
-    };
-    let Some(ruta) = crate::guardia::libro_de_ventana(raiz) else {
+    let ruta = crate::arbol_sumatra::titulo_de_ventana(raiz)
+        .and_then(|titulo| crate::guardia::libro_de_ventana_con_titulo(raiz, &titulo));
+    let Some(ruta) = ruta else {
         crate::registro::registrar(&linea_rendimiento(
             "anticlick",
             &etapas_rendimiento(&[
