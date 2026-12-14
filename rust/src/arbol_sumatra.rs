@@ -4,11 +4,40 @@
 //! propio con las cuatro opciones de copia.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(windows)]
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, WPARAM};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW;
+
+/// Mensajes Win32 enviados a Sumatra vía `mensaje()` desde el arranque (o
+/// desde la última toma/reinicio). Sirve para medir cuántas idas y vueltas
+/// cuesta leer el árbol; lo consume el log de rendimiento del trabajador.
+static CONTADOR_MENSAJES_WIN32: AtomicU64 = AtomicU64::new(0);
+
+fn incrementar_contador(contador: &AtomicU64) {
+    contador.fetch_add(1, Ordering::Relaxed);
+}
+
+fn tomar_contador(contador: &AtomicU64) -> u64 {
+    contador.swap(0, Ordering::Relaxed)
+}
+
+/// Mensajes Win32 enviados hasta ahora (sin reiniciar la cuenta).
+pub fn contador_mensajes_win32() -> u64 {
+    CONTADOR_MENSAJES_WIN32.load(Ordering::Relaxed)
+}
+
+/// Devuelve la cuenta y la deja a cero (para medir una lectura concreta).
+pub fn tomar_contador_mensajes_win32() -> u64 {
+    tomar_contador(&CONTADOR_MENSAJES_WIN32)
+}
+
+/// Deja la cuenta a cero sin devolverla.
+pub fn reiniciar_contador_mensajes_win32() {
+    CONTADOR_MENSAJES_WIN32.store(0, Ordering::Relaxed);
+}
 
 // ------------------------------------------------------------------ puro
 
@@ -104,8 +133,17 @@ pub fn emparejar_fila(texto_fila: &str, posicion: usize, total_filas: usize, tit
     mejor_coincidencia(texto_fila, titulos).0
 }
 
+/// Posición de `objetivo` en un recorrido de items, o `None` si no aparece
+/// entre los primeros `limite`. Deja de consumir el iterador en cuanto lo
+/// encuentra: el resto del árbol ni se recorre (memoria O(1), sin `Vec`).
+fn posicion_en<I: Iterator<Item = usize>>(items: I, objetivo: usize, limite: usize) -> Option<usize> {
+    items.take(limite).position(|item| item == objetivo)
+}
+
 // ------------------------------------------------------------------ remoto
 
+/// `TVM_GETCOUNT` de CommCtrl (`TV_FIRST` = 0x1100, +5): nº de items del árbol.
+const TVM_GETCOUNT: u32 = 0x1105;
 const TVM_GETNEXTITEM: u32 = 0x110A;
 const TVM_HITTEST: u32 = 0x1111;
 const TVM_GETITEMW: u32 = 0x113E;
@@ -143,6 +181,54 @@ pub struct ArbolRemoto {
     hwnd: HWND,
     proceso: HANDLE,
     memoria: *mut c_void,
+}
+
+/// Recorrido perezoso del árbol en el mismo orden que el antiguo `filas()`:
+/// raíz, primer hijo, siguiente hermano, ancestros… Genera un item por
+/// `next()` sin acumular ninguno; si un mensaje falla guarda el error y deja
+/// de generar (quien lo consume debe revisar `error` si no encontró el objetivo).
+struct IteradorItems<'a> {
+    arbol: &'a ArbolRemoto,
+    actual: Option<usize>,
+    iniciado: bool,
+    error: Option<String>,
+}
+
+impl<'a> IteradorItems<'a> {
+    fn nuevo(arbol: &'a ArbolRemoto) -> Self {
+        IteradorItems { arbol, actual: None, iniciado: false, error: None }
+    }
+}
+
+impl Iterator for IteradorItems<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.error.is_some() {
+            return None;
+        }
+        let siguiente = if self.iniciado {
+            self.arbol.siguiente_visible(self.actual?)
+        } else {
+            self.iniciado = true;
+            self.arbol.siguiente(TVGN_ROOT, 0)
+        };
+        match siguiente {
+            Ok(Some(item)) => {
+                self.actual = Some(item);
+                Some(item)
+            }
+            Ok(None) => {
+                self.actual = None;
+                None
+            }
+            Err(error) => {
+                self.actual = None;
+                self.error = Some(error);
+                None
+            }
+        }
+    }
 }
 
 const OFF_TEXTO: usize = 1024;
@@ -230,6 +316,7 @@ impl ArbolRemoto {
 
     fn mensaje(&self, mensaje: u32, wparam: usize, lparam: isize) -> Result<usize, String> {
         use windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG;
+        incrementar_contador(&CONTADOR_MENSAJES_WIN32);
         let mut resultado: usize = 0;
         let r = unsafe {
             SendMessageTimeoutW(
@@ -253,30 +340,21 @@ impl ArbolRemoto {
         Ok(if r == 0 { None } else { Some(r) })
     }
 
-    /// Todos los items del árbol en el orden en que se ven (con ramas contraídas).
-    pub fn filas(&self) -> Result<Vec<usize>, String> {
-        let mut resultado = Vec::new();
-        let mut item = self.siguiente(TVGN_ROOT, 0)?;
-        while let Some(it) = item {
-            if resultado.len() >= 50_000 {
-                break;
-            }
-            resultado.push(it);
-            if let Some(hijo) = self.siguiente(TVGN_CHILD, it)? {
-                item = Some(hijo);
-                continue;
-            }
-            let mut actual = Some(it);
-            while let Some(cur) = actual {
-                if let Some(hermano) = self.siguiente(TVGN_NEXT, cur)? {
-                    actual = Some(hermano);
-                    break;
-                }
-                actual = self.siguiente(TVGN_PARENT, cur)?;
-            }
-            item = actual;
+    /// El item que sigue a `it` en el orden del recorrido completo del árbol:
+    /// su primer hijo; si no tiene, el siguiente hermano de `it` o del ancestro
+    /// más cercano que lo tenga. `None` si `it` era el último.
+    fn siguiente_visible(&self, it: usize) -> Result<Option<usize>, String> {
+        if let Some(hijo) = self.siguiente(TVGN_CHILD, it)? {
+            return Ok(Some(hijo));
         }
-        Ok(resultado)
+        let mut actual = Some(it);
+        while let Some(cur) = actual {
+            if let Some(hermano) = self.siguiente(TVGN_NEXT, cur)? {
+                return Ok(Some(hermano));
+            }
+            actual = self.siguiente(TVGN_PARENT, cur)?;
+        }
+        Ok(None)
     }
 
     /// El item bajo el punto de pantalla (x, y), o None.
@@ -284,7 +362,7 @@ impl ArbolRemoto {
         use windows::Win32::Graphics::Gdi::ScreenToClient;
         let mut punto = POINT { x, y };
         unsafe {
-            ScreenToClient(self.hwnd, &mut punto);
+            let _ = ScreenToClient(self.hwnd, &mut punto);
         }
         let mut golpe = TvHittestInfo { pt: punto, flags: 0, h_item: std::ptr::null_mut() };
         self.escribir_struct(OFF_GOLPE, &golpe)?;
@@ -316,7 +394,7 @@ impl ArbolRemoto {
         let mut datos = vec![0u8; 1024];
         self.leer(OFF_TEXTO, &mut datos)?;
         let u16s: Vec<u16> = datos
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let fin = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
@@ -324,13 +402,18 @@ impl ArbolRemoto {
     }
 
     /// (texto de la fila, su posición en el árbol, nº total de filas) bajo (x, y).
+    /// El recorrido se detiene al encontrar el item (sin materializarlo todo) y
+    /// el total sale de `TVM_GETCOUNT`, no de contar el recorrido.
     pub fn fila_en(&self, x: i32, y: i32) -> Result<Option<(String, usize, usize)>, String> {
         let Some(item) = self.item_en(x, y)? else { return Ok(None) };
-        let filas = self.filas()?;
-        let Some(posicion) = filas.iter().position(|&f| f == item) else {
-            return Ok(None);
-        };
-        Ok(Some((self.texto(item)?, posicion, filas.len())))
+        let mut iterador = IteradorItems::nuevo(self);
+        let posicion = posicion_en(&mut iterador, item, 50_000);
+        if let Some(error) = iterador.error.take() {
+            return Err(error);
+        }
+        let Some(posicion) = posicion else { return Ok(None) };
+        let total = self.mensaje(TVM_GETCOUNT, 0, 0)?;
+        Ok(Some((self.texto(item)?, posicion, total)))
     }
 }
 
@@ -419,7 +502,15 @@ pub fn mostrar_menu(x: i32, y: i32, titulo: &str) -> Result<Option<OpcionMenu>, 
         )
     }
     .map_err(|e| format!("No pude crear el menú: {e}"))?;
-    let menu = unsafe { CreatePopupMenu() }.map_err(|e| format!("No pude crear el menú: {e}"))?;
+    let menu = match unsafe { CreatePopupMenu() } {
+        Ok(m) => m,
+        Err(e) => {
+            unsafe {
+                let _ = DestroyWindow(ventana);
+            }
+            return Err(format!("No pude crear el menú: {e}"));
+        }
+    };
     let primer_plano = unsafe { GetForegroundWindow() };
     // OJO: GetWindowThreadProcessId DEVUELVE el id de hilo; el puntero es
     // para el id de proceso. (Con el de proceso, AttachThreadInput da 87.)
@@ -431,16 +522,21 @@ pub fn mostrar_menu(x: i32, y: i32, titulo: &str) -> Result<Option<OpcionMenu>, 
     let hilo_propio = unsafe { GetCurrentThreadId() };
     // Reintentos breves: el hilo de Sumatra puede estar aún procesando el
     // clic derecho tragado cuando intentamos compartir su cola de entrada.
+    // Acotado a 5 × 15 ms (≤ 75 ms, bajo el LowLevelHooksTimeout de Windows) y
+    // sin insistir ante errores no transitorios (5 = acceso denegado, 87 = param).
     let mut unido = false;
     let mut err_attach = 0u32;
     if hilo_otro != 0 && hilo_otro != hilo_propio {
-        for _ in 0..20 {
+        for _ in 0..5 {
             if unsafe { AttachThreadInput(hilo_otro, hilo_propio, true) }.as_bool() {
                 unido = true;
                 break;
             }
             err_attach = unsafe { windows::Win32::Foundation::GetLastError() }.0;
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            if err_attach == 5 || err_attach == 87 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
     }
     let textos_ancho: Vec<Vec<u16>> = [
@@ -456,7 +552,7 @@ pub fn mostrar_menu(x: i32, y: i32, titulo: &str) -> Result<Option<OpcionMenu>, 
     let pc = |i: usize| PCWSTR(textos_ancho[i].as_ptr());
     let resultado = (|| -> Result<u32, String> {
         unsafe {
-            SetForegroundWindow(ventana);
+            let _ = SetForegroundWindow(ventana);
             AppendMenuW(menu, MF_GRAYED, 0, pc(0)).map_err(|e| e.to_string())?;
             AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).map_err(|e| e.to_string())?;
             AppendMenuW(menu, MENU_ITEM_FLAGS(0), 1, pc(1)).map_err(|e| e.to_string())?;
@@ -486,7 +582,7 @@ pub fn mostrar_menu(x: i32, y: i32, titulo: &str) -> Result<Option<OpcionMenu>, 
     ));
     unsafe {
         if unido {
-            AttachThreadInput(hilo_otro, hilo_propio, false);
+            let _ = AttachThreadInput(hilo_otro, hilo_propio, false);
         }
         let _ = DestroyMenu(menu);
         let _ = DestroyWindow(ventana);
@@ -524,6 +620,36 @@ mod pruebas {
     }
 
     #[test]
+    fn contador_de_mensajes_suma_y_se_toma_a_cero() {
+        let contador = AtomicU64::new(0);
+        incrementar_contador(&contador);
+        incrementar_contador(&contador);
+        incrementar_contador(&contador);
+        assert_eq!(contador.load(Ordering::Relaxed), 3);
+        assert_eq!(tomar_contador(&contador), 3);
+        assert_eq!(contador.load(Ordering::Relaxed), 0);
+        incrementar_contador(&contador);
+        assert_eq!(tomar_contador(&contador), 1);
+        assert_eq!(contador.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn contador_global_se_reinicia_para_medir_una_lectura() {
+        // Serializado: es el único test que toca el contador global y la
+        // secuencia reiniciar→incrementar→leer→tomar debe ser atómica frente
+        // a otros hilos del arnés (si un test futuro toca el contador global,
+        // debe tomar este mismo candado).
+        static CERROJO_CONTADOR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guardia = CERROJO_CONTADOR.lock().unwrap_or_else(|e| e.into_inner());
+        reiniciar_contador_mensajes_win32();
+        incrementar_contador(&CONTADOR_MENSAJES_WIN32);
+        incrementar_contador(&CONTADOR_MENSAJES_WIN32);
+        assert_eq!(contador_mensajes_win32(), 2);
+        assert_eq!(tomar_contador_mensajes_win32(), 2);
+        assert_eq!(contador_mensajes_win32(), 0);
+    }
+
+    #[test]
     fn coincidencia_fila_truncada() {
         let titulos: Vec<String> = [
             "Contenido",
@@ -543,5 +669,35 @@ mod pruebas {
         assert_eq!(i, Some(4));
         let (i, _) = mejor_coincidencia("zz sin relacion alguna", &titulos);
         assert_eq!(i, None);
+    }
+
+    #[test]
+    fn parada_temprana_no_consume_el_resto_del_recorrido() {
+        // Recorrido en orden anidado (preorden): una raíz, sus hijos, la siguiente raíz…
+        let recorrido = [10usize, 11, 12, 13, 20, 21, 22];
+        let consumidos = std::cell::Cell::new(0usize);
+        let iterador = recorrido
+            .iter()
+            .copied()
+            .inspect(|_| consumidos.set(consumidos.get() + 1));
+        assert_eq!(posicion_en(iterador, 12, 50_000), Some(2));
+        assert_eq!(consumidos.get(), 3, "debe dejar de consumir al encontrar el objetivo");
+    }
+
+    #[test]
+    fn posicion_en_orden_anidado_y_limite() {
+        let recorrido = [10usize, 11, 12, 13, 20, 21, 22];
+        assert_eq!(posicion_en(recorrido.iter().copied(), 10, 50_000), Some(0));
+        assert_eq!(posicion_en(recorrido.iter().copied(), 20, 50_000), Some(4));
+        assert_eq!(posicion_en(recorrido.iter().copied(), 22, 50_000), Some(6));
+        assert_eq!(posicion_en(recorrido.iter().copied(), 99, 50_000), None);
+        // El límite corta el recorrido igual que el tope de 50.000 de `filas()`.
+        let consumidos = std::cell::Cell::new(0usize);
+        let iterador = recorrido
+            .iter()
+            .copied()
+            .inspect(|_| consumidos.set(consumidos.get() + 1));
+        assert_eq!(posicion_en(iterador, 22, 3), None);
+        assert_eq!(consumidos.get(), 3);
     }
 }

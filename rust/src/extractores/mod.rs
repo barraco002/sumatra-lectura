@@ -7,7 +7,7 @@ pub mod html;
 pub mod pdf;
 pub mod texto;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Dónde vive cada entrada del índice dentro del libro.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,22 +68,16 @@ pub fn a_texto(entradas: &[Entrada]) -> String {
     lineas.join("\n")
 }
 
-/// La primera entrada posterior que cierra el capítulo: misma jerarquía o más
-/// arriba. Así, el padre incluye sus secciones; la sección para en la siguiente.
-pub fn siguiente_tras<'a>(entradas: &'a [Entrada], i: usize) -> Option<&'a Entrada> {
-    entradas[i + 1..].iter().find(|e| e.nivel <= entradas[i].nivel)
-}
-
 /// La entrada que cierra la `i`: con `incluir_hijos`, la primera de su nivel o
 /// superior (el padre arrastra sus secciones); sin él, la siguiente entrada de
 /// cualquier nivel («Copiar solo esta sección»). `valida` descarta entradas
 /// sin sitio real, que no deben cortar.
-pub fn cierre<'a>(
-    entradas: &'a [Entrada],
+pub fn cierre(
+    entradas: &[Entrada],
     i: usize,
     incluir_hijos: bool,
     valida: impl Fn(&Entrada) -> bool,
-) -> Option<&'a Entrada> {
+) -> Option<&Entrada> {
     entradas[i + 1..]
         .iter()
         .find(|e| (!incluir_hijos || e.nivel <= entradas[i].nivel) && valida(e))
@@ -91,11 +85,11 @@ pub fn cierre<'a>(
 
 /// Igual, pero saltando las entradas que `valida` rechaza (p. ej. sin sitio:
 /// no deben cortar el capítulo).
-pub fn siguiente_tras_valida<'a>(
-    entradas: &'a [Entrada],
+pub fn siguiente_tras_valida(
+    entradas: &[Entrada],
     i: usize,
     valida: impl Fn(&Entrada) -> bool,
-) -> Option<&'a Entrada> {
+) -> Option<&Entrada> {
     entradas[i + 1..].iter().find(|e| e.nivel <= entradas[i].nivel && valida(e))
 }
 
@@ -190,6 +184,3 @@ pub fn nombre_sin_extension(ruta: &Path) -> String {
         .unwrap_or_else(|| "Documento".to_string())
 }
 
-pub fn ruta_string(p: &Path) -> PathBuf {
-    p.to_path_buf()
-}

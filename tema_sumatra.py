@@ -13,7 +13,7 @@ Si Sumatra Lectura ya existe, volver a ejecutarlo sin opciones le aplica el tema
 Sumatra relee su configuración al instante, así que no hace falta cerrarlo; para que un libro ya abierto
 tome la nueva tipografía, hay que volver a abrirlo.
 """
-import glob, os, re, shutil, subprocess, sys
+import ctypes, glob, os, re, shutil, subprocess, sys
 from datetime import datetime
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -25,6 +25,10 @@ RESPALDOS = os.path.join(AQUI, 'respaldos')
 LANZADOR = os.path.join(AQUI, 'sumatra_lectura.vbs')  # abre Sumatra Lectura y antes lo pone al día
 TEMAS_DEL_KIT = ('Material claro', 'Material oscuro', 'Lapislázuli')  # Lapislázuli: versión anterior del kit
 VERSION_MINIMA = (3, 7)
+# El mismo named mutex y los mismos reintentos que el Rust de Sumatra Libra (tarea 1.6):
+# entre los dos, nadie cambia los ajustes «a pelo» a la vez que el otro.
+MUTEX_AJUSTES = r'Local\SumatraLibraAjustes'
+INTENTOS_MAXIMOS = 3
 
 
 # ------------------------------------------------------------------ el formato de configuración de Sumatra
@@ -34,19 +38,131 @@ def leer(ruta):
     return entorno.leer_ajustes(ruta)  # UTF-8 con BOM; un byte ANSI suelto no estropea el resto
 
 
-def escribir(ruta, texto):
-    """Como lo escribe Sumatra (BOM y CRLF), pero sin dejar nunca el archivo a medias: se escribe al lado y se
-    sustituye de una vez. Un corte entre el vaciado y el final ya no deja la configuración truncada."""
+def _decodificar(datos):
+    """Los bytes crudos de unos ajustes como texto con saltos \n, igual que entorno.leer_ajustes pero desde
+    bytes ya leídos: la comparación entre escritores se hace sobre los bytes, no sobre el texto."""
+    if datos[:2] in (b'\xff\xfe', b'\xfe\xff'):
+        texto = datos.decode('utf-16', errors='replace')
+    else:
+        texto = datos.decode('utf-8-sig', errors='sumatra_cp1252')
+    return texto.replace('\r\n', '\n')
+
+
+def _codificar(texto):
+    """El texto como lo escribe Sumatra (BOM UTF-8 y CRLF): los bytes que escribir() dejaría en disco."""
+    return b'\xef\xbb\xbf' + texto.replace('\r\n', '\n').replace('\n', '\r\n').encode('utf-8')
+
+
+def _escribir_bytes(ruta, datos):
     temporal = f'{ruta}.{os.getpid()}.tmp'
     try:
-        with open(temporal, 'w', encoding='utf-8-sig', newline='\r\n') as f:
-            f.write(texto)
+        with open(temporal, 'wb') as f:
+            f.write(datos)
             f.flush()
             os.fsync(f.fileno())
         os.replace(temporal, ruta)
     finally:
         if os.path.exists(temporal):
             os.unlink(temporal)
+
+
+def escribir(ruta, texto):
+    """Como lo escribe Sumatra (BOM y CRLF), pero sin dejar nunca el archivo a medias: se escribe al lado y se
+    sustituye de una vez. Un corte entre el vaciado y el final ya no deja la configuración truncada."""
+    _escribir_bytes(ruta, _codificar(texto))
+
+
+class _BloqueoAjustes:
+    """El named mutex de los ajustes, con el mismo contrato que el Rust (1.6): se crea (o se abre si ya
+    existe) con CreateMutexW y se espera sin límite; WAIT_OBJECT_0 (0) y WAIT_ABANDONED (0x80, el dueño
+    anterior murió teniéndolo) cuentan como adquirido. Cualquier otro resultado es un error y jamás se
+    escribe sin exclusión. Al salir siempre se suelta (ReleaseMutex) y se cierra el mango (CloseHandle)."""
+
+    def __init__(self):
+        self.mango = None
+
+    def __enter__(self):
+        if not hasattr(ctypes, 'windll'):
+            raise OSError(f'no pude crear el bloqueo de ajustes ({MUTEX_AJUSTES}): esto solo funciona en Windows')
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint
+        kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+        kernel32.ReleaseMutex.restype = ctypes.c_bool
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        mango = kernel32.CreateMutexW(None, False, MUTEX_AJUSTES)
+        if not mango:
+            raise OSError(f'no pude crear el bloqueo de ajustes ({MUTEX_AJUSTES}): error {ctypes.get_last_error()}')
+        self.mango = mango
+        espera = kernel32.WaitForSingleObject(mango, 0xFFFFFFFF)  # INFINITE
+        if espera not in (0, 0x80):  # WAIT_OBJECT_0, WAIT_ABANDONED
+            error = ctypes.get_last_error()
+            kernel32.CloseHandle(mango)
+            self.mango = None
+            raise OSError(f'no pude esperar el bloqueo de ajustes ({MUTEX_AJUSTES}) '
+                          f'(resultado {espera}, error {error})')
+        return self
+
+    def __exit__(self, *exc):
+        if self.mango:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.ReleaseMutex(self.mango)
+            kernel32.CloseHandle(self.mango)
+            self.mango = None
+        return False
+
+
+def bloqueo_ajustes():
+    """Contexto con el bloqueo de ajustes tomado durante todo el `with`: captura, lectura, escritura."""
+    return _BloqueoAjustes()
+
+
+def modificar_ajustes(ruta, transformar, antes_de_escribir=None):
+    """Cambia unos ajustes bajo el bloqueo, igual que el Rust (1.6): se leen los bytes crudos, se transforma
+    su texto y, justo antes de escribir, se releen los bytes y se comparan. Si el archivo cambió entre
+    medias (Sumatra no toma este bloqueo), se retransforma sobre la versión fresca: INTENTOS_MAXIMOS
+    intentos totales y, al agotar, OSError sin reemplazar nada. `antes_de_escribir`, si se da, se llama una
+    sola vez, con el bloqueo tomado y la comparación ya superada, solo cuando el contenido va a cambiar:
+    ahí se respalda exactamente la versión que se va a reemplazar. Devuelve (texto_final, escribio).
+    Sin cambio no se escribe ni se respalda, sea el cambio byte a byte (transformación en bytes) o solo
+    semántico (transformación en texto que, con los saltos normalizados, da lo mismo que ya había: un
+    archivo LF, sin BOM o en UTF-16 no canónico no se recodifica por nada). La comparación con el archivo
+    fresco es siempre sobre los bytes crudos, cambie quien mueva el archivo entre medias.
+    Un archivo que aún no existe cuenta como crudos None y texto '': sirve para crear o restaurar sin
+    pisar a nadie que lo haya creado entre medias."""
+    with bloqueo_ajustes():
+        for intento in range(1, INTENTOS_MAXIMOS + 1):
+            try:
+                with open(ruta, 'rb') as f:
+                    crudos = f.read()
+            except FileNotFoundError:
+                crudos = None
+            texto = _decodificar(crudos) if crudos is not None else ''
+            nuevo = transformar(texto)
+            if isinstance(nuevo, (bytes, bytearray)):
+                datos, normalizado = bytes(nuevo), None
+            else:
+                normalizado = nuevo.replace('\r\n', '\n')
+                datos = _codificar(normalizado)
+            try:
+                with open(ruta, 'rb') as f:
+                    frescos = f.read()
+            except FileNotFoundError:
+                frescos = None
+            if frescos != crudos:
+                if intento == INTENTOS_MAXIMOS:
+                    raise OSError(f'la configuración cambió mientras se modificaba '
+                                  f'({INTENTOS_MAXIMOS} intentos); no se reemplazó {ruta}')
+                continue
+            if crudos is not None and ((normalizado is not None and normalizado == texto) or datos == crudos):
+                return texto, False
+            if antes_de_escribir:
+                antes_de_escribir()
+            _escribir_bytes(ruta, datos)
+            return (normalizado if normalizado is not None else _decodificar(datos)), True
 
 
 def _bloque(t, nombre):
@@ -208,6 +324,17 @@ def acceso_directo(lnk, vbs, icono, descripcion='Lecturas recientes de Sumatra y
     return r.returncode == 0 and os.path.isfile(lnk)
 
 
+def _poner_acceso(lnk, vbs, icono_ruta, descripcion='Lecturas recientes de Sumatra y calibre', mensaje_ok=None):
+    """Crea un acceso del menú Inicio y lo dice en voz alta: si sale bien, `mensaje_ok`; si no, un FALLO y
+    False, para que quien llama devuelva 1 sin esconder lo demás que sí salió bien."""
+    if acceso_directo(lnk, vbs, icono_ruta, descripcion):
+        if mensaje_ok:
+            print(mensaje_ok)
+        return True
+    print(f'FALLO: no pude crear el acceso directo {lnk}')
+    return False
+
+
 def _prefijo(ruta):
     """Los respaldos de Sumatra Lectura llevan otro nombre: --deshacer nunca cruza una configuración con la otra."""
     aparte = os.path.normcase(os.path.abspath(entorno.APARTE)) + os.sep
@@ -216,7 +343,7 @@ def _prefijo(ruta):
 
 def respaldar(ruta):
     os.makedirs(RESPALDOS, exist_ok=True)
-    destino = os.path.join(RESPALDOS, f'{_prefijo(ruta)}-{datetime.now():%Y%m%d-%H%M%S}.txt')
+    destino = os.path.join(RESPALDOS, f'{_prefijo(ruta)}-{datetime.now():%Y%m%d-%H%M%S-%f}.txt')
     shutil.copy2(ruta, destino)
     return destino
 
@@ -227,10 +354,25 @@ def deshacer(ruta):
         print('No hay respaldos en', RESPALDOS)
         return 1
     ultimo = respaldos[-1]
-    if os.path.isfile(ruta):
-        # Lo de ahora también se guarda: deshacer por error no debe perder el historial reciente.
-        shutil.copy2(ruta, os.path.join(RESPALDOS, f'{_prefijo(ruta)}-antes-de-deshacer-{datetime.now():%Y%m%d-%H%M%S}.bak'))
-    shutil.copy2(ultimo, ruta)
+
+    def antes():
+        if os.path.isfile(ruta):
+            # Lo de ahora también se guarda, y solo si de verdad se va a reemplazar: deshacer por error
+            # no debe perder el historial reciente.
+            shutil.copy2(ruta, os.path.join(RESPALDOS, f'{_prefijo(ruta)}-antes-de-deshacer-'
+                                                      f'{datetime.now():%Y%m%d-%H%M%S-%f}.bak'))
+
+    def restaurar(_t):
+        # Los bytes del respaldo tal cual, sin pasar por el texto: un respaldo ANSI o en UTF-16 se
+        # restauraría recodificado (o estropeado si el texto viene cortado), no byte a byte.
+        with open(ultimo, 'rb') as f:
+            return f.read()
+
+    try:
+        modificar_ajustes(ruta, restaurar, antes_de_escribir=antes)
+    except OSError as e:
+        print(f'No pude restaurar el respaldo: {e}')
+        return 1
     print('Restaurado', os.path.basename(ultimo))
     return 0
 
@@ -276,13 +418,26 @@ def crear_aparte(instalado, tok, abrir_vbs, oscuro=False):
     with open(os.path.join(carpeta, 'origen.txt'), 'w', encoding='utf-16') as f:  # el lanzador la pone al día desde ahí
         f.write(instalado)
     original = None
+    respaldo, tapas = None, 0
     if os.path.isfile(ajustes):
-        respaldo, texto, tapas = respaldar(ajustes), leer(ajustes), 0
+        def transformar(texto):
+            return aplicar(texto, tok, abrir_vbs, oscuro=empezar_en_oscuro(texto, oscuro))
+
+        def antes():
+            nonlocal respaldo
+            respaldo = respaldar(ajustes)
+
+        modificar_ajustes(ajustes, transformar, antes_de_escribir=antes)
     else:
         original = entorno.sumatra_ajustes(instalado)
-        respaldo, texto = None, leer(original)
         tapas = copiar_miniaturas(os.path.dirname(original), carpeta)
-    escribir(ajustes, aplicar(texto, tok, abrir_vbs, oscuro=empezar_en_oscuro(texto, oscuro)))
+        with bloqueo_ajustes():  # la copia nace del original ya leído: su primera versión no lleva respaldo
+            escribir(ajustes, leer(original))
+
+        def transformar(texto):
+            return aplicar(texto, tok, abrir_vbs, oscuro=empezar_en_oscuro(texto, oscuro))
+
+        modificar_ajustes(ajustes, transformar)
     if original:
         # El índice fecha cada cambio de página con la hora de este archivo: la copia recién hecha conserva la
         # del original, o lo leído en el Sumatra instalado aparecería como leído hoy.
@@ -293,7 +448,7 @@ def crear_aparte(instalado, tok, abrir_vbs, oscuro=False):
 def quitar_aparte():
     """Deshace --aparte: quita el acceso y guarda la carpeta de Sumatra Lectura, con su historial, en respaldos."""
     os.makedirs(RESPALDOS, exist_ok=True)
-    destino = os.path.join(RESPALDOS, f'sumatra-lectura-{datetime.now():%Y%m%d-%H%M%S}')
+    destino = os.path.join(RESPALDOS, f'sumatra-lectura-{datetime.now():%Y%m%d-%H%M%S-%f}')
     try:
         os.rename(entorno.APARTE, destino)  # sin copiar y borrar: si la copia está abierta, no se mueve nada
     except OSError:
@@ -332,8 +487,13 @@ def main(argv):
         tk.contraste(e[a], e[b]) < m for e in (tok['claro'], tok['oscuro']) for a, b, m in tk.PARES)
     abrir_vbs = os.path.join(AQUI, 'lecturas', 'abrir.vbs')
     iconos = icono.escribir_iconos(tok)
+    fallo_acceso = False
     if aparte:
-        r = crear_aparte(instalado, tok, abrir_vbs, oscuro='--oscuro' in argv)
+        try:
+            r = crear_aparte(instalado, tok, abrir_vbs, oscuro='--oscuro' in argv)
+        except OSError as e:
+            print(f'No pude aplicar el tema a Sumatra Lectura: {e}')
+            return 1
         print(f'Sumatra Lectura: {r["copia"]}')
         print(f'Tema aplicado a {r["ajustes"]}. El Sumatra instalado y su configuración no cambiaron.')
         if r['tapas']:
@@ -342,20 +502,34 @@ def main(argv):
             print('Sumatra Lectura está abierto: se pondrá al día la próxima vez que lo abras desde el menú Inicio.')
         if r['respaldo']:
             print(f'Respaldo: {r["respaldo"]}')
-        if acceso_directo(menu_inicio('Sumatra Lectura'), LANZADOR, iconos['sumatra'],
-                          'SumatraPDF con el tema de lectura, aparte del Sumatra instalado'):
-            print('Sumatra Lectura: en el menú Inicio de Windows. '
-                  'Para quitarlo: calibre-debug -e tema_sumatra.py -- --deshacer')
+        if not _poner_acceso(menu_inicio('Sumatra Lectura'), LANZADOR, iconos['sumatra'],
+                             'SumatraPDF con el tema de lectura, aparte del Sumatra instalado',
+                             'Sumatra Lectura: en el menú Inicio de Windows. '
+                             'Para quitarlo: calibre-debug -e tema_sumatra.py -- --deshacer'):
+            fallo_acceso = True
     else:
-        respaldo = respaldar(original)
-        texto = leer(original)
-        escribir(original, aplicar(texto, tok, abrir_vbs, oscuro=empezar_en_oscuro(texto, '--oscuro' in argv)))
+        respaldo = None
+
+        def transformar(texto):
+            return aplicar(texto, tok, abrir_vbs, oscuro=empezar_en_oscuro(texto, '--oscuro' in argv))
+
+        def antes():
+            nonlocal respaldo
+            respaldo = respaldar(original)
+
+        try:
+            modificar_ajustes(original, transformar, antes_de_escribir=antes)
+        except OSError as e:
+            print(f'No pude aplicar el tema: {e}')
+            return 1
         print(f'Tema aplicado a {original}')
-        print(f'Respaldo: {respaldo}  (para volver atrás: calibre-debug -e tema_sumatra.py -- --deshacer)')
+        if respaldo:
+            print(f'Respaldo: {respaldo}  (para volver atrás: calibre-debug -e tema_sumatra.py -- --deshacer)')
     print(f'Semilla {tok["semilla"]}; pares de contraste WCAG AA que no cumplen: {fallos}')
-    if acceso_directo(menu_inicio(), abrir_vbs, iconos['lecturas']):
-        print('Lecturas recientes: en el menú Inicio de Windows, o Alt+R en Sumatra con un libro abierto.')
-    return 0
+    if not _poner_acceso(menu_inicio(), abrir_vbs, iconos['lecturas'], mensaje_ok=
+                         'Lecturas recientes: en el menú Inicio de Windows, o Alt+R en Sumatra con un libro abierto.'):
+        fallo_acceso = True
+    return 1 if fallo_acceso else 0
 
 
 if __name__ == '__main__':

@@ -50,6 +50,21 @@ def miniatura(portada, ruta, carpeta=None):
     return lienzo.save(os.path.join(carpeta, hashlib.md5(ruta.encode('utf-8')).hexdigest() + '.png'), 'PNG')
 
 
+def guardar_posiciones(datos, claves):
+    """Guardado final del índice al activar Inicio: recarga lecturas.json bajo el bloqueo y
+    aplica solo las pos_sumatra de `claves` (los libros nuevos de calibre) desde la foto `datos`,
+    para no pisar lo que otro escritor haya guardado durante las miniaturas. Devuelve lo guardado."""
+    with indice.bloqueo_lecturas():
+        frescos = indice.cargar()
+        libros = frescos.setdefault('libros', {})
+        for clave in claves:
+            origen = datos.get('libros', {}).get(clave)
+            if origen is not None and clave in libros and 'pos_sumatra' in origen:
+                libros[clave]['pos_sumatra'] = origen['pos_sumatra']
+        indice.guardar(frescos)
+        return frescos
+
+
 def _ruta_de(entrada):
     m = re.search(r'^\t\tFilePath = (.*)$', entrada, re.M)
     return m.group(1) if m else ''
@@ -67,10 +82,14 @@ def main():
     # que Sumatra puede guardar su historial entre medias queda en milisegundos, no en lo que tarden las tapas.
     portadas = sum(miniatura(os.path.join(indice.DATOS_DIR, rec['portada']), rec['ruta'])
                    for rec in candidatos if rec.get('portada'))
-    aplicado = False
-    for _intento in range(3):
-        antes = os.path.getmtime(ajustes)
-        original = t = tema_sumatra.leer(ajustes)
+    nuevos = []
+    claves_nuevos = []
+    respaldo = None
+
+    def transformar(t):
+        nonlocal nuevos, claves_nuevos
+        nuevos = []
+        claves_nuevos = []
         for clave, valor in (('NoHomeTab', 'false'), ('ShowStartPage', 'true'), ('RestoreSession', 'false'),
                              ('HomePageSortByFrequentlyRead', 'false')):
             t = tema_sumatra.poner(t, clave, valor)
@@ -80,12 +99,12 @@ def main():
         existentes = ENTRADA.findall(m.group(1))
         en_sumatra = {indice.clave(_ruta_de(e)) for e in existentes}
 
-        nuevos = []
         for rec in candidatos:
             # Lo leído en el visor de calibre que Sumatra todavía no tiene en su historial.
             if indice.clave(rec['ruta']) not in en_sumatra and 'calibre' in rec.get('fuentes', []):
                 pagina = max(1, round((rec.get('progreso') or 0) * (rec.get('paginas') or 1)))
                 rec['pos_sumatra'] = str(pagina)  # así el índice no la toma por una lectura nueva en Sumatra
+                claves_nuevos.append(indice.clave(rec['ruta']))
                 nuevos.append((rec['ultima'], f'\t[\n\t\tFilePath = {rec["ruta"]}\n\t\tOpenCount = 1\n\t\tPageNo = {pagina}\n\t]\n'))
 
         if nuevos and ''.join(existentes) == m.group(1):
@@ -102,23 +121,22 @@ def main():
             cuerpo += [texto for _, texto in nuevos[i:]]
         else:
             cuerpo = [m.group(1)] + [texto for _, texto in nuevos]
-        t = t[:m.start(1)] + ''.join(cuerpo) + t[m.end(1):]
+        return t[:m.start(1)] + ''.join(cuerpo) + t[m.end(1):]
 
-        if t == original:
-            aplicado = True
-            break
-        copia = tema_sumatra.respaldar(ajustes)
-        # Se comprueba después del respaldo, justo antes de escribir: la ventana restante es de milisegundos.
-        if os.path.getmtime(ajustes) != antes:
-            continue  # Sumatra acaba de guardar: se rehace sobre su versión, no se pisa
-        tema_sumatra.escribir(ajustes, t)
-        indice.guardar(datos)
-        print('Respaldo:', copia)
-        aplicado = True
-        break
-    if not aplicado:
+    def antes():
+        nonlocal respaldo
+        respaldo = tema_sumatra.respaldar(ajustes)
+
+    try:
+        _final, escribio = tema_sumatra.modificar_ajustes(ajustes, transformar, antes_de_escribir=antes)
+    except OSError:
         print('No pude activar Inicio: Sumatra guardó su configuración en los 3 intentos. Ciérralo y repite.')
         return 1
+    if escribio:  # sin cambios no hay respaldo nuevo ni índice que guardar: repetir Inicio no toca nada
+        # La foto `datos` es de antes de las miniaturas: al guardar se recarga lo fresco y
+        # solo se aplican las pos_sumatra de los libros nuevos (ver guardar_posiciones).
+        guardar_posiciones(datos, claves_nuevos)
+        print('Respaldo:', respaldo)
     print(f'Inicio activado. Tapas: {portadas}. Agregados desde calibre: {len(nuevos)}.')
     for _, texto in nuevos:
         print('  +', os.path.basename(_ruta_de(texto)))

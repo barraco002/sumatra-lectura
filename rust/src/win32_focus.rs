@@ -33,7 +33,7 @@ fn iconos_verdes() -> Option<(HICON, HICON)> {
             use windows::Win32::UI::WindowsAndMessaging::{IMAGE_ICON, LoadImageW};
             let modulo = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok()?;
             let inst = windows::Win32::Foundation::HINSTANCE(modulo.0);
-            let nombre = windows::core::PCWSTR(1usize as *const u16);
+            let nombre = windows::core::PCWSTR(std::ptr::without_provenance::<u16>(1));
             let grande = unsafe { LoadImageW(Some(inst), nombre, IMAGE_ICON, 32, 32, Default::default()) }.ok()?;
             let pequeno = unsafe { LoadImageW(Some(inst), nombre, IMAGE_ICON, 16, 16, Default::default()) }.ok()?;
             Some((grande.0 as usize, pequeno.0 as usize))
@@ -126,7 +126,7 @@ pub fn aplicar_a_todas() {
         es_sumatra(hwnd)
     }
     unsafe {
-        EnumWindows(Some(cb), LPARAM(&mut hwnds as *mut _ as isize));
+        let _ = EnumWindows(Some(cb), LPARAM(&mut hwnds as *mut _ as isize));
     }
     for h in hwnds {
         aplicar_icono(h);
@@ -220,8 +220,7 @@ pub fn titulo_actual() -> Option<String> {
 
 /// La ruta del libro abierto en la ventana de Sumatra relevante ahora.
 pub fn libro_actual() -> Option<std::path::PathBuf> {
-    let titulo = titulo_actual()?;
-    crate::entorno::libro_abierto(Some(&titulo), None)
+    crate::guardia::libro_de_ventana(hwnd_actual()?)
 }
 
 unsafe extern "system" fn proc_foreground(

@@ -346,6 +346,371 @@ def pagina_panel_aplica_y_deshace():
     panel.deleteLater()
 
 
+# ------------------------------------------------------------------ protección de ajustes (1.7)
+
+@prueba
+def respaldos_mismo_segundo_no_colisionan():
+    ruta = os.path.join(TMP, 'respaldar.txt')
+    tema_sumatra.escribir(ruta, 'uno\n')
+    guardado = tema_sumatra.RESPALDOS
+    tema_sumatra.RESPALDOS = os.path.join(TMP, 'respaldos-mismo-segundo')
+    llamadas = []
+
+    class FechaFija:
+        @staticmethod
+        def now():  # el mismo segundo, otro microsegundo en cada llamada
+            llamadas.append(1)
+            return datetime(2026, 1, 2, 3, 4, 5, 111111 * len(llamadas))
+
+    fecha_real = tema_sumatra.datetime
+    tema_sumatra.datetime = FechaFija
+    try:
+        primero = tema_sumatra.respaldar(ruta)
+        tema_sumatra.escribir(ruta, 'dos\n')
+        segundo = tema_sumatra.respaldar(ruta)
+    finally:
+        tema_sumatra.datetime = fecha_real
+        tema_sumatra.RESPALDOS = guardado
+    comprobar(primero != segundo, f'con el mismo segundo los respaldos colisionan: {primero} y {segundo}')
+    comprobar(os.path.isfile(primero) and os.path.isfile(segundo), 'faltan respaldos en disco')
+    comprobar(tema_sumatra.leer(primero) == 'uno\n' and tema_sumatra.leer(segundo) == 'dos\n',
+              'cada respaldo guarda su versión')
+
+
+@prueba
+def cambio_externo_de_pagina_sobrevive_a_tema_y_a_pagina():
+    import pagina
+    tok = tk.generar('#0078d7')
+    # El tema: otro escritor cambia PageNo entre la transformación y la escritura.
+    ruta = os.path.join(TMP, 'externo-tema.txt')
+    tema_sumatra.escribir(ruta, _ajustes())
+    intentos = []
+
+    def transformar_tema(t):
+        intentos.append(1)
+        if len(intentos) == 1:
+            tema_sumatra.escribir(ruta, t.replace('PageNo = bm:2:3:4', 'PageNo = bm:9:9:9'))
+        return tema_sumatra.aplicar(t, tok, 'C:\\kit\\abrir.vbs')
+
+    tema_sumatra.modificar_ajustes(ruta, transformar_tema)
+    final = tema_sumatra.leer(ruta)
+    comprobar(len(intentos) == 2, f'con un cambio externo debe haber un segundo intento ({len(intentos)})')
+    comprobar('PageNo = bm:9:9:9' in final, 'el PageNo externo se perdió al aplicar el tema')
+    comprobar('Theme = Material claro' in final, 'el tema no se aplicó sobre la versión fresca')
+    # La página: lo mismo, con «Solo este libro».
+    ruta2 = os.path.join(TMP, 'externo-pagina.txt')
+    tema_sumatra.escribir(ruta2, _ajustes())
+    intentos2 = []
+
+    def transformar_pagina(t):
+        intentos2.append(1)
+        if len(intentos2) == 1:
+            tema_sumatra.escribir(ruta2, t.replace('PageNo = bm:2:3:4', 'PageNo = bm:7:7:7'))
+        return pagina.escribir_pagina(t, 400, 400, 30, 'uno.epub', solo_libro=True)
+
+    tema_sumatra.modificar_ajustes(ruta2, transformar_pagina)
+    final2 = tema_sumatra.leer(ruta2)
+    comprobar(len(intentos2) == 2, f'con un cambio externo debe haber un segundo intento ({len(intentos2)})')
+    comprobar('PageNo = bm:7:7:7' in final2, 'el PageNo externo se perdió al aplicar la página')
+    comprobar(pagina.leer_pagina(final2, 'uno.epub') == {'ancho': 400, 'alto': 400, 'margen': 30, 'propio': True},
+              pagina.leer_pagina(final2, 'uno.epub'))
+    # Si cambia en los tres intentos: error, sin reemplazar y sin respaldo de una versión no escrita.
+    ruta3 = os.path.join(TMP, 'externo-agotado.txt')
+    tema_sumatra.escribir(ruta3, _ajustes())
+    intentos3, respaldos3 = [], []
+
+    def transformar_siempre_tarde(t):
+        intentos3.append(1)
+        cabecera, resto = t.split('PageNo = ', 1)  # el primer PageNo: el del libro de prueba
+        fin = resto.find('\n')
+        ajeno = cabecera + f'PageNo = bm:{len(intentos3)}:0:0' + resto[fin:]
+        tema_sumatra.escribir(ruta3, ajeno)
+        return tema_sumatra.aplicar(t, tok, 'C:\\kit\\abrir.vbs')
+
+    try:
+        tema_sumatra.modificar_ajustes(ruta3, transformar_siempre_tarde,
+                                       antes_de_escribir=lambda: respaldos3.append(1))
+        comprobar(False, 'con cambios en los tres intentos tiene que avisar sin reemplazar')
+    except OSError:
+        pass
+    comprobar(len(intentos3) == 3, f'son tres intentos totales, no {len(intentos3)}')
+    comprobar(not respaldos3, 'sin escritura no hay respaldo')
+    agotado = tema_sumatra.leer(ruta3)
+    comprobar('PageNo = bm:3:0:0' in agotado and 'Theme = Material claro' not in agotado,
+              'queda la última versión ajena, sin el tema')
+
+
+@prueba
+def homonimos_impiden_solo_este_libro():
+    import pagina
+    t = _ajustes('C:\\libros\\uno.epub', 'C:\\libros\\dos.pdf')
+    homonimos = t.replace('\t]\n]\nUiLanguage = es\n',
+                          '\t]\n\t[\n\t\tFilePath = D:\\copia\\UNO.EPUB\n\t\tPageNo = 5\n\t\tPageCount = 1\n'
+                          '\t]\n]\nUiLanguage = es\n')
+    comprobar(homonimos != t, 'la configuración de prueba no lleva el homónimo')
+    try:
+        pagina.escribir_pagina(homonimos, 400, 400, 30, 'uno.epub', solo_libro=True)
+        comprobar(False, 'con dos rutas del mismo nombre, «Solo este libro» tiene que avisar')
+    except KeyError:
+        pass
+    # Por la vía de escritura tampoco se toca el archivo.
+    ruta = os.path.join(TMP, 'homonimos.txt')
+    tema_sumatra.escribir(ruta, homonimos)
+    try:
+        tema_sumatra.modificar_ajustes(
+            ruta, lambda txt: pagina.escribir_pagina(txt, 400, 400, 30, 'uno.epub', solo_libro=True))
+        comprobar(False, 'con homónimos, modificar_ajustes tiene que avisar')
+    except KeyError:
+        pass
+    comprobar(tema_sumatra.leer(ruta) == homonimos, 'con homónimos no se escribió nada')
+    # La misma ruta repetida no es un homónimo: es el mismo libro dos veces y manda la primera entrada.
+    duplicada = t.replace('\t]\n]\nUiLanguage = es\n',
+                          '\t]\n\t[\n\t\tFilePath = C:\\libros\\uno.epub\n\t\tPageNo = 99\n\t\tPageCount = 1\n'
+                          '\t]\n]\nUiLanguage = es\n')
+    escrita = pagina.escribir_pagina(duplicada, 400, 400, 30, 'uno.epub', solo_libro=True)
+    comprobar(pagina.leer_pagina(escrita, 'uno.epub')['propio'], 'la ruta repetida se trata como el mismo libro')
+    # Y el panel, al abrir con homónimos, no se rompe: avisa, parte de lo general y apaga «Solo este libro».
+    os.environ['PAGINA_LIBRO'] = 'uno.epub'
+    try:
+        panel = pagina.construir(0, ruta)
+    finally:
+        os.environ.pop('PAGINA_LIBRO')
+    comprobar(panel.homonimos, 'el panel debe notar los homónimos')
+    comprobar(not panel.solo.isEnabled() and panel.todos.isChecked(), 'con homónimos manda «Todos los libros»')
+    comprobar('dos libros llamados' in panel.nota.text(), panel.nota.text())
+    panel.hide()
+    panel.deleteLater()
+
+
+@prueba
+def pagina_panel_homonimos_aplica_todos_y_deshace():
+    import pagina
+    t = _ajustes('C:\\libros\\uno.epub', 'C:\\libros\\dos.pdf')
+    homonimos = t.replace('\t]\n]\nUiLanguage = es\n',
+                          '\t]\n\t[\n\t\tFilePath = D:\\copia\\UNO.EPUB\n\t\tPageNo = 5\n\t\tPageCount = 1\n'
+                          '\t]\n]\nUiLanguage = es\n')
+    comprobar(homonimos != t, 'la configuración de prueba no lleva el homónimo')
+    ruta = os.path.join(TMP, 'pagina-homonimos.txt')
+    tema_sumatra.escribir(ruta, homonimos)
+    os.environ['PAGINA_LIBRO'] = 'uno.epub'
+    try:
+        panel = pagina.construir(0, ruta)
+    finally:
+        os.environ.pop('PAGINA_LIBRO')
+    try:
+        comprobar(panel.homonimos and panel.todos.isChecked() and not panel.solo.isEnabled(),
+                  'con homónimos el panel abre en «Todos los libros» y sin «Solo este libro»')
+        comprobar(pagina.leer_pagina(tema_sumatra.leer(ruta), None) ==
+                  {'ancho': 595, 'alto': 842, 'margen': 72, 'propio': False}, 'parte del bloque general')
+        panel.formato.setCurrentIndex(4)  # Bolsillo: cambia el bloque general («Todos»)
+        panel.reloj.stop()
+        panel.aplicar()
+        comprobar(pagina.leer_pagina(tema_sumatra.leer(ruta), None)['ancho'] == 312,
+                  'aplicar «Todos» con homónimos debió cambiar el bloque general')
+        comprobar('dos libros llamados' in panel.nota.text(), panel.nota.text())
+        panel.volver()  # no debe lanzar: restaura el bloque general aunque no se sepa el libro exacto
+        comprobar(tema_sumatra.leer(ruta) == homonimos,
+                  'deshacer con homónimos debió restaurar la configuración original')
+        comprobar(pagina.leer_pagina(tema_sumatra.leer(ruta), None) ==
+                  {'ancho': 595, 'alto': 842, 'margen': 72, 'propio': False},
+                  'deshacer debió devolver el bloque general a sus valores originales')
+        comprobar('dos libros llamados' in panel.nota.text(), panel.nota.text())
+        comprobar(not panel.deshacer.isEnabled(), 'tras deshacer no queda nada que deshacer')
+    finally:
+        panel.hide()
+        panel.deleteLater()
+
+
+@prueba
+def fallo_de_acceso_directo_devuelve_1():
+    import contextlib, entorno, icono, io
+    base = os.path.join(TMP, 'acceso-fallo')
+    instalado = os.path.join(base, 'instalado')
+    os.makedirs(instalado)
+    exe = os.path.join(instalado, 'SumatraPDF.exe')
+    with open(exe, 'wb') as f:
+        f.write(b'MZ' + bytes(64))
+    original = os.path.join(instalado, 'SumatraPDF-settings.txt')
+    tema_sumatra.escribir(original, _ajustes())
+    guardado = (entorno.APARTE, tema_sumatra.RESPALDOS, icono.CARPETA, tema_sumatra.acceso_directo,
+                {k: os.environ.get(k) for k in ('SUMATRA_EXE', 'SUMATRA_AJUSTES', 'APPDATA')})
+    entorno.APARTE = os.path.join(base, 'no-existe')  # sin Sumatra Lectura: la ruta normal
+    tema_sumatra.RESPALDOS = os.path.join(base, 'respaldos')
+    icono.CARPETA = os.path.join(base, 'iconos')
+    os.environ.update(SUMATRA_EXE=exe, APPDATA=os.path.join(base, 'AppData'))
+    os.environ.pop('SUMATRA_AJUSTES', None)
+    tema_sumatra.acceso_directo = lambda *a, **k: False
+    salida = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(salida):
+            comprobar(tema_sumatra._poner_acceso(os.path.join(base, 'x.lnk'), 'x.vbs', 'x.ico') is False,
+                      'el ayudante del acceso tiene que decir que falló')
+        comprobar('FALLO' in salida.getvalue(), salida.getvalue())
+        salida.seek(0)
+        salida.truncate(0)
+        with contextlib.redirect_stdout(salida):
+            codigo = tema_sumatra.main([])
+        comprobar(codigo == 1, f'con el acceso fallido main debe devolver 1 y dio {codigo}')
+        comprobar('FALLO' in salida.getvalue(), salida.getvalue())
+        comprobar('Tema aplicado a' in salida.getvalue(), 'el éxito parcial debe verse para diagnosticar')
+        comprobar('Theme = Material claro' in tema_sumatra.leer(original), 'el tema sí se aplicó')
+    finally:
+        entorno.APARTE, tema_sumatra.RESPALDOS, icono.CARPETA, tema_sumatra.acceso_directo = guardado[:4]
+        for k, v in guardado[4].items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+@prueba
+def deshacer_restaura_los_bytes_del_respaldo():
+    ruta = os.path.join(TMP, 'sumatra', 'deshacer-bytes.txt')
+    guardado = tema_sumatra.RESPALDOS
+    tema_sumatra.RESPALDOS = os.path.join(TMP, 'respaldos-bytes')
+    os.makedirs(tema_sumatra.RESPALDOS, exist_ok=True)
+    respaldo = os.path.join(tema_sumatra.RESPALDOS, 'SumatraPDF-settings-20260101-000000-000000.txt')
+    try:
+        for nombre, crudos_respaldo in (
+                # ANSI suelto (0xFA = «ú» en cp1252), LF y sin BOM: un viaje de ida y vuelta por el texto lo recodifica.
+                ('ansi', b'FilePath = D:\\Un libro seg\xfan.epub\nPageNo = 3\n'),
+                # UTF-16 con BOM: lo mismo, pero al revés.
+                ('utf16', b'\xff\xfe' + 'FilePath = D:\\Un libro según.epub\r\nPageNo = 4\r\n'.encode('utf-16-le'))):
+            with open(respaldo, 'wb') as f:
+                f.write(crudos_respaldo)
+            tema_sumatra.escribir(ruta, 'actual\n')
+            previos = set(glob.glob(os.path.join(tema_sumatra.RESPALDOS, '*-antes-de-deshacer-*.bak')))
+            comprobar(tema_sumatra.deshacer(ruta) == 0)
+            comprobar(open(ruta, 'rb').read() == crudos_respaldo,
+                      f'{nombre}: deshacer no restauró los bytes del respaldo tal cual')
+            nuevos = set(glob.glob(os.path.join(tema_sumatra.RESPALDOS, '*-antes-de-deshacer-*.bak'))) - previos
+            comprobar(len(nuevos) == 1, f'{nombre}: al reemplazar se guarda una copia de lo anterior')
+            # Segunda vez segida: ya están los bytes del respaldo, así que no se reescribe ni se guarda otra copia.
+            comprobar(tema_sumatra.deshacer(ruta) == 0)
+            comprobar(open(ruta, 'rb').read() == crudos_respaldo)
+            comprobar(not (set(glob.glob(os.path.join(tema_sumatra.RESPALDOS, '*-antes-de-deshacer-*.bak'))) - previos - nuevos),
+                      f'{nombre}: sin reemplazo no debe haber copia nueva')
+    finally:
+        tema_sumatra.RESPALDOS = guardado
+
+
+@prueba
+def sin_cambio_semantico_no_escribe_ni_respalda():
+    ruta_lf = os.path.join(TMP, 'sin-cambio-lf.txt')
+    crudos_lf = b'Theme = M\xedo\nUiLanguage = es\n'  # LF, sin BOM y con un byte ANSI (0xED = «í»)
+    ruta_utf16 = os.path.join(TMP, 'sin-cambio-utf16.txt')
+    crudos_utf16 = b'\xff\xfe' + 'Theme = Mío\nUiLanguage = es\n'.encode('utf-16-le')
+    for ruta, crudos in ((ruta_lf, crudos_lf), (ruta_utf16, crudos_utf16)):
+        with open(ruta, 'wb') as f:
+            f.write(crudos)
+        respaldos = []
+        _final, escribio = tema_sumatra.modificar_ajustes(
+            ruta, lambda t: t, antes_de_escribir=lambda: respaldos.append(1))
+        comprobar(escribio is False, 'sin cambio semántico no se escribe, aunque el archivo no sea canónico')
+        comprobar(not respaldos, 'sin cambio semántico no hay respaldo')
+        comprobar(open(ruta, 'rb').read() == crudos, 'sin cambio semántico los bytes quedan tal cual')
+    # Cambiar solo los saltos de línea tampoco es un cambio semántico.
+    respaldos = []
+    _final, escribio = tema_sumatra.modificar_ajustes(
+        ruta_lf, lambda t: t.replace('\n', '\r\n'), antes_de_escribir=lambda: respaldos.append(1))
+    comprobar(escribio is False and not respaldos and open(ruta_lf, 'rb').read() == crudos_lf,
+              'pasar LF a CRLF en el texto no cuenta como cambio')
+    # Control: un cambio semántico sobre el archivo LF sí escribe (ya canónico) y respalda una sola vez.
+    respaldos = []
+    _final, escribio = tema_sumatra.modificar_ajustes(
+        ruta_lf, lambda t: t.replace('UiLanguage = es', 'UiLanguage = en'),
+        antes_de_escribir=lambda: respaldos.append(1))
+    comprobar(escribio is True and respaldos == [1], 'con cambio semántico se escribe una vez, con su respaldo')
+    comprobar(tema_sumatra.leer(ruta_lf) == 'Theme = Mío\nUiLanguage = en\n')
+    comprobar(open(ruta_lf, 'rb').read() == tema_sumatra._codificar('Theme = Mío\nUiLanguage = en\n'))
+
+
+@prueba
+def mutex_de_ajustes_compartido_espera_y_suelta():
+    import threading
+    comprobar(tema_sumatra.MUTEX_AJUSTES == r'Local\SumatraLibraAjustes',
+              f'el mutex debe ser el compartido con el Rust y es {tema_sumatra.MUTEX_AJUSTES!r}')
+    comprobar(tema_sumatra.INTENTOS_MAXIMOS == 3, 'tres intentos totales, como el Rust')
+    ruta = os.path.join(TMP, 'mutex.txt')
+    tema_sumatra.escribir(ruta, 'base\n')
+    # Contención entre hilos: mientras este hilo tiene el bloqueo, modificar_ajustes en otro hilo espera.
+    empezado, hecho, errores = threading.Event(), [], []
+
+    def trabajador():
+        empezado.set()
+        try:
+            tema_sumatra.modificar_ajustes(ruta, lambda t: t.replace('base', 'esperado'))
+            hecho.append(1)
+        except BaseException as e:  # al hilo de pruebas llega cualquier cosa que pase allí
+            errores.append(e)
+
+    with tema_sumatra.bloqueo_ajustes():
+        hilo = threading.Thread(target=trabajador, daemon=True)
+        hilo.start()
+        comprobar(empezado.wait(5), 'el hilo trabajador no arrancó')
+        hilo.join(0.5)
+        comprobar(hilo.is_alive(), 'modificar_ajustes no esperó a que se soltara el bloqueo de otro hilo')
+        comprobar(not hecho, 'no debió terminar mientras el bloqueo estaba tomado')
+    hilo.join(10)
+    comprobar(not hilo.is_alive(), 'el hilo no terminó después de soltar el bloqueo')
+    comprobar(not errores, repr(errores))
+    comprobar(hecho == [1] and tema_sumatra.leer(ruta) == 'esperado\n', tema_sumatra.leer(ruta))
+    # Si la transformación explota, el bloqueo se suelta igual: se prueba cogiéndolo desde otro hilo.
+    try:
+        tema_sumatra.modificar_ajustes(ruta, lambda t: (_ for _ in ()).throw(ValueError('boom')))
+        comprobar(False, 'la excepción de la transformación debe propagar')
+    except ValueError:
+        pass
+    adquirido = []
+
+    def adquiere():
+        with tema_sumatra.bloqueo_ajustes():
+            adquirido.append(1)
+
+    hilo2 = threading.Thread(target=adquiere, daemon=True)
+    hilo2.start()
+    hilo2.join(10)
+    comprobar(not hilo2.is_alive() and adquirido == [1],
+              'el bloqueo quedó tomado tras explotar la transformación')
+    # Si el hilo dueño muere sin soltar (WAIT_ABANDONED), el siguiente en esperar lo adquiere igual.
+    def abandona():
+        tema_sumatra.bloqueo_ajustes().__enter__()  # a propósito, sin salir nunca
+
+    hilo3 = threading.Thread(target=abandona, daemon=True)
+    hilo3.start()
+    hilo3.join(10)
+    comprobar(not hilo3.is_alive(), 'el hilo que abandona el bloqueo no terminó')
+    with tema_sumatra.bloqueo_ajustes():
+        adquirido.append(2)
+    comprobar(adquirido == [1, 2], 'un bloqueo abandonado también cuenta como adquirido')
+    # antes_de_escribir: exactamente una vez en un éxito con reintento.
+    ruta2 = os.path.join(TMP, 'mutex-reintento.txt')
+    tema_sumatra.escribir(ruta2, 'base\n')
+    intentos, antes = [], []
+
+    def transformar(t):
+        intentos.append(1)
+        if len(intentos) == 1:
+            tema_sumatra.escribir(ruta2, 'ajeno\n')
+        return 'final\n'
+
+    tema_sumatra.modificar_ajustes(ruta2, transformar, antes_de_escribir=lambda: antes.append(1))
+    comprobar(len(intentos) == 2 and antes == [1] and tema_sumatra.leer(ruta2) == 'final\n',
+              f'con reintento: intentos={len(intentos)} antes={antes}')
+    # Destino que aún no existe: se crea desde el texto vacío, con su única llamada a antes_de_escribir.
+    ruta3 = os.path.join(TMP, 'mutex-nuevo.txt')
+    comprobar(not os.path.exists(ruta3))
+    vistos = []
+
+    def crear(t):
+        vistos.append(t)
+        return 'creado\n'
+
+    _final, escribio = tema_sumatra.modificar_ajustes(ruta3, crear, antes_de_escribir=lambda: antes.append(1))
+    comprobar(vistos == [''] and escribio is True and tema_sumatra.leer(ruta3) == 'creado\n' and len(antes) == 2,
+              f'al crear: vistos={vistos} escribio={escribio} antes={len(antes)}')
+
+
 @prueba
 def iconos_validos_y_del_color_del_tema():
     import icono
@@ -489,6 +854,37 @@ def inicio_suma_lo_leido_en_calibre_por_fecha():
 
 
 @prueba
+def inicio_guardar_posiciones_conserva_cambio_externo():
+    # La foto de actualizar() puede quedar vieja durante las miniaturas (lo lento):
+    # el guardado final de Inicio recarga bajo bloqueo y solo aplica sus pos_sumatra.
+    pepita = os.path.join(TMP, 'libros', 'Pepita Jiménez.epub')
+    clave = indice.clave(pepita)
+    base = indice.cargar()
+    rec_base = base.setdefault('libros', {}).setdefault(
+        clave, {'ruta': pepita, 'titulo': 'Pepita Jiménez', 'autores': ['Juan Valera'],
+                'ultima': '2024-05-01T10:00:00Z', 'fuentes': ['calibre']})
+    rec_base['pos_sumatra'] = 'bm:1:0:0'
+    indice.guardar(base)
+    foto = indice.cargar()  # la foto que Inicio traía de actualizar()
+    foto['libros'][clave]['pos_sumatra'] = '42'  # la mutación de Inicio para el libro nuevo
+    # Cambio externo durante las miniaturas: otro escritor actualiza lecturas.json.
+    externo = indice.cargar()
+    externo['libros'][clave]['pos_sumatra'] = 'bm:9:9:9'
+    externo['libros'][clave]['marcador_externo'] = 'conservado'
+    externo['campo_externo'] = 'conservado'
+    indice.guardar(externo)
+    inicio.guardar_posiciones(foto, [clave])  # el paso final factorizado de Inicio
+    final = indice.cargar()
+    rec = final['libros'][clave]
+    comprobar(rec.get('pos_sumatra') == '42',
+              f"la pos_sumatra de Inicio no se aplicó sobre lo fresco: {rec!r}")
+    comprobar(rec.get('marcador_externo') == 'conservado',
+              f"el cambio externo durante las miniaturas se pisó: {rec!r}")
+    comprobar(final.get('campo_externo') == 'conservado',
+              'el campo externo de nivel superior se pisó al guardar Inicio')
+
+
+@prueba
 def un_libro_quitado_vuelve_si_se_lee_otra_vez():
     libro = epub(os.path.join(TMP, 'libros', 'Doña Perfecta.epub'), 'Doña Perfecta', 'Benito Pérez Galdós', ['Pepe Rey ' * 400])
     entrada = f'\t[\n\t\tFilePath = {libro}\n\t\tPageNo = bm:1:0:0\n\t\tPageCount = 0\n\t]\n'
@@ -573,383 +969,24 @@ def ventana_dibuja_cada_estado():
 
 
 @prueba
-def copiar_indice():
-    import copiar_indice as ci
-    carpeta = os.path.join(TMP, 'copiador')
-    os.makedirs(carpeta)
-    contenedor = ('<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
-                  '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
-    capitulo = ('<html xmlns="http://www.w3.org/1999/xhtml"><head><title>x</title></head><body>'
-                '<h1>Capítulo 1</h1><p>Texto del capítulo uno.</p>'
-                '<h2 id="s">Sección 1.1</h2><p>Texto de la sección.</p>'
-                '<h3 id="d">Detalle</h3><p>Texto del detalle.</p>'
-                '<h1 id="cap2">Capítulo 2</h1><p>Texto del capítulo dos.</p></body></html>')
+def revisar_libro_sigue_la_respuesta_de_sumatra_libra():
+    import entorno
+    libro = os.path.join(TMP, 'obra.epub')
+    pdf_ = os.path.join(TMP, 'obra-con-indice.pdf')
+    for r in (libro, pdf_):
+        open(r, 'wb').close()
 
-    def isbn(ruta, opf, extra, cuerpo=None):
-        with zipfile.ZipFile(ruta, 'w') as z:
-            z.writestr('META-INF/container.xml', contenedor)
-            z.writestr('OEBPS/content.opf', opf)
-            z.writestr('OEBPS/c1.xhtml', cuerpo or capitulo)
-            for nombre, contenido in extra.items():
-                z.writestr(nombre, contenido)
+    def falso(nombre, cuerpo):
+        ruta = os.path.join(TMP, nombre)
+        with open(ruta, 'w', encoding='ascii') as f:
+            f.write('@echo off\r\n' + cuerpo + '\r\n')
         return ruta
 
-    opf_nav = ('<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
-               '<metadata xmlns:dc="http://www.idpf.org/2007/opf"><dc:identifier id="id">p</dc:identifier><dc:title>P</dc:title></metadata>'
-               '<manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
-               '<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>'
-               '<spine><itemref idref="c1"/></spine></package>')
-    nav = ('<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Nav</title></head>'
-           '<body><nav epub:type="toc"><ol>'
-           '<li><a href="c1.xhtml">Capítulo 1</a><ol><li><a href="c1.xhtml#s">Sección 1.1</a>'
-           '<ol><li><a href="c1.xhtml#d">Detalle</a></li></ol></li></ol></li>'
-           '<li><a href="no-existe.xhtml">Fuera</a></li>'
-           '<li><a href="c1.xhtml#cap2">Capítulo 2</a></li></ol></nav></body></html>')
-    ruta_nav = isbn(os.path.join(carpeta, 'nav.epub'), opf_nav, {'OEBPS/nav.xhtml': nav})
-    comprobar(ci.a_texto([(e['nivel'], e['titulo']) for e in ci.entradas_epub(ruta_nav)]) ==
-              'Capítulo 1\n  Sección 1.1\n    Detalle\nFuera\nCapítulo 2',
-              'índice EPUB 3 (nav) anidado')
-
-    opf_ncx = opf_nav.replace('<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
-                              '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>')
-    opf_ncx = opf_ncx.replace('<spine>', '<spine toc="ncx">')
-    ncx = ('<?xml version="1.0" encoding="utf-8"?><ncx xmlns="http://www.daisy.org/2005/06/08/dtb/"><head></head>'
-           '<docTitle><text>P</text></docTitle><navMap>'
-           '<navPoint id="n1"><navLabel><text>Uno</text></navLabel><content src="c1.xhtml"/>'
-           '<navPoint id="n2"><navLabel><text>Dos</text></navLabel><content src="c1.xhtml"/></navPoint></navPoint>'
-           '<navPoint id="n3"><navLabel><text>Tres</text></navLabel><content src="c1.xhtml"/></navPoint>'
-           '</navMap></ncx>')
-    cuerpo_ncx = ('<html xmlns="http://www.w3.org/1999/xhtml"><body>'
-                  '<h1>Uno</h1><p>Texto de Uno.</p>'
-                  '<h2>Dos</h2><p>Texto de Dos.</p>'
-                  '<h1>Tres</h1><p>Texto de Tres.</p></body></html>')
-    ruta_ncx = isbn(os.path.join(carpeta, 'ncx.epub'), opf_ncx, {'OEBPS/toc.ncx': ncx}, cuerpo=cuerpo_ncx)
-    comprobar(ci.a_texto([(e['nivel'], e['titulo']) for e in ci.entradas_epub(ruta_ncx)]) == 'Uno\n  Dos\nTres',
-              'índice EPUB 2 (NCX) anidado')
-    e_ncx = ci.entradas_epub(ruta_ncx)
-    texto_uno = ci.texto_capitulo_epub(ruta_ncx, e_ncx, 0)
-    comprobar('Texto de Uno.' in texto_uno and 'Texto de Dos.' in texto_uno and 'Texto de Tres.' not in texto_uno,
-              'NCX sin fragmentos: el padre incluye sus secciones y para en la siguiente del mismo documento')
-    texto_dos = ci.texto_capitulo_epub(ruta_ncx, e_ncx, 1)
-    comprobar('Texto de Dos.' in texto_dos and 'Texto de Tres.' not in texto_dos,
-              'NCX sin fragmentos: la sección para antes de la entrada siguiente del mismo documento')
-
-    entradas_nav = ci.entradas_epub(ruta_nav)
-    texto_cap1 = ci.texto_capitulo_epub(ruta_nav, entradas_nav, 0)
-    comprobar('Texto del capítulo uno.' in texto_cap1 and 'Texto del detalle.' in texto_cap1
-              and 'Texto del capítulo dos.' not in texto_cap1,
-              'el texto del capítulo padre incluye sus secciones y para antes del siguiente capítulo')
-    texto_sec = ci.texto_capitulo_epub(ruta_nav, entradas_nav, 1)
-    comprobar('Texto de la sección.' in texto_sec and 'Texto del capítulo dos.' not in texto_sec,
-              'el texto de una sección para antes del siguiente capítulo')
-    comprobar(entradas_nav[3]['spine'] == -1,
-              'la entrada que apunta fuera del lomo queda sin sitio')
-    comprobar('Texto del capítulo dos.' not in texto_cap1,
-              'una entrada fuera del lomo no corta el capítulo anterior')
-
-    comprobar(ci.nombre_en_titulo('Autora - Libro.epub - [Título] - SumatraPDF') == 'Autora - Libro.epub',
-              'nombre del libro en el título de la ventana')
-    rutas = ['D:\\libros\\raro - [1].epub', 'D:\\libros\\Autora - Libro.epub']
-    comprobar(ci.ruta_del_titulo('raro - [1].epub - [Título] - SumatraPDF', rutas) == rutas[0],
-              'el título con guiones y corchetes en el nombre se reconoce por el principio')
-    comprobar(ci.ruta_del_titulo('Autora - Libro.epub - [Título] - SumatraPDF', rutas) == rutas[1],
-              'se reconoce el libro abierto entre varios')
-    comprobar(ci.ruta_del_titulo('Otro Libro.epub - [Título] - SumatraPDF', rutas) is None,
-              'un libro que no está en la lista no se confunde con otro')
-    comprobar(ci.rutas_en_ajustes('\t\tFilePath = D:\\libros\\Autora - Libro.epub\n') == ['D:\\libros\\Autora - Libro.epub'],
-              'rutas recientes en los ajustes')
-
-    ruta_md = os.path.join(carpeta, 'capitulos.md')
-    with open(ruta_md, 'w', encoding='utf-8') as f:
-        f.write('# Uno\n\nTexto uno.\n\n## Uno A\n\nSub.\n\n# Dos\n\nTexto dos.\n')
-    e_md = ci.entradas_de(ruta_md)
-    comprobar([e['titulo'] for e in e_md] == ['Uno', 'Uno A', 'Dos'], 'encabezados del Markdown')
-    comprobar(ci.texto_capitulo(ruta_md, e_md, 0) == 'Uno\n\nTexto uno.\n\nUno A\n\nSub.',
-              'texto del capítulo Markdown con sus secciones, sin los #')
-    comprobar(ci.texto_capitulo(ruta_md, e_md, 2) == 'Dos\n\nTexto dos.', 'texto del último capítulo Markdown')
-
-    ruta_html = os.path.join(carpeta, 'capitulos.html')
-    with open(ruta_html, 'w', encoding='utf-8') as f:
-        f.write('<html><body><h1>Uno</h1><p>Texto uno.</p><h1>Dos</h1><p>Texto dos.</p></body></html>')
-    e_html = ci.entradas_de(ruta_html)
-    comprobar([e['titulo'] for e in e_html] == ['Uno', 'Dos'], 'encabezados del HTML')
-    comprobar(ci.texto_capitulo(ruta_html, e_html, 1) == 'Dos\n\nTexto dos.', 'texto del capítulo HTML')
-
-    ruta_txt = os.path.join(carpeta, 'capitulos.txt')
-    with open(ruta_txt, 'w', encoding='utf-8') as f:
-        f.write('Introducción\n\nAlgo.\n\nCAPÍTULO 1\n\nCuerpo uno.\n\nCAPÍTULO 2\n\nCuerpo dos.\n')
-    e_txt = ci.entradas_de(ruta_txt)
-    comprobar(ci.texto_capitulo(ruta_txt, e_txt, 1) == 'CAPÍTULO 1\n\nCuerpo uno.',
-              'texto de un capítulo en texto plano')
-
-    comprobar(ci._unir_guiones('una pala-\nbra') == 'una palabra', 'une palabras partidas al final de línea')
-    comprobar(ci._unir_guiones('texto\n- item') == 'texto\n- item', 'no toca las listas con guion')
-    comprobar(ci.limpiar_texto('a\u00adgua\u00a0y\ufeffb') == 'agua yb', 'quita guiones suaves y espacios duros')
-
-    try:
-        import pymupdf
-    except ImportError:
-        pymupdf = None
-    if pymupdf is None:
-        _probar_pdf_con_python_del_sistema(carpeta)
-        return
-    ruta_pdf = os.path.join(carpeta, 'con-marcadores.pdf')
-    doc = pymupdf.open()
-    doc.new_page().insert_text((72, 72), 'Página uno.', fontsize=12)
-    pagina2 = doc.new_page()
-    pagina2.insert_text((72, 72), 'Texto previo al capítulo dos.', fontsize=12)
-    pagina2.insert_text((72, 220), 'Capítulo dos', fontsize=12)
-    pagina2.insert_text((72, 320), 'Página dos.', fontsize=12)
-    doc.new_page().insert_text((72, 72), 'Página tres.', fontsize=12)
-    doc.set_toc([[1, 'Portada', 1], [1, 'Capítulo dos', 2], [2, 'Sección', 3]])
-    doc.save(ruta_pdf)
-    doc.close()
-    comprobar(ci.a_texto([(e['nivel'], e['titulo']) for e in ci.entradas_pdf(ruta_pdf)]) ==
-              'Portada\nCapítulo dos\n  Sección', 'marcadores de un PDF')
-    entradas_pdf = ci.entradas_pdf(ruta_pdf)
-    texto_portada = ci.texto_capitulo_pdf(ruta_pdf, entradas_pdf, 0)
-    comprobar('Página uno.' in texto_portada and 'Página dos.' not in texto_portada,
-              'el texto de la primera entrada del PDF para en su página')
-    texto_cap2_pdf = ci.texto_capitulo_pdf(ruta_pdf, entradas_pdf, 1)
-    comprobar('Página dos.' in texto_cap2_pdf and 'Página tres.' in texto_cap2_pdf,
-              'el texto del capítulo del PDF incluye la página de su sección')
-    comprobar('Texto previo al capítulo dos.' not in texto_cap2_pdf,
-              'en PDF se empieza a copiar desde el título, no desde arriba de la página')
-
-
-def _interprete_con_pymupdf():
-    """Un Python del sistema con PyMuPDF (el de calibre no lo trae)."""
-    import shutil
-    for nombre in ('python', 'python3', 'py'):
-        exe = shutil.which(nombre)
-        if not exe:
-            continue
-        try:
-            r = subprocess.run([exe, '-c', 'import pymupdf'], capture_output=True, timeout=60)
-        except Exception:
-            continue
-        if r.returncode == 0:
-            return exe
-    return None
-
-
-def _probar_pdf_con_python_del_sistema(carpeta):
-    """Las pruebas de PDF necesitan PyMuPDF, que calibre no incluye: se ejecutan
-    en un Python aparte para que no pasen por «ok» sin comprobar nada."""
-    exe = _interprete_con_pymupdf()
-    comprobar(exe is not None, 'no hay ningún Python con PyMuPDF: las pruebas de PDF no se pudieron ejecutar')
-    guion = os.path.join(RAIZ, 'pruebas', 'pdf_copiar_indice.py')
-    r = subprocess.run([exe, guion, carpeta], capture_output=True, text=True, timeout=180,
-                       env=dict(os.environ, PYTHONPATH=RAIZ))
-    comprobar(r.returncode == 0, f'pruebas de PDF: {r.stderr[-800:]}')
-
-
-@prueba
-def copiar_indice_bordes():
-    import copiar_indice as ci
-    carpeta = os.path.join(TMP, 'copiador-bordes')
-    os.makedirs(carpeta)
-    contenedor = ('<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
-                  '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
-
-    def epub(nombre, opf, archivos):
-        ruta = os.path.join(carpeta, nombre)
-        with zipfile.ZipFile(ruta, 'w') as z:
-            z.writestr('META-INF/container.xml', contenedor)
-            z.writestr('OEBPS/content.opf', opf)
-            for n, t in archivos.items():
-                z.writestr(n, t)
-        return ruta
-
-    # 1) Entidades HTML (&nbsp;, &mdash;, &iacute;) sin DTD: deben parsearse.
-    opf = ('<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
-           '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>E</dc:title></metadata>'
-           '<manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
-           '<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>'
-           '<spine><itemref idref="c1"/></spine></package>')
-    nav = ('<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>'
-           '<nav epub:type="toc"><ol><li><a href="c1.xhtml">Cap&iacute;tulo&nbsp;1</a></li></ol></nav></body></html>')
-    ruta = epub('entidades.epub', opf, {
-        'OEBPS/nav.xhtml': nav,
-        'OEBPS/c1.xhtml': '<html><body><h1>Cap&iacute;tulo&nbsp;1</h1><p>Uno&mdash;dos.</p></body></html>'})
-    e = ci.entradas_de(ruta)
-    comprobar([x['titulo'] for x in e] == ['Capítulo 1'], 'el nav con &nbsp; y &iacute; se lee')
-    comprobar('Uno—dos.' in ci.texto_capitulo(ruta, e, 0), 'el XHTML con &mdash; se lee')
-
-    # 2) Nav dentro de una subcarpeta: los href se resuelven desde el nav, no desde el OPF.
-    opf2 = opf.replace('href="nav.xhtml"', 'href="nav/nav.xhtml"')
-    nav2 = nav.replace('href="c1.xhtml"', 'href="../c1.xhtml"')
-    ruta2 = epub('subcarpeta.epub', opf2, {
-        'OEBPS/nav/nav.xhtml': nav2, 'OEBPS/c1.xhtml': '<html><body><h1>Capítulo 1</h1><p>Texto.</p></body></html>'})
-    e2 = ci.entradas_de(ruta2)
-    comprobar(e2 and e2[0]['spine'] == 0, 'los href del nav se resuelven desde su propia carpeta')
-    comprobar('Texto.' in ci.texto_capitulo(ruta2, e2, 0), 'y el capítulo se copia')
-
-    # 3) EPUB sin índice: manda el h1 del cuerpo, no el <title> del head.
-    opf3 = ('<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
-            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>L</dc:title></metadata>'
-            '<manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/></manifest>'
-            '<spine><itemref idref="a"/></spine></package>')
-    ruta3 = epub('sin-indice.epub', opf3, {
-        'OEBPS/a.xhtml': '<html><head><title>El libro</title></head><body><h1>Primero</h1><p>Uno.</p></body></html>'})
-    comprobar([x['titulo'] for x in ci.entradas_de(ruta3)] == ['Primero'],
-              'sin índice, el h1 del cuerpo gana al <title>')
-
-    # 4) EPUB con DRM: mensaje claro, sin traza.
-    ruta4 = epub('drm.epub', opf3, {
-        'OEBPS/a.xhtml': '<html><body><h1>Uno</h1></body></html>',
-        'META-INF/encryption.xml': '<encryption><EncryptedData><CipherData><CipherReference URI="OEBPS/a.xhtml"/>'
-                                   '</CipherData></EncryptedData></encryption>'})
-    try:
-        ci.entradas_de(ruta4)
-        comprobar(False, 'un EPUB con DRM debe avisar')
-    except ValueError as ex:
-        comprobar('DRM' in str(ex), 'el aviso de DRM lo dice')
-
-    # 5) EPUB con solo fuentes ofuscadas: no es DRM, se lee igual.
-    ruta5 = epub('fuentes.epub', opf3, {
-        'OEBPS/a.xhtml': '<html><body><h1>Uno</h1></body></html>',
-        'META-INF/encryption.xml': '<encryption><EncryptedData><CipherData><CipherReference URI="OEBPS/f.otf"/>'
-                                   '</CipherData></EncryptedData></encryption>'})
-    comprobar(ci.entradas_de(ruta5)[0]['titulo'] == 'Uno', 'la ofuscación de fuentes no bloquea el libro')
-
-    # 6) HTML suelto: mayúsculas, meta/br sin cerrar y bloques separados.
-    ruta6 = os.path.join(carpeta, 'suelto.html')
-    with open(ruta6, 'w', encoding='utf-8') as f:
-        f.write('<HTML><HEAD><META charset="utf-8"><TITLE>X</TITLE></HEAD><BODY>'
-                '<H1>Uno</H1><P>linea uno<BR>linea dos<IMG src="x.png"></P>'
-                '<H1>Dos</H1><P>dos</P></BODY></HTML>')
-    e6 = ci.entradas_de(ruta6)
-    comprobar([x['titulo'] for x in e6] == ['Uno', 'Dos'], 'HTML con mayúsculas y etiquetas sin cerrar')
-    comprobar(ci.texto_capitulo(ruta6, e6, 0) == 'Uno\n\nlinea uno\n\nlinea dos', 'y separa los bloques')
-
-    # 7) Texto «Unicode» del Bloc de notas (UTF-16): sin caracteres nulos.
-    ruta7 = os.path.join(carpeta, 'unico.txt')
-    with open(ruta7, 'w', encoding='utf-16') as f:
-        f.write('CAPÍTULO 1\n\nCuerpo.\n')
-    e7 = ci.entradas_de(ruta7)
-    comprobar(ci.texto_capitulo(ruta7, e7, 0) == 'CAPÍTULO 1\n\nCuerpo.', 'el texto UTF-16 se lee bien')
-
-    # 8) Markdown: un # dentro de ``` no es capítulo; la prosa con «parte» tampoco.
-    ruta8 = os.path.join(carpeta, 'codigo.md')
-    with open(ruta8, 'w', encoding='utf-8') as f:
-        f.write('# Uno\n\n```\n# no es capítulo\n```\n\n# Dos\n')
-    comprobar([x['titulo'] for x in ci.entradas_de(ruta8)] == ['Uno', 'Dos'],
-              'un # dentro de un bloque de código no crea capítulo')
-    ruta9 = os.path.join(carpeta, 'prosa.txt')
-    with open(ruta9, 'w', encoding='utf-8') as f:
-        f.write('parte de la casa estaba vacía.\n\nCAPÍTULO 1\n\nCuerpo.\n')
-    comprobar([x['titulo'] for x in ci.entradas_de(ruta9)] == ['CAPÍTULO 1'],
-              'la prosa que empieza por «parte» no es un capítulo')
-
-    # 10) Un «Parte I» sin destino propio (span) se copia con sus capítulos.
-    opf10 = ('<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
-             '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>P</dc:title></metadata>'
-             '<manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
-             '<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>'
-             '<spine><itemref idref="c1"/></spine></package>')
-    nav10 = ('<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>'
-             '<nav epub:type="toc"><ol><li><span>Parte I</span><ol>'
-             '<li><a href="c1.xhtml">Capítulo 1</a></li></ol></li></ol></nav></body></html>')
-    ruta10 = epub('parte.epub', opf10, {
-        'OEBPS/nav.xhtml': nav10,
-        'OEBPS/c1.xhtml': '<html><body><h1>Capítulo 1</h1><p>Texto del capítulo.</p></body></html>'})
-    e10 = ci.entradas_de(ruta10)
-    comprobar(e10[0]['spine'] == -1 and e10[1]['spine'] == 0, 'el «Parte I» no tiene destino y su hijo sí')
-    comprobar('Parte I' in ci.texto_capitulo(ruta10, e10, 0) and 'Texto del capítulo.' in ci.texto_capitulo(ruta10, e10, 0),
-              'elegir «Parte I» copia el texto de sus capítulos')
-
-    # 11) Flujo de copia (sin portapapeles ni aviso reales).
-    avisos, copiado = [], []
-    originales = ci.avisar, ci.al_portapapeles
-    ci.avisar = lambda mensaje, titulo='x': avisos.append(mensaje)
-    ci.al_portapapeles = lambda texto: copiado.append(texto)
-    try:
-        comprobar(ci.copiar_capitulo(ruta8, 0, ci.entradas_de(ruta8)), 'copiar_capitulo copia el capítulo')
-        comprobar('```' in copiado[-1] and '# no es capítulo' in copiado[-1], 'con su bloque de código dentro')
-        comprobar('Capítulo copiado' in avisos[-1], 'y avisa con el título')
-    finally:
-        ci.avisar, ci.al_portapapeles = originales
-
-    # 12) Los modos de consola: --indice copia títulos; --capitulo N copia el capítulo.
-    avisos, copiado = [], []
-    originales = ci.avisar, ci.al_portapapeles
-    ci.avisar = lambda mensaje, titulo='x': avisos.append(mensaje)
-    ci.al_portapapeles = lambda texto: copiado.append(texto)
-    try:
-        comprobar(ci.main(['--indice', ruta8]) == 0, '--indice copia sin ventana')
-        comprobar(copiado[-1] == 'Uno\nDos', 'solo los títulos, con su jerarquía')
-        comprobar(ci.main(['--capitulo', '1', ruta8]) == 0, '--capitulo 1 copia el capítulo 1')
-        comprobar(copiado[-1].startswith('Uno'), 'y es el capítulo pedido')
-    finally:
-        ci.avisar, ci.al_portapapeles = originales
-
-    # 13) El título del índice no coincide con el encabezado del cuerpo («Capítulo 2.»,
-    # «2. Capítulo segundo»): aun así debe cortarse bien, sin arrastrar el otro capítulo.
-    opf13 = ('<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
-             '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>C</dc:title></metadata>'
-             '<manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
-             '<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>'
-             '<spine><itemref idref="c1"/></spine></package>')
-    nav13 = ('<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>'
-             '<nav epub:type="toc"><ol>'
-             '<li><a href="c1.xhtml">Capítulo 1</a></li><li><a href="c1.xhtml">Capítulo 2</a></li>'
-             '</ol></nav></body></html>')
-    ruta13 = epub('titulos-distintos.epub', opf13, {
-        'OEBPS/nav.xhtml': nav13,
-        'OEBPS/c1.xhtml': '<html><body><h1>Capítulo 1.</h1><p>Texto uno.</p>'
-                          '<h1>2. Capítulo segundo</h1><p>Texto dos.</p></body></html>'})
-    e13 = ci.entradas_de(ruta13)
-    t13_1 = ci.texto_capitulo(ruta13, e13, 0)
-    comprobar('Texto uno.' in t13_1 and 'Texto dos.' not in t13_1,
-              'con títulos distintos, el capítulo 1 no incluye el 2')
-    t13_2 = ci.texto_capitulo(ruta13, e13, 1)
-    comprobar('Texto dos.' in t13_2 and 'Texto uno.' not in t13_2,
-              'con títulos distintos, el capítulo 2 no incluye el 1')
-
-    # 14) Bloques div/br/td no deben pegarse.
-    ruta14 = os.path.join(carpeta, 'bloques.html')
-    with open(ruta14, 'w', encoding='utf-8') as f:
-        f.write('<html><body><h1>Uno</h1><div>linea uno</div><div>linea dos</div>'
-                '<p>a<br>b</p><table><tr><td>celda a</td><td>celda b</td></tr></table></body></html>')
-    e14 = ci.entradas_de(ruta14)
-    t14 = ci.texto_capitulo(ruta14, e14, 0)
-    comprobar('linea uno\n\nlinea dos' in t14, 'los div son bloques separados')
-    comprobar('a\n\nb' in t14, 'el br separa')
-    comprobar('celda acelda' not in t14 and 'celda a' in t14 and 'celda b' in t14, 'las celdas no se pegan')
-    comprobar('TituloPagina' not in t14, 'el <title> del head no entra en el texto')
-
-    # 15) Encabezados de texto plano y del HTML.
-    comprobar(ci._parece_encabezado('Libro segundo'), '«Libro segundo» es encabezado')
-    comprobar(ci._parece_encabezado('Capítulo primero'), '«Capítulo primero» es encabezado')
-    comprobar(not ci._parece_encabezado('Capítulo 1 fue el mejor.'), 'la prosa con punto final no lo es')
-    ruta15 = os.path.join(carpeta, 'con-br.html')
-    with open(ruta15, 'w', encoding='utf-8') as f:
-        f.write('<html><head><title>TituloPagina</title></head><body><h1>Uno<br>Dos</h1><p>x</p></body></html>')
-    comprobar(ci.entradas_de(ruta15)[0]['titulo'] == 'Uno Dos', 'un br dentro del h1 separa con espacio')
-    comprobar('TituloPagina' not in ci.texto_capitulo(ruta15, ci.entradas_de(ruta15), 0), 'sin el <title>')
-
-    # 16) XML con codificación declarada distinta de UTF-8.
-    raiz16 = ci._parse_xml(b'<?xml version="1.0" encoding="iso-8859-1"?><r>Cap\xedtulo</r>')
-    comprobar(raiz16.text == 'Capítulo', 'se respeta el encoding declarado')
-
-    # 17) Emparejar la fila leída por OCR con el título real (anticlick).
-    titulos = ['Contenido', '1. La superficie (yo y consciencia)', 'La ubicación del yo',
-               '2. El poblado interior (los complejos)', 'La irrupción de los complejos',
-               '3. Energía psíquica (teoría de la libido)',
-               '4. Las fronteras de la psique (instintos, arquetipos e inconsciente colectivo)']
-    i, p = ci._mejor_coincidencia('V 4. Las fronteras de la psique (instintos, arquetipos', titulos)
-    comprobar(i == 6, 'la fila truncada del OCR casa con su título')
-    i, p = ci._mejor_coincidencia('La irrupcion de los cormplejos', titulos)
-    comprobar(i == 4, 'el error de OCR casa con el título real')
-    i, p = ci._mejor_coincidencia('zz sin relacion alguna', titulos)
-    comprobar(i is None, 'una fila irreconocible no casa con nada')
-    # Fila leída del propio árbol de Sumatra (texto exacto + posición): sin OCR.
-    rep = ['Introducción', 'Notas', 'Capítulo 1', 'Notas', 'Capítulo 2']
-    comprobar(ci.emparejar_fila('Notas', 3, 5, rep) == 3, 'títulos repetidos: manda la posición (segunda «Notas»)')
-    comprobar(ci.emparejar_fila('Notas', 1, 5, rep) == 1, 'títulos repetidos: manda la posición (primera «Notas»)')
-    comprobar(ci.emparejar_fila('Capítulo 2', 3, 4, rep) == 4, 'sin mismo nº de filas: casa por texto')
-    comprobar(ci.emparejar_fila('Favorito cualquiera', 0, 5, rep) is None, 'fila que no es del libro: no casa')
+    comprobar(entorno.revisar_libro(libro, falso('normal.cmd', 'exit /b 0')) == libro, '0 = se abre tal cual')
+    comprobar(entorno.revisar_libro(libro, falso('pdf.cmd', f'echo {pdf_}\r\nexit /b 3')) == pdf_, '3 = el PDF elegido')
+    comprobar(entorno.revisar_libro(libro, falso('nada.cmd', 'exit /b 1')) is None, '1 = cancelado o resuelto')
+    comprobar(entorno.revisar_libro(libro, falso('roto.cmd', 'exit /b 7')) == libro, 'un fallo nunca impide abrir')
+    comprobar(entorno.revisar_libro(libro, os.path.join(TMP, 'no-existe.exe')) == libro, 'sin exe se abre igual')
 
 
 if __name__ == '__main__':

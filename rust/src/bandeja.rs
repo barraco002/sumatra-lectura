@@ -166,7 +166,16 @@ pub fn instalar(hwnd: HWND) -> Result<(), String> {
         }
         return Err("Windows no aceptó el icono en la bandeja".to_string());
     }
-    *TRAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(EstadoTray { hwnd: hwnd.0 as usize, icono: IconoSeguro(icono) });
+    let previo = TRAY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(EstadoTray { hwnd: hwnd.0 as usize, icono: IconoSeguro(icono) });
+    if let Some(viejo) = previo {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+            let _ = DestroyIcon(viejo.icono.0);
+        }
+    }
     Ok(())
 }
 
@@ -185,7 +194,7 @@ pub fn cambiar_paleta(paleta: crate::icono::Paleta) {
     nid.uFlags = NIF_ICON;
     nid.hIcon = nuevo;
     unsafe {
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
     let viejo = std::mem::replace(&mut estado.icono, IconoSeguro(nuevo));
     drop(guard);
@@ -198,7 +207,7 @@ pub fn cambiar_paleta(paleta: crate::icono::Paleta) {
 /// Aviso globo discreto tras una copia (o error con su causa exacta).
 pub fn aviso(titulo: &str, texto: &str, es_error: bool) {
     use windows::Win32::UI::Shell::{NIF_INFO, NIM_MODIFY, NOTIFY_ICON_INFOTIP_FLAGS};
-    let mut guard = TRAY.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = TRAY.lock().unwrap_or_else(|e| e.into_inner());
     let Some(estado) = guard.as_ref() else { return };
     let mut nid = nid_base(crate::arbol_sumatra::hw(estado.hwnd));
     nid.uFlags = NIF_INFO;
@@ -209,7 +218,7 @@ pub fn aviso(titulo: &str, texto: &str, es_error: bool) {
     // NIIF_INFO = 1, NIIF_ERROR = 3 (el campo es una enumeración, no máscara).
     nid.dwInfoFlags = NOTIFY_ICON_INFOTIP_FLAGS(if es_error { 3 } else { 1 });
     unsafe {
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -221,7 +230,7 @@ pub fn quitar() {
         let mut nid = nid_base(crate::arbol_sumatra::hw(estado.hwnd));
         nid.uFlags = windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(0);
         unsafe {
-            Shell_NotifyIconW(NIM_DELETE, &nid);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
             let _ = DestroyIcon(estado.icono.0);
         }
@@ -232,8 +241,8 @@ pub fn quitar() {
 /// mensajes, con el puntero sobre el icono.
 pub fn mostrar_menu(hwnd: HWND, x: i32, y: i32) -> Option<ComandoBandeja> {
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, MF_POPUP, MENU_ITEM_FLAGS, SetForegroundWindow,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+        AppendMenuW, CreatePopupMenu, DestroyMenu, MF_POPUP, MENU_ITEM_FLAGS, PostMessageW,
+        SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     };
     let textos: Vec<Vec<u16>> = [
         "Abrir Sumatra Libra",
@@ -254,7 +263,10 @@ pub fn mostrar_menu(hwnd: HWND, x: i32, y: i32) -> Option<ComandoBandeja> {
     let pc = |i: usize| PCWSTR(textos[i].as_ptr());
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        let subtema = CreatePopupMenu().ok()?;
+        let Ok(subtema) = CreatePopupMenu() else {
+            let _ = DestroyMenu(menu);
+            return None;
+        };
         let _ = AppendMenuW(subtema, MENU_ITEM_FLAGS(0), CMD_TEMA_CLARO as usize, pc(3));
         let _ = AppendMenuW(subtema, MENU_ITEM_FLAGS(0), CMD_TEMA_SEPIA as usize, pc(4));
         let _ = AppendMenuW(subtema, MENU_ITEM_FLAGS(0), CMD_TEMA_OSCURO as usize, pc(5));
@@ -273,8 +285,9 @@ pub fn mostrar_menu(hwnd: HWND, x: i32, y: i32) -> Option<ComandoBandeja> {
         let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_LOG as usize, pc(8));
         let _ = AppendMenuW(menu, windows::Win32::UI::WindowsAndMessaging::MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), CMD_SALIR as usize, pc(9));
-        SetForegroundWindow(hwnd);
+        let _ = SetForegroundWindow(hwnd);
         let eleccion = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, x, y, Some(0), hwnd, None).0;
+        let _ = PostMessageW(Some(hwnd), 0, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
         // DestroyMenu del menú padre destruye también el submenú adjunto.
         let _ = DestroyMenu(menu);
         match eleccion.max(0) as u32 {
