@@ -24,58 +24,81 @@ fn titulo_desde_nombre(ruta: &Path) -> (String, Vec<String>) {
     (titulo, if autor.is_empty() { Vec::new() } else { vec![autor] })
 }
 
-/// Extrae el valor de cadena JSON tras `"clave"` (con escapes), sin serde.
-fn json_cadena(json: &str, clave: &str) -> Option<String> {
-    let patron = format!("\"{clave}\"");
-    let ini = json.find(&patron)? + patron.len();
-    let resto = &json[ini..];
-    let dos_puntos = resto.find(':')?;
-    let mut chars = resto[dos_puntos + 1..].chars().peekable();
-    // Saltar espacios hasta la comilla inicial.
-    while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
-        chars.next();
+/// Autores de una entrada del visor: lista de cadenas o cadena separada por comas.
+fn autores_desde_valor(valor: Option<&serde_json::Value>) -> Vec<String> {
+    match valor {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(serde_json::Value::String(texto)) => texto
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
     }
-    if chars.next() != Some('"') {
-        return None;
+}
+
+/// Recientes del visor de calibre desde el contenido de viewer-webengine.json.
+/// Cada entrada aporta su propia ruta/título/autores, del mismo objeto, sin
+/// importar el orden de las claves. JSON inválido o sin historial: vacío.
+fn recientes_desde_json(json: &str) -> Vec<Reciente> {
+    // El visor puede guardar el archivo con BOM (indice.py lee utf-8-sig).
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
+    let Ok(valor) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(entradas) = valor
+        .get("session_data")
+        .and_then(|s| s.get("standalone_recently_opened"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut salida = Vec::new();
+    for entrada in entradas {
+        // Como leer_calibre: pathtoebook, o "key" si falta o viene vacío.
+        let ruta_texto = entrada
+            .get("pathtoebook")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                entrada
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            });
+        let Some(ruta_texto) = ruta_texto else { continue };
+        let ruta_path = PathBuf::from(ruta_texto);
+        let autores_json = autores_desde_valor(entrada.get("authors"));
+        let titulo_json = entrada
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim();
+        let (titulo, autores) = if !titulo_json.is_empty() {
+            // Con título del JSON, los autores son los del mismo objeto
+            // (antes quedaban vacíos aunque el JSON los trajera).
+            (titulo_json.to_string(), autores_json)
+        } else {
+            let (titulo_nombre, autores_nombre) = titulo_desde_nombre(&ruta_path);
+            let autores = if autores_json.is_empty() {
+                autores_nombre
+            } else {
+                autores_json
+            };
+            (titulo_nombre, autores)
+        };
+        salida.push(Reciente {
+            ruta: ruta_path,
+            titulo,
+            autores,
+        });
     }
-    let mut s = String::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(s),
-            '\\' => match chars.next() {
-                Some('n') => s.push('\n'),
-                Some('t') => s.push('\t'),
-                Some('r') => s.push('\r'),
-                Some('u') => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    if let Ok(v) = u32::from_str_radix(&hex, 16) {
-                        if (0xD800..0xDC00).contains(&v) {
-                            // Par surrogate: se intenta leer el bajo.
-                            let mut it = chars.clone();
-                            if it.next() == Some('\\') && it.next() == Some('u') {
-                                let hex2: String = it.by_ref().take(4).collect();
-                                if let Ok(v2) = u32::from_str_radix(&hex2, 16) {
-                                    let combinado = 0x10000 + ((v - 0xD800) << 10) + (v2.saturating_sub(0xDC00) & 0x3FF);
-                                    if let Some(ch) = char::from_u32(combinado) {
-                                        s.push(ch);
-                                        chars = it;
-                                        continue;
-                                    }
-                                }
-                            }
-                            s.push('\u{fffd}');
-                        } else if let Some(ch) = char::from_u32(v) {
-                            s.push(ch);
-                        }
-                    }
-                }
-                Some(otro) => s.push(otro),
-                None => break,
-            },
-            _ => s.push(c),
-        }
-    }
-    None
+    salida
 }
 
 /// Todos los `pathtoebook` del historial del visor de calibre, en su orden.
@@ -89,23 +112,7 @@ pub fn rutas_calibre(config_dir: Option<&Path>) -> Vec<Reciente> {
         });
     let ruta = base.join("viewer-webengine.json");
     let Ok(json) = std::fs::read_to_string(&ruta) else { return Vec::new() };
-    let mut salida = Vec::new();
-    let mut resto = json.as_str();
-    while let Some(pos) = resto.find("\"pathtoebook\"") {
-        let trozo = &resto[pos..];
-        if let Some(ruta_libro) = json_cadena(trozo, "pathtoebook") {
-            let titulo = json_cadena(trozo, "title").unwrap_or_default();
-            let ruta_path = PathBuf::from(&ruta_libro);
-            let (t, a) = if titulo.is_empty() {
-                titulo_desde_nombre(&ruta_path)
-            } else {
-                (titulo, Vec::new())
-            };
-            salida.push(Reciente { ruta: ruta_path, titulo: t, autores: a });
-        }
-        resto = &resto[pos + 1..];
-    }
-    salida
+    recientes_desde_json(&json)
 }
 
 /// El historial de Sumatra (ambos ajustes), del más reciente al más antiguo.
@@ -165,13 +172,70 @@ mod pruebas {
     use super::*;
 
     #[test]
-    fn json_y_titulo_desde_nombre() {
-        let json = r#"{"pathtoebook":"D:\\libros\\Niebla - Miguel de Unamuno.epub","title":"Niebla","authors":["Miguel de Unamuno"]}"#;
-        assert_eq!(json_cadena(json, "pathtoebook").as_deref(), Some(r"D:\libros\Niebla - Miguel de Unamuno.epub"));
-        assert_eq!(json_cadena(json, "title").as_deref(), Some("Niebla"));
+    fn titulo_antes_de_pathtoebook_se_asocia_a_su_objeto() {
+        // El parser anterior buscaba el siguiente "title" tras "pathtoebook":
+        // a la primera entrada le hubiera dado "Segundo libro".
+        let json = r#"{
+            "session_data": {
+                "standalone_recently_opened": [
+                    {"title":"Niebla","authors":["Miguel de Unamuno"],"pathtoebook":"D:\\libros\\Niebla - Miguel de Unamuno.epub"},
+                    {"title":"Segundo libro","authors":["Ana Autor"],"pathtoebook":"D:\\libros\\Segundo libro - Ana Autor.epub"}
+                ]
+            }
+        }"#;
+        let lista = recientes_desde_json(json);
+        assert_eq!(lista.len(), 2);
+        assert_eq!(lista[0].ruta, PathBuf::from(r"D:\libros\Niebla - Miguel de Unamuno.epub"));
+        assert_eq!(lista[0].titulo, "Niebla");
+        assert_eq!(lista[0].autores, vec!["Miguel de Unamuno".to_string()]);
+        assert_eq!(lista[1].titulo, "Segundo libro");
+        assert_eq!(lista[1].autores, vec!["Ana Autor".to_string()]);
+    }
+
+    #[test]
+    fn autores_como_cadena_y_ruta_por_key() {
+        // Sin pathtoebook se usa "key" (como leer_calibre); authors como
+        // cadena separada por comas se parte en la lista de autores.
+        let json = r#"{"session_data":{"standalone_recently_opened":[
+            {"title":"Niebla","authors":"Miguel de Unamuno, Otro Autor","key":"D:\\libros\\Niebla.epub"}
+        ]}}"#;
+        let lista = recientes_desde_json(json);
+        assert_eq!(lista.len(), 1);
+        assert_eq!(lista[0].ruta, PathBuf::from(r"D:\libros\Niebla.epub"));
+        assert_eq!(lista[0].titulo, "Niebla");
+        assert_eq!(
+            lista[0].autores,
+            vec!["Miguel de Unamuno".to_string(), "Otro Autor".to_string()]
+        );
+    }
+
+    #[test]
+    fn sin_titulo_usa_el_nombre_y_autores_json_si_hay() {
+        let json = r#"{"session_data":{"standalone_recently_opened":[
+            {"pathtoebook":"D:\\libros\\Niebla - Miguel de Unamuno.epub"},
+            {"pathtoebook":"D:\\libros\\Otro - Autor del Nombre.epub","authors":["Autor JSON"]}
+        ]}}"#;
+        let lista = recientes_desde_json(json);
+        assert_eq!(lista.len(), 2);
+        // Sin title ni authors en el JSON: título y autor salen del nombre.
+        assert_eq!(lista[0].titulo, "Niebla");
+        assert_eq!(lista[0].autores, vec!["Miguel de Unamuno".to_string()]);
+        // Sin title pero con authors en el JSON: el título sale del nombre
+        // y los autores del JSON.
+        assert_eq!(lista[1].titulo, "Otro");
+        assert_eq!(lista[1].autores, vec!["Autor JSON".to_string()]);
         let (t, a) = titulo_desde_nombre(Path::new(r"D:\libros\Niebla - Miguel de Unamuno.epub"));
         assert_eq!(t, "Niebla");
         assert_eq!(a, vec!["Miguel de Unamuno".to_string()]);
+    }
+
+    #[test]
+    fn json_invalido_o_sin_session_data_devuelve_vacio() {
+        assert!(recientes_desde_json("{no es json").is_empty());
+        assert!(recientes_desde_json("{}").is_empty());
+        assert!(recientes_desde_json(r#"{"session_data":{}}"#).is_empty());
+        assert!(recientes_desde_json(r#"{"session_data":{"standalone_recently_opened":{}}}"#).is_empty());
+        assert!(recientes_desde_json(r#"{"session_data":{"standalone_recently_opened":[{}]}}"#).is_empty());
     }
 
     #[test]

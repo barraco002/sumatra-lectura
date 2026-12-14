@@ -5,7 +5,12 @@
 //! Decisiones frente al Python (PyMuPDF): los marcadores válidos mandan; el
 //! recorte de la primera/última página busca la línea que contiene TODAS las
 //! palabras del título (prefiriendo la grafía exacta y la letra mayor), igual
-//! que `_rect_titulo(..., exigir_todo=True)`. Encima se quitan cabeceras/pies
+//! que `_rect_titulo(..., exigir_todo=True)`. Si ninguna línea sola las
+//! contiene, se prueba la ventana de 2 líneas consecutivas unidas por un
+//! espacio (título partido en dos líneas físicas) y se recorta desde la
+//! primera del par. NO se implementan los candidatos parciales del Python
+//! (primeros 40 caracteres, primeras 4 palabras, palabra más larga): todos
+//! los usos reales exigen todas las palabras. Encima se quitan cabeceras/pies
 //! repetidos en ≥3 páginas (salvo títulos del rango) y se unen los guiones
 //! de partición.
 
@@ -144,7 +149,10 @@ fn lineas_de_pagina(documento: &PdfDocument, indice: u32) -> Result<Vec<LineaPag
 }
 
 /// La línea del título «de verdad»: contiene todas las palabras del título;
-/// entre candidatas manda la grafía exacta y luego la letra mayor.
+/// entre candidatas manda la grafía exacta y luego la letra mayor. Si ninguna
+/// línea sola las contiene (título partido en 2 líneas físicas), se prueba
+/// la ventana de 2 líneas consecutivas unidas por un espacio y se devuelve
+/// la primera del par; manda la grafía exacta del par y luego su letra mayor.
 fn linea_del_titulo(lineas: &[LineaPagina], titulo: &str, desde: usize) -> Option<usize> {
     use crate::limpieza::{normalizar, tokens};
     let objetivo = tokens(titulo);
@@ -169,7 +177,30 @@ fn linea_del_titulo(lineas: &[LineaPagina], titulo: &str, desde: usize) -> Optio
             }
         }
     }
-    mejor.map(|(_, _, idx)| idx)
+    if let Some((_, _, idx)) = mejor {
+        return Some(idx);
+    }
+    // Ventana de 2 líneas: título partido entre dos líneas físicas.
+    let mut mejor_par: Option<(bool, f32, usize)> = None;
+    for idx in desde..lineas.len().saturating_sub(1) {
+        let unidas = format!("{} {}", lineas[idx].texto, lineas[idx + 1].texto);
+        let tokens_unidas = tokens(&unidas);
+        if !objetivo.iter().all(|t| tokens_unidas.contains(t)) {
+            continue;
+        }
+        let exacta = normalizar(&unidas) == titulo_norm;
+        let tamano = lineas[idx].tamano.max(lineas[idx + 1].tamano);
+        let candidato = (exacta, tamano, idx);
+        match mejor_par {
+            None => mejor_par = Some(candidato),
+            Some(actual) => {
+                if (candidato.0, candidato.1) > (actual.0, actual.1) {
+                    mejor_par = Some(candidato);
+                }
+            }
+        }
+    }
+    mejor_par.map(|(_, _, idx)| idx)
 }
 
 fn unir_lineas(lineas: &[LineaPagina], desde: usize, hasta: usize) -> String {
@@ -182,8 +213,9 @@ fn unir_lineas(lineas: &[LineaPagina], desde: usize, hasta: usize) -> String {
         .to_string()
 }
 
-/// Páginas `ini..=fin` (0-based) ya recortadas/limpias, como trozos.
-fn paginas_como_trozos(
+/// Páginas `ini..=fin` (0-based) ya recortadas/limpias: un texto por página.
+#[allow(clippy::too_many_arguments)]
+fn paginas_como_textos(
     documento: &PdfDocument,
     total: u32,
     ini: u32,
@@ -193,24 +225,27 @@ fn paginas_como_trozos(
     opciones: &OpcionesExtraccion,
     titulos_protegidos: &[String],
 ) -> Result<Vec<String>, String> {
-    let mut trozos: Vec<String> = Vec::new();
-    let mut crudas: Vec<Vec<String>> = Vec::new();
+    let mut planas: Vec<String> = Vec::new();
     for p in ini..=fin.min(total.saturating_sub(1)) {
         let lineas = lineas_de_pagina(documento, p)?;
         let mut desde = 0usize;
+        let mut ini_encontrado: Option<usize> = None;
         let mut hasta = lineas.len();
         if p == ini {
             if let Some(t) = titulo_ini {
                 if let Some(idx) = linea_del_titulo(&lineas, t, 0) {
                     desde = idx;
+                    ini_encontrado = Some(idx);
                 }
             }
         }
         if p == fin {
             if let Some(t) = titulo_fin {
                 // En la página de cierre que no es la de inicio el título del
-                // siguiente puede ser la primera línea: se busca desde 0.
-                let desde_cierre = if p == ini { desde + 1 } else { 0 };
+                // siguiente puede ser la primera línea: se busca desde 0. Si
+                // es la misma página, tras el título propio si apareció; si
+                // no apareció (como en el Python), desde el principio.
+                let desde_cierre = if p == ini { ini_encontrado.map(|i| i + 1).unwrap_or(0) } else { 0 };
                 if let Some(idx) = linea_del_titulo(&lineas, t, desde_cierre) {
                     // Solo recorta si el título del cierre aparece en esta llamada.
                     hasta = idx;
@@ -218,11 +253,9 @@ fn paginas_como_trozos(
             }
         }
         let texto = unir_lineas(&lineas, desde, hasta);
-        crudas.push(vec![texto]);
-        trozos.push(String::new());
+        planas.push(texto);
     }
     // Cabeceras/pies repetidos entre estas páginas (por líneas borde).
-    let planas: Vec<String> = crudas.iter().map(|c| c[0].clone()).collect();
     let limpias = if opciones.quitar_cabeceras && planas.len() >= 3 {
         crate::limpieza::quitar_repetidos(&planas, titulos_protegidos)
     } else {
@@ -233,14 +266,14 @@ fn paginas_como_trozos(
         if texto.trim().is_empty() {
             continue;
         }
-        let mut trozo = texto.clone();
+        let mut pagina = texto.clone();
         if opciones.unir_guiones {
-            trozo = crate::limpieza::unir_guiones(&trozo);
+            pagina = crate::limpieza::unir_guiones(&pagina);
         }
         if opciones.marcar_paginas {
-            trozo = format!("[p. {}]\n{trozo}", ini + n as u32 + 1);
+            pagina = format!("[p. {}]\n{pagina}", ini + n as u32 + 1);
         }
-        salida.push(trozo);
+        salida.push(pagina);
     }
     Ok(salida)
 }
@@ -277,21 +310,21 @@ pub fn texto_capitulo_pdf(
         .map_err(|e| format!("no pude abrir el PDF «{}»: {e}", ruta.display()))?;
     let total = documento.pages().len() as u32;
     let fin = super::cierre(entradas, i, incluir_hijos, |e| matches!(e.destino, Destino::Pagina(p) if p < total));
-    let protegidos: Vec<String> = entradas[i..]
-        .iter()
-        .take_while(|_| true)
-        .map(|e| e.titulo.clone())
-        .collect();
+    let protegidos: Vec<String> = entradas[i..].iter().map(|e| e.titulo.clone()).collect();
     let (hasta, titulo_fin_corte): (u32, Option<String>) = match fin {
         None => (total.saturating_sub(1), None),
         Some(f) => {
             let fp = match f.destino { Destino::Pagina(p) => p, _ => unreachable!() };
             if fp == ini {
                 // Dos capítulos en la misma página: hay que poder separar por título.
+                // Como en el Python, el título propio puede no aparecer (se
+                // busca el siguiente desde ahí o desde el principio); solo
+                // es error si el título del siguiente no se encuentra.
                 let lineas = lineas_de_pagina(&documento, ini)?;
                 let li = linea_del_titulo(&lineas, &entradas[i].titulo, 0);
-                let lf = li.and_then(|desde| linea_del_titulo(&lineas, &f.titulo, desde + 1));
-                if li.is_none() || lf.is_none() {
+                let desde = li.map(|d| d + 1).unwrap_or(0);
+                let lf = linea_del_titulo(&lineas, &f.titulo, desde);
+                if lf.is_none() {
                     return Err("no se puede separar este capítulo del siguiente en la misma página (los títulos del marcador no coinciden con los encabezados)".to_string());
                 }
                 (ini, Some(f.titulo.clone()))
@@ -302,7 +335,7 @@ pub fn texto_capitulo_pdf(
             }
         }
     };
-    let trozos = paginas_como_trozos(
+    let paginas = paginas_como_textos(
         &documento,
         total,
         ini,
@@ -312,7 +345,7 @@ pub fn texto_capitulo_pdf(
         opciones,
         &protegidos,
     )?;
-    Ok(con_titulo(&entradas[i].titulo, &crate::limpieza::limpiar_texto(&trozos.join("\n\n"))))
+    Ok(con_titulo(&entradas[i].titulo, &crate::limpieza::limpiar_texto(&paginas.join("\n\n"))))
 }
 
 /// Texto de las páginas `ini..=fin` (1-based, inclusivo) de un PDF.
@@ -334,8 +367,8 @@ pub fn texto_paginas(
         return Err(format!("el PDF tiene {total} páginas: la página {ini_1} no existe"));
     }
     let fin = fin_1.min(total);
-    let trozos = paginas_como_trozos(&documento, total, ini_1 - 1, fin - 1, None, None, opciones, &[])?;
-    Ok(crate::limpieza::limpiar_texto(&trozos.join("\n\n")))
+    let paginas = paginas_como_textos(&documento, total, ini_1 - 1, fin - 1, None, None, opciones, &[])?;
+    Ok(crate::limpieza::limpiar_texto(&paginas.join("\n\n")))
 }
 
 /// ¿Hay `pdfium.dll` localizable (junto al exe o por la variable de entorno)?
@@ -392,5 +425,73 @@ mod pruebas {
         assert!(rango.contains("psíquica"), "{rango}");
         let fuera = texto_paginas(&ruta, 99, 100, &opciones);
         assert!(fuera.is_err());
+    }
+
+    #[test]
+    fn marcadores_sin_destino_se_descartan() {
+        // G2 (P2 mínimo fabricable): «Lejos» (destino perdido al borrar su
+        // página) y «Roto» (página −1) vienen en el fixture como −1: no son
+        // entradas ni cortan el capítulo «Uno».
+        let ruta = fixture("marcadores-invalidos.pdf");
+        assert!(ruta.is_file(), "falta el fixture tests/fixtures/marcadores-invalidos.pdf");
+        let entradas = entradas_pdf(&ruta).unwrap();
+        let titulos: Vec<&str> = entradas.iter().map(|e| e.titulo.as_str()).collect();
+        assert_eq!(titulos, vec!["Uno", "Dos"], "{titulos:?}");
+        let opciones = OpcionesExtraccion::default();
+        let uno = texto_capitulo_pdf(&ruta, &entradas, 0, true, &opciones).unwrap();
+        assert!(uno.contains("Cuerpo de Uno."), "{uno}");
+        assert!(!uno.contains("Cuerpo de Dos."), "solo corta el «Dos» válido: {uno}");
+        let dos = texto_capitulo_pdf(&ruta, &entradas, 1, true, &opciones).unwrap();
+        assert!(dos.contains("Cuerpo de Dos."), "{dos}");
+    }
+
+    #[test]
+    fn prosa_mayuscula_no_roba_el_recorte() {
+        // G3 (P3): «La casa…» en prosa no debe confundirse con el título «Casa».
+        let ruta = fixture("mayusculas.pdf");
+        assert!(ruta.is_file(), "falta el fixture tests/fixtures/mayusculas.pdf");
+        let entradas = entradas_pdf(&ruta).unwrap();
+        let texto = texto_capitulo_pdf(&ruta, &entradas, 0, true, &OpcionesExtraccion::default()).unwrap();
+        assert!(texto.starts_with("Casa"), "{texto}");
+        assert!(!texto.contains("La casa"), "{texto}");
+    }
+
+    #[test]
+    fn titulos_distintos_en_la_misma_pagina() {
+        // G4 (P5): el marcador dice «Capítulo 2» y el encabezado «2. Capítulo
+        // segundo», en la misma página que el capítulo 1.
+        let ruta = fixture("titulos-distintos.pdf");
+        assert!(ruta.is_file(), "falta el fixture tests/fixtures/titulos-distintos.pdf");
+        let entradas = entradas_pdf(&ruta).unwrap();
+        let opciones = OpcionesExtraccion::default();
+        let t1 = texto_capitulo_pdf(&ruta, &entradas, 0, true, &opciones).unwrap();
+        assert!(t1.contains("Texto del capítulo uno."), "{t1}");
+        assert!(!t1.contains("TEXTO DEL CAPÍTULO DOS."), "{t1}");
+        let t2 = texto_capitulo_pdf(&ruta, &entradas, 1, true, &opciones).unwrap();
+        assert!(t2.contains("TEXTO DEL CAPÍTULO DOS."), "{t2}");
+        assert!(!t2.contains("Texto del capítulo uno."), "{t2}");
+    }
+
+    #[test]
+    fn cola_en_la_pagina_siguiente_se_incluye_recortada() {
+        // G5 (P6): la cola del capítulo 1 está en la página donde empieza el 2.
+        let ruta = fixture("cola.pdf");
+        assert!(ruta.is_file(), "falta el fixture tests/fixtures/cola.pdf");
+        let entradas = entradas_pdf(&ruta).unwrap();
+        let t = texto_capitulo_pdf(&ruta, &entradas, 0, true, &OpcionesExtraccion::default()).unwrap();
+        assert!(t.contains("COLA DEL CAPÍTULO UNO."), "la cola no se pierde: {t}");
+        assert!(!t.contains("Cuerpo del capítulo dos."), "ni se cuela el siguiente: {t}");
+    }
+
+    #[test]
+    fn titulo_partido_en_dos_lineas_recorta() {
+        // G6: el título va partido en 2 líneas físicas; la ventana de pares
+        // debe recortar desde la primera y no quedarse con el texto previo.
+        let ruta = fixture("titulo-partido.pdf");
+        assert!(ruta.is_file(), "falta el fixture tests/fixtures/titulo-partido.pdf");
+        let entradas = entradas_pdf(&ruta).unwrap();
+        let texto = texto_capitulo_pdf(&ruta, &entradas, 0, true, &OpcionesExtraccion::default()).unwrap();
+        assert!(texto.contains("Cuerpo del capítulo partido."), "{texto}");
+        assert!(!texto.contains("Texto previo al título partido."), "{texto}");
     }
 }

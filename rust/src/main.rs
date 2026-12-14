@@ -17,7 +17,9 @@ const USO: &str = "Sumatra Libra (sumatra-libra.exe)\n\
   (sin argumentos)   abre SumatraPDF instalado y asegura el daemon\n\
   daemon             demonio residente (bandeja, clic derecho, Ctrl+Alt+C/T/D)\n\
   lanzar [archivo]   abre Sumatra con el perfil verificado\n\
-  copiar-capitulo    elige un capítulo y lo copia (selector)\n\
+  copiar-capitulo [libro] [capitulo]
+                     elige un capítulo y lo copia (selector); con el número
+                     1-based copia ese capítulo sin ventana\n\
   copiar-indice      copia solo los títulos del índice\n\
   tema default|papel|noche|ciclar [--scrollbars=overlay] [--seleccion]\n\
                      default = tu perfil capturado tal cual; papel (Light Warm)\n\
@@ -71,7 +73,7 @@ fn adjuntar_consola() {
                 continue;
             }
             let mango = CreateFileA(
-                b"CONOUT$\0".as_ptr(),
+                c"CONOUT$".as_ptr().cast::<u8>(),
                 generico_escribir,
                 compartir_lectura_escritura,
                 std::ptr::null_mut(),
@@ -151,12 +153,79 @@ fn asegurar_ruta(args: &[String], posicion: usize) -> Option<PathBuf> {
         .filter(|p| p.is_file())
 }
 
-fn resolver_libro(args: &[String], posicion: usize) -> Option<PathBuf> {
-    asegurar_ruta(args, posicion).or_else(win32_focus::libro_actual)
+/// El libro sobre el que operar. Con argumento de ruta explícito: ese archivo
+/// si existe, o error con el argumento tal cual si no es un archivo (nunca se
+/// cae en silencio al libro abierto en Sumatra: copiaría otro libro). Sin
+/// argumento de ruta (nada, o una bandera), el libro abierto ahora.
+fn resolver_libro(args: &[String], posicion: usize) -> Result<Option<PathBuf>, String> {
+    resolver_con_respaldo(args, posicion, win32_focus::libro_actual)
+}
+
+fn resolver_con_respaldo<F: FnOnce() -> Option<PathBuf>>(
+    args: &[String],
+    posicion: usize,
+    respaldo: F,
+) -> Result<Option<PathBuf>, String> {
+    match args.get(posicion) {
+        Some(pedido) if !pedido.starts_with('-') => {
+            let ruta = PathBuf::from(pedido);
+            if ruta.is_file() {
+                Ok(Some(ruta))
+            } else {
+                Err(pedido.clone())
+            }
+        }
+        _ => Ok(respaldo()),
+    }
 }
 
 fn comando_ayuda() -> &'static str {
     USO
+}
+
+/// Parsea `copiar-capitulo [libro] [capitulo]` en estricto posicional: el
+/// primer token es siempre la ruta pedida (None si se omite = el libro
+/// abierto en Sumatra; un «2» solitario es ruta, no capítulo) y el segundo,
+/// SIN filtrar guiones, el capítulo 1-based validado aquí: `-1`, `--2`, `0`,
+/// texto o desbordamiento son error (mensaje listo para avisar), nunca el
+/// flujo con selector. Un tercer token también es error de uso.
+fn parsear_copiar_capitulo(args: &[String]) -> Result<(Option<String>, Option<usize>), String> {
+    match (args.get(1).map(|s| s.as_str()), args.get(2).map(|s| s.as_str())) {
+        (None, None) => Ok((None, None)),
+        (Some(libro), None) => Ok((Some(libro.to_string()), None)),
+        (Some(libro), Some(capitulo)) if args.get(3).is_none() => {
+            Ok((Some(libro.to_string()), Some(numero_capitulo(capitulo)?)))
+        }
+        _ => Err("Uso: copiar-capitulo [libro] [capitulo] (capitulo = número 1-based según el índice).".to_string()),
+    }
+}
+
+fn numero_capitulo(token: &str) -> Result<usize, String> {
+    token
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| format!("«{token}» no es un número de capítulo válido (1-based, según el índice)."))
+}
+
+/// Texto (con el título antepuesto por el extractor) del capítulo `n`
+/// 1-based del índice de `ruta`: el núcleo de `copiar-capitulo … N`, sin
+/// ventana ni portapapeles. Error = mensaje listo para avisar.
+fn texto_capitulo_n(ruta: &Path, n: usize) -> Result<String, String> {
+    if n == 0 {
+        return Err("El número de capítulo es 1-based: el 0 no existe.".to_string());
+    }
+    let entradas = extractores::entradas_de(ruta)
+        .map_err(|e| format!("No se pudo leer el índice de «{}»:\n{e}", ruta.display()))?;
+    if n > entradas.len() {
+        return Err(format!(
+            "«{}» tiene {} entrada(s) en su índice: no hay capítulo {n}.",
+            ruta.display(),
+            entradas.len()
+        ));
+    }
+    extractores::texto_capitulo(ruta, &entradas, n - 1, &OpcionesExtraccion::default())
+        .map_err(|e| format!("No se pudo leer el capítulo {n} de «{}»:\n{e}", ruta.display()))
 }
 
 fn cmd_lanzar(args: &[String]) -> u8 {
@@ -208,10 +277,48 @@ fn cmd_lanzar(args: &[String]) -> u8 {
 }
 
 fn cmd_copiar_capitulo(args: &[String]) -> u8 {
-    let Some(ruta) = resolver_libro(args, 1) else {
-        avisar("No he podido saber qué libro tienes abierto en Sumatra.\nAbre el libro y vuelve a pulsar Ctrl+Alt+C.", "Sumatra Libra");
-        return 1;
+    let (pedida, capitulo) = match parsear_copiar_capitulo(args) {
+        Ok(pedido) => pedido,
+        Err(e) => {
+            avisar(&e, "Sumatra Libra");
+            return 1;
+        }
     };
+    let ruta = match pedida {
+        Some(p) if PathBuf::from(&p).is_file() => PathBuf::from(p),
+        Some(pedido) => {
+            avisar(&format!("No encuentro el libro:\n{pedido}"), "Sumatra Libra");
+            return 1;
+        }
+        None => match win32_focus::libro_actual() {
+            Some(ruta) => ruta,
+            None => {
+                avisar("No he podido saber qué libro tienes abierto en Sumatra.\nAbre el libro y vuelve a pulsar Ctrl+Alt+C.", "Sumatra Libra");
+                return 1;
+            }
+        },
+    };
+    if let Some(n) = capitulo {
+        // Capítulo directo (equivalente a `--capitulo N` del kit Python):
+        // sin selector, el texto sale de `texto_capitulo_n` y se entrega igual.
+        return match texto_capitulo_n(&ruta, n) {
+            Ok(texto) => {
+                let titulo = texto.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+                if texto.trim().is_empty() || texto.trim() == titulo {
+                    avisar(&format!("El capítulo {n} de «{}» no trae texto legible.", ruta.display()), "Sumatra Libra");
+                    1
+                } else if entregar(&texto, &ruta, titulo) {
+                    0
+                } else {
+                    1
+                }
+            }
+            Err(e) => {
+                avisar(&e, "Sumatra Libra");
+                1
+            }
+        };
+    }
     let entradas = match extractores::entradas_de(&ruta) {
         Ok(e) => e,
         Err(e) => {
@@ -228,8 +335,13 @@ fn cmd_copiar_capitulo(args: &[String]) -> u8 {
         .map(|e| format!("{}{}", "  ".repeat(e.nivel as usize), e.titulo))
         .collect();
     let nombre = ruta.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let Some(indice) = selector::elegir(&format!("Copiar capítulo — {nombre}"), &items) else {
-        return 0; // Esc: sin copia, sin aviso (como el kit Python)
+    let indice = match selector::decision_selector(selector::elegir(&format!("Copiar capítulo — {nombre}"), &items)) {
+        selector::DecisionSelector::Elegido(i) => i,
+        selector::DecisionSelector::Cancelado => return 0, // Esc: sin copia, sin aviso (como el kit Python)
+        selector::DecisionSelector::Fallo(e) => {
+            avisar(&e, "Sumatra Libra");
+            return 1;
+        }
     };
     let opciones = OpcionesExtraccion::default();
     match extractores::texto_capitulo(&ruta, &entradas, indice, &opciones) {
@@ -248,9 +360,16 @@ fn cmd_copiar_capitulo(args: &[String]) -> u8 {
 }
 
 fn cmd_copiar_indice(args: &[String]) -> u8 {
-    let Some(ruta) = resolver_libro(args, 1) else {
-        avisar("No he podido saber qué libro tienes abierto en Sumatra.\nAbre el libro y vuelve a pulsar Ctrl+Alt+T.", "Sumatra Libra");
-        return 1;
+    let ruta = match resolver_libro(args, 1) {
+        Ok(Some(ruta)) => ruta,
+        Ok(None) => {
+            avisar("No he podido saber qué libro tienes abierto en Sumatra.\nAbre el libro y vuelve a pulsar Ctrl+Alt+T.", "Sumatra Libra");
+            return 1;
+        }
+        Err(pedido) => {
+            avisar(&format!("No encuentro el libro:\n{pedido}"), "Sumatra Libra");
+            return 1;
+        }
     };
     let entradas = match extractores::entradas_de(&ruta) {
         Ok(e) => e,
@@ -353,8 +472,13 @@ fn cmd_recientes() -> u8 {
         return 1;
     }
     let items: Vec<String> = lista.iter().map(recientes::etiqueta).collect();
-    let Some(indice) = selector::elegir("Lecturas recientes — Sumatra Libra", &items) else {
-        return 0;
+    let indice = match selector::decision_selector(selector::elegir("Lecturas recientes — Sumatra Libra", &items)) {
+        selector::DecisionSelector::Elegido(i) => i,
+        selector::DecisionSelector::Cancelado => return 0, // Esc: silencio, como siempre
+        selector::DecisionSelector::Fallo(e) => {
+            avisar(&e, "Sumatra Libra");
+            return 1;
+        }
     };
     let Some(exe) = entorno::sumatra_para_leer() else {
         avisar("No encuentro SumatraPDF instalado.", "Sumatra Libra");
@@ -386,7 +510,10 @@ fn cmd_recientes() -> u8 {
 /// el código de salida dice qué hacer y, con 3, la ruta va por stdout.
 fn cmd_revisar(args: &[String]) -> u8 {
     let Some(ruta) = asegurar_ruta(args, 1) else {
-        return 0; // sin libro que revisar: que siga como siempre
+        // Sin argumento: 0 («que siga como siempre»). Con un argumento
+        // explícito que no es un archivo: 1 y nada por stdout, para que
+        // quien llama no confunda «no existe» con «ábrelo».
+        return if args.get(1).is_some() { 1 } else { 0 };
     };
     match guardia::revisar(&ruta) {
         guardia::Decision::Abrir(elegido) if elegido == ruta => 0,
@@ -606,4 +733,141 @@ fn main() -> ExitCode {
         }
     };
     ExitCode::from(codigo)
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn ruta_explicita_inexistente_no_cae_al_libro_actual() {
+        let consultado = Cell::new(false);
+        let actual = PathBuf::from(r"D:\abierto-13\Actual.epub");
+        let args = vec![
+            "copiar-capitulo".to_string(),
+            r"D:\no-existe-libra-13.epub".to_string(),
+        ];
+        let resultado = resolver_con_respaldo(&args, 1, || {
+            consultado.set(true);
+            Some(actual.clone())
+        });
+        assert_eq!(resultado, Err(r"D:\no-existe-libra-13.epub".to_string()));
+        assert!(!consultado.get(), "no debió consultar el libro abierto");
+    }
+
+    #[test]
+    fn ruta_explicita_existente_se_usa_sin_respaldo() {
+        let ruta = std::env::temp_dir().join(format!("libra-13-{}.epub", std::process::id()));
+        std::fs::write(&ruta, b"fixture").unwrap();
+        let consultado = Cell::new(false);
+        let args = vec!["copiar-indice".to_string(), ruta.to_string_lossy().into_owned()];
+        let resultado = resolver_con_respaldo(&args, 1, || {
+            consultado.set(true);
+            None
+        });
+        assert_eq!(resultado, Ok(Some(ruta.clone())));
+        assert!(!consultado.get());
+        let _ = std::fs::remove_file(ruta);
+    }
+
+    #[test]
+    fn sin_ruta_explicita_se_consulta_el_libro_actual() {
+        let actual = PathBuf::from(r"D:\abierto-13\Actual.epub");
+        for args in [
+            vec!["copiar-capitulo".to_string()],
+            vec!["copiar-capitulo".to_string(), "--loquesea".to_string()],
+        ] {
+            let resultado = resolver_con_respaldo(&args, 1, || Some(actual.clone()));
+            assert_eq!(resultado, Ok(Some(actual.clone())));
+        }
+        let resultado = resolver_con_respaldo(&["copiar-capitulo".to_string()], 1, || None);
+        assert_eq!(resultado, Ok(None));
+    }
+
+    #[test]
+    fn revisar_explicito_inexistente_devuelve_1_y_sin_argumento_0() {
+        // `revisar <libro>` con ruta explícita que no es un archivo: 1 y sin
+        // stdout (cmd_revisar no imprime en ese camino). Sin argumento: 0,
+        // «que siga como siempre». Con un archivo normal: 0.
+        assert_eq!(cmd_revisar(&args_de(&["revisar"])), 0);
+        assert_eq!(
+            cmd_revisar(&args_de(&["revisar", r"D:\sumatra-libra-no-existe-final\libro.epub"])),
+            1
+        );
+        let ruta = md_temporal("revisar");
+        assert_eq!(
+            cmd_revisar(&["revisar".to_string(), ruta.to_string_lossy().into_owned()]),
+            0
+        );
+        let _ = std::fs::remove_file(ruta);
+    }
+
+    fn md_temporal(nombre: &str) -> PathBuf {
+        let ruta = std::env::temp_dir()
+            .join(format!("sumatra-libra-g1-{nombre}-{}.md", std::process::id()));
+        std::fs::write(&ruta, "# Uno\n\nTexto uno.\n\n# Dos\n\nTexto dos.\n").unwrap();
+        ruta
+    }
+
+    fn args_de(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parsear_copiar_capitulo_casos() {
+        // G1: `copiar-capitulo [libro] [capitulo]` (N 1-based opcional).
+        assert_eq!(parsear_copiar_capitulo(&args_de(&["copiar-capitulo"])), Ok((None, None)));
+        assert_eq!(
+            parsear_copiar_capitulo(&args_de(&["copiar-capitulo", "libro.md"])),
+            Ok((Some("libro.md".to_string()), None))
+        );
+        assert_eq!(
+            parsear_copiar_capitulo(&args_de(&["copiar-capitulo", "libro.md", "2"])),
+            Ok((Some("libro.md".to_string()), Some(2)))
+        );
+        // Sin atajos: un solo posicional numérico es la RUTA, no el capítulo
+        // del libro abierto (la sintaxis estricta es [libro] [capitulo]).
+        assert_eq!(
+            parsear_copiar_capitulo(&args_de(&["copiar-capitulo", "2"])),
+            Ok((Some("2".to_string()), None))
+        );
+        assert_eq!(
+            parsear_copiar_capitulo(&args_de(&["copiar-capitulo", "0"])),
+            Ok((Some("0".to_string()), None))
+        );
+        assert!(parsear_copiar_capitulo(&args_de(&["copiar-capitulo", "libro.md", "0"])).is_err());
+        assert!(parsear_copiar_capitulo(&args_de(&["copiar-capitulo", "libro.md", "abc"])).is_err());
+        // La posición de capítulo NO se filtra por guiones: crudo a validar.
+        assert!(parsear_copiar_capitulo(&args_de(&["copiar-capitulo", "libro.md", "-1"])).is_err());
+        assert!(parsear_copiar_capitulo(&args_de(&["copiar-capitulo", "libro.md", "--2"])).is_err());
+        // Desbordamiento de usize: error, nunca panic.
+        assert!(parsear_copiar_capitulo(&args_de(&["copiar-capitulo", "libro.md", "99999999999999999999999"])).is_err());
+        assert!(parsear_copiar_capitulo(&args_de(&["copiar-capitulo", "libro.md", "2", "extra"])).is_err());
+    }
+
+    #[test]
+    fn texto_capitulo_n_casos() {
+        // Sin tocar el portapapeles real: solo el núcleo que produce texto.
+        let ruta = md_temporal("texto");
+        assert_eq!(texto_capitulo_n(&ruta, 1).unwrap(), "Uno\n\nTexto uno.");
+        assert_eq!(texto_capitulo_n(&ruta, 2).unwrap(), "Dos\n\nTexto dos.");
+        assert!(texto_capitulo_n(&ruta, 0).is_err(), "N=0 no existe (1-based)");
+        assert!(texto_capitulo_n(&ruta, 3).is_err(), "fuera de rango");
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn parsear_y_extraer_juntos() {
+        let ruta = md_temporal("combo");
+        let args = vec![
+            "copiar-capitulo".to_string(),
+            ruta.to_string_lossy().into_owned(),
+            "2".to_string(),
+        ];
+        let (pedida, n) = parsear_copiar_capitulo(&args).unwrap();
+        assert_eq!(pedida.as_deref(), Some(ruta.to_string_lossy().as_ref()));
+        assert_eq!(texto_capitulo_n(&PathBuf::from(pedida.unwrap()), n.unwrap()).unwrap(), "Dos\n\nTexto dos.");
+        let _ = std::fs::remove_file(&ruta);
+    }
 }

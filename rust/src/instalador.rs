@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 
 pub const APP_USER_MODEL_ID: &str = "SumatraLibra.Reader";
 
+/// Acceso de arranque del daemon legado en Python. Al instalar/reparar se
+/// retira: si quedara en la carpeta de arranque, al reiniciar Windows
+/// arrancarían los dos daemons (Python y Rust) a la vez.
+pub const ACCESO_LEGADO_ARRANQUE: &str = "Copiar capítulo (fondo).lnk";
+
 #[derive(Clone, Debug)]
 pub struct AccesoSpec {
     pub carpeta: PathBuf,
@@ -25,28 +30,57 @@ pub struct Chequeo {
     pub detalle: String,
 }
 
-/// Carpetas del usuario actual: `APPDATA` (Inicio), Escritorio y Startup.
+/// Carpetas del usuario actual: Inicio (Programs), Escritorio y Startup.
 pub struct CarpetasUsuario {
     pub inicio: PathBuf,
     pub escritorio: PathBuf,
     pub arranque: PathBuf,
 }
 
+/// Carpeta conocida de Windows (`SHGetKnownFolderPath`), liberando la
+/// memoria de COM. Ojo: respeta Escritorio/Inicio redirigidos por el usuario
+/// (OneDrive, carpeta movida), a diferencia de `%USERPROFILE%\Desktop`.
+fn carpeta_conocida(id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+    unsafe {
+        let ruta = SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let texto = ruta.to_string();
+        CoTaskMemFree(Some(ruta.0 as *const std::ffi::c_void));
+        texto.ok().map(PathBuf::from).filter(|p| !p.as_os_str().is_empty())
+    }
+}
+
 pub fn carpetas_usuario() -> CarpetasUsuario {
-    let appdata = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let programas = appdata
+    carpetas_desde(None, None, None)
+}
+
+/// Carpetas del usuario con overrides puntuales (para pruebas con carpetas
+/// temporales y para simular un Escritorio redirigido). `None` = carpeta
+/// conocida de Windows, con respaldo por entorno si la API falla: APPDATA
+/// para Inicio/Startup y `%USERPROFILE%\Desktop` para el Escritorio.
+pub fn carpetas_desde(
+    escritorio: Option<PathBuf>,
+    programas: Option<PathBuf>,
+    arranque: Option<PathBuf>,
+) -> CarpetasUsuario {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_Startup};
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
+    let programas_respaldo = appdata
         .join("Microsoft")
         .join("Windows")
         .join("Start Menu")
         .join("Programs");
-    let perfil = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
-    CarpetasUsuario {
-        arranque: programas.join("Startup"),
-        inicio: programas,
-        escritorio: perfil.join("Desktop"),
-    }
+    let programas = programas
+        .or_else(|| carpeta_conocida(&FOLDERID_Programs))
+        .unwrap_or(programas_respaldo);
+    let escritorio = escritorio.or_else(|| carpeta_conocida(&FOLDERID_Desktop)).unwrap_or_else(|| {
+        std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Desktop")
+    });
+    let arranque = arranque
+        .or_else(|| carpeta_conocida(&FOLDERID_Startup))
+        .unwrap_or_else(|| programas.join("Startup"));
+    CarpetasUsuario { inicio: programas, escritorio, arranque }
 }
 
 /// Los accesos que gestiona la suite. Todos apuntan a sumatra-libra.exe con
@@ -113,20 +147,65 @@ fn wchar(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Guardia RAII de COM: balancea cada `CoInitializeEx` exitoso con su
+/// `CoUninitialize` al salir del ámbito (también al salir con `?`). Si el
+/// apartamento ya estaba inicializado con otro modelo
+/// (RPC_E_CHANGED_MODE), no desinicializa nada: la inicialización ajena
+/// sigue suya.
+struct GuardiaCom {
+    activo: bool,
+}
+
+impl GuardiaCom {
+    fn iniciar() -> Self {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            // S_OK (0) o S_FALSE (1): esta llamada sumó una inicialización.
+            Self { activo: hr.0 == 0 || hr.0 == 1 }
+        }
+    }
+}
+
+impl Drop for GuardiaCom {
+    fn drop(&mut self) {
+        if self.activo {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Guardia RAII de un módulo cargado con `LoadLibraryExW`: lo libera
+/// (`FreeLibrary`) al salir del ámbito, también en salidas tempranas.
+struct GuardiaModulo(windows::Win32::Foundation::HMODULE);
+
+impl Drop for GuardiaModulo {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::FreeLibrary(self.0);
+        }
+    }
+}
+
+/// Clave `System.AppUserModel.ID` (pid 5), la misma en crear y en leer.
+fn clave_app_user_model() -> windows::Win32::Foundation::PROPERTYKEY {
+    windows::Win32::Foundation::PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+        pid: 5,
+    }
+}
+
 /// Crea (o recrea) un acceso directo a `spec.destino` con su icono embebido
 /// y AppUserModelID.
 pub fn crear_acceso(lnk: &Path, spec: &AccesoSpec) -> Result<(), String> {
-    use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
-    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-    use windows::core::{GUID, Interface, PCWSTR};
-    unsafe {
-        // Si la apartment ya estaba inicializada (otro modelo), se sigue igual.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    use windows::core::{Interface, PCWSTR};
+    // Declarada primero: su Drop corre al final, tras soltar los objetos COM.
+    let _com = GuardiaCom::iniciar();
     if let Some(padre) = lnk.parent() {
         std::fs::create_dir_all(padre).map_err(|e| format!("no pude crear {}: {e}", padre.display()))?;
     }
@@ -163,15 +242,19 @@ pub fn crear_acceso(lnk: &Path, spec: &AccesoSpec) -> Result<(), String> {
             .SetIconLocation(PCWSTR(destino_w.as_ptr()), 0)
             .map_err(|e| format!("{e}"))?;
         // AppUserModelID: System.AppUserModel.ID {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 5.
-        let clave = PROPERTYKEY {
-            fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
-            pid: 5,
-        };
-        if let Ok(propiedades) = enlace.cast::<windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore>() {
-            let valor = PROPVARIANT::from(APP_USER_MODEL_ID);
-            let _ = propiedades.SetValue(&clave, &valor);
-            let _ = propiedades.Commit();
-        }
+        // Sin AUMID el acceso no se agrupa con nuestra ventana: si esto falla,
+        // se dice en voz alta en vez de guardar un acceso a medias.
+        let clave = clave_app_user_model();
+        let propiedades = enlace
+            .cast::<windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore>()
+            .map_err(|e| format!("no pude leer las propiedades de {} (AppUserModelID): {e}", lnk.display()))?;
+        let valor = PROPVARIANT::from(APP_USER_MODEL_ID);
+        propiedades
+            .SetValue(&clave, &valor)
+            .map_err(|e| format!("no pude poner el AppUserModelID en {}: {e}", lnk.display()))?;
+        propiedades
+            .Commit()
+            .map_err(|e| format!("no pude guardar el AppUserModelID en {}: {e}", lnk.display()))?;
         let persistente: IPersistFile = enlace.cast().map_err(|e| format!("{e}"))?;
         persistente
             .Save(PCWSTR(ruta_w.as_ptr()), true)
@@ -184,13 +267,21 @@ pub fn crear_acceso(lnk: &Path, spec: &AccesoSpec) -> Result<(), String> {
     }
 }
 
-/// Destino y argumentos de un `.lnk` (IShellLinkW + IPersistFile::Load).
-pub fn leer_acceso(lnk: &Path) -> Option<(String, String)> {
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile, STGM};
+/// Lo que se lee de un `.lnk`: destino, argumentos y AppUserModelID
+/// (`None` si el acceso no tiene o no se pudo leer: `verificar` lo marca mal).
+struct AccesoLeido {
+    destino: String,
+    argumentos: String,
+    aumid: Option<String>,
+}
+
+fn leer_acceso_interno(lnk: &Path) -> Option<AccesoLeido> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows::core::{Interface, PCWSTR};
+    // Declarada primero: su Drop corre al final, tras soltar los objetos COM.
+    let _com = GuardiaCom::iniciar();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enlace: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let persistente: IPersistFile = enlace.cast().ok()?;
         let ruta = wchar(&lnk.to_string_lossy());
@@ -200,12 +291,52 @@ pub fn leer_acceso(lnk: &Path) -> Option<(String, String)> {
         let mut argumentos = vec![0u16; 2048];
         enlace.GetArguments(&mut argumentos).ok()?;
         let texto = |v: &[u16]| String::from_utf16_lossy(&v[..v.iter().position(|&c| c == 0).unwrap_or(v.len())]);
-        Some((texto(&destino), texto(&argumentos)))
+        let aumid = enlace
+            .cast::<windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore>()
+            .ok()
+            .and_then(|propiedades| {
+                let clave = clave_app_user_model();
+                let valor = propiedades.GetValue(&clave).ok()?;
+                let bstr = windows::core::BSTR::try_from(&valor).ok()?;
+                String::try_from(&bstr).ok()
+            });
+        Some(AccesoLeido { destino: texto(&destino), argumentos: texto(&argumentos), aumid })
     }
+}
+
+/// Destino y argumentos de un `.lnk` (IShellLinkW + IPersistFile::Load).
+pub fn leer_acceso(lnk: &Path) -> Option<(String, String)> {
+    leer_acceso_interno(lnk).map(|leido| (leido.destino, leido.argumentos))
 }
 
 fn ruta_de(spec: &AccesoSpec) -> PathBuf {
     spec.carpeta.join(&spec.nombre)
+}
+
+/// Ruta exacta del acceso de arranque legado (Python) en la carpeta de
+/// arranque del usuario (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`).
+pub fn ruta_legado_arranque(carpetas: &CarpetasUsuario) -> PathBuf {
+    carpetas.arranque.join(ACCESO_LEGADO_ARRANQUE)
+}
+
+/// Retira SOLO el acceso de arranque del daemon legado de Python y verifica
+/// su ausencia. Nada más de la carpeta de arranque se toca: el acceso Rust
+/// («Sumatra Libra (fondo).lnk») y los ajenos quedan intactos. Si no existe,
+/// nada que retirar (Ok); si no se puede borrar o sigue ahí, Err claro.
+pub fn eliminar_legado_arranque(carpetas: &CarpetasUsuario) -> Result<(), String> {
+    let ruta = ruta_legado_arranque(carpetas);
+    match std::fs::symlink_metadata(&ruta) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("no pude comprobar si existe {}: {e}", ruta.display())),
+        Ok(_) => {
+            std::fs::remove_file(&ruta)
+                .map_err(|e| format!("no pude retirar el acceso legado {}: {e}", ruta.display()))?;
+            if std::fs::symlink_metadata(&ruta).is_ok() {
+                return Err(format!("sigue existiendo {} tras retirarlo", ruta.display()));
+            }
+            Ok(())
+        }
+    }
 }
 
 // ------------------------------------------------------------------ clon con icono verde
@@ -319,7 +450,7 @@ fn enumerar_ids(modulo: windows::Win32::Foundation::HMODULE, tipo: u16) -> Vec<u
     use windows::Win32::System::LibraryLoader::EnumResourceNamesW;
     let mut ids: Vec<u16> = Vec::new();
     unsafe {
-        EnumResourceNamesW(Some(modulo), recurso_id(tipo), Some(cb_nombres), &mut ids as *mut _ as isize);
+        let _ = EnumResourceNamesW(Some(modulo), recurso_id(tipo), Some(cb_nombres), &mut ids as *mut _ as isize);
     }
     ids
 }
@@ -345,7 +476,6 @@ fn primer_lenguaje(
 
 /// (id del primer grupo de icono, nº de imágenes) de un PE, si tiene.
 pub fn primer_grupo_y_conteo(ruta: &Path) -> Option<(u16, usize)> {
-    use windows::Win32::Foundation::FreeLibrary;
     use windows::Win32::System::LibraryLoader::{
         FindResourceExW, LOAD_LIBRARY_AS_DATAFILE, LoadLibraryExW, LoadResource,
         LockResource, SizeofResource,
@@ -358,38 +488,132 @@ pub fn primer_grupo_y_conteo(ruta: &Path) -> Option<(u16, usize)> {
             LOAD_LIBRARY_AS_DATAFILE,
         )
         .ok()?;
+        // FreeLibrary al salir (también en las salidas tempranas de abajo).
+        let _guardia = GuardiaModulo(modulo);
         let grupos = enumerar_ids(modulo, RT_GRUPO_ICONO);
         let grupo = grupos.first().copied()?;
         let lengua = primer_lenguaje(modulo, RT_GRUPO_ICONO, grupo).unwrap_or(0x0409);
         let hrsrc = FindResourceExW(Some(modulo), recurso_id(RT_GRUPO_ICONO), recurso_id(grupo), lengua);
         if hrsrc.is_invalid() {
-            let _ = FreeLibrary(modulo);
             return None;
         }
         let tam = SizeofResource(Some(modulo), hrsrc) as usize;
-        let conteo = if tam >= 6 {
-            let global = LoadResource(Some(modulo), hrsrc).ok();
-            global.and_then(|g| {
-                let p = LockResource(g);
-                if p.is_null() {
-                    None
-                } else {
-                    let bytes = std::slice::from_raw_parts(p as *const u8, tam);
-                    Some(u16::from_le_bytes([bytes[4], bytes[5]]) as usize)
-                }
-            })
-        } else {
-            None
-        };
-        let _ = FreeLibrary(modulo);
-        conteo.map(|c| (grupo, c))
+        if tam < 6 {
+            return None;
+        }
+        let global = LoadResource(Some(modulo), hrsrc).ok()?;
+        let p = LockResource(global);
+        if p.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(p as *const u8, tam);
+        Some((grupo, u16::from_le_bytes([bytes[4], bytes[5]]) as usize))
     }
+}
+
+/// Imágenes del grupo principal de un PE: (ancho en píxeles, bytes de la
+/// imagen RT_ICON) de cada entrada del grupo. None si el PE no tiene grupo
+/// legible o alguna imagen referenciada no se puede leer.
+fn imagenes_grupo_principal(ruta: &Path) -> Option<Vec<(u32, Vec<u8>)>> {
+    use windows::Win32::System::LibraryLoader::{
+        FindResourceExW, LOAD_LIBRARY_AS_DATAFILE, LoadLibraryExW, LoadResource,
+        LockResource, SizeofResource,
+    };
+    fn recurso_bytes(
+        modulo: windows::Win32::Foundation::HMODULE,
+        tipo: u16,
+        nombre: u16,
+        lengua: u16,
+    ) -> Option<Vec<u8>> {
+        unsafe {
+            let hrsrc = FindResourceExW(Some(modulo), recurso_id(tipo), recurso_id(nombre), lengua);
+            if hrsrc.is_invalid() {
+                return None;
+            }
+            let tam = SizeofResource(Some(modulo), hrsrc) as usize;
+            let global = LoadResource(Some(modulo), hrsrc).ok()?;
+            let p = LockResource(global);
+            if p.is_null() {
+                return None;
+            }
+            // Copia: el puntero deja de valer en cuanto se libere el módulo.
+            Some(std::slice::from_raw_parts(p as *const u8, tam).to_vec())
+        }
+    }
+    let ruta_w: Vec<u16> = ruta.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let modulo = LoadLibraryExW(windows::core::PCWSTR(ruta_w.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE).ok()?;
+        let _guardia = GuardiaModulo(modulo);
+        let grupo = enumerar_ids(modulo, RT_GRUPO_ICONO).first().copied()?;
+        let lengua_grupo = primer_lenguaje(modulo, RT_GRUPO_ICONO, grupo).unwrap_or(0x0409);
+        let grupo_bytes = recurso_bytes(modulo, RT_GRUPO_ICONO, grupo, lengua_grupo)?;
+        if grupo_bytes.len() < 6 {
+            return None;
+        }
+        let conteo = u16::from_le_bytes([grupo_bytes[4], grupo_bytes[5]]) as usize;
+        if conteo == 0 || grupo_bytes.len() < 6 + 14 * conteo {
+            return None;
+        }
+        let mut imagenes = Vec::with_capacity(conteo);
+        for i in 0..conteo {
+            let e = &grupo_bytes[6 + 14 * i..20 + 14 * i];
+            let ancho = if e[0] == 0 { 256 } else { e[0] as u32 };
+            let id = u16::from_le_bytes([e[12], e[13]]);
+            let lengua = primer_lenguaje(modulo, RT_ICONO, id).unwrap_or(lengua_grupo);
+            let datos = recurso_bytes(modulo, RT_ICONO, id, lengua)?;
+            imagenes.push((ancho, datos));
+        }
+        Some(imagenes)
+    }
+}
+
+/// Compara el icono embebido del clon con el `.ico` esperado: mismo número
+/// de imágenes, mismos anchos y mismos bytes (ordenados, por si el grupo
+/// lista las imágenes en otro orden). Ok(nº de imágenes) si coinciden.
+fn comparar_icono_clon(ruta: &Path, ico_esperado: &[u8]) -> Result<usize, String> {
+    let mut esperadas: Vec<(u32, Vec<u8>)> =
+        parsear_ico(ico_esperado)?.into_iter().map(|img| (img.ancho, img.datos)).collect();
+    let mut reales = imagenes_grupo_principal(ruta)
+        .ok_or_else(|| format!("{} sin grupo de icono legible", ruta.display()))?;
+    esperadas.sort();
+    reales.sort();
+    if esperadas == reales {
+        Ok(reales.len())
+    } else {
+        Err(format!(
+            "el icono de {} no coincide con el .ico esperado (clon: {} imagenes, esperado: {})",
+            ruta.display(),
+            reales.len(),
+            esperadas.len()
+        ))
+    }
+}
+
+/// El `.ico` contra el que se compara el clon, buscado como en `crear_clon`:
+/// `assets/sumatra-libra.ico` subiendo desde el exe, el `.ico` junto al exe
+/// y, como respaldo (copias del exe en pruebas), junto al ejecutable actual.
+fn ico_esperado_para(exe: &Path) -> Option<PathBuf> {
+    if let Some(mut dir) = exe.parent().map(|p| p.to_path_buf()) {
+        for _ in 0..4 {
+            let candidata = dir.join("assets").join("sumatra-libra.ico");
+            if candidata.is_file() {
+                return Some(candidata);
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+    }
+    let junto = exe.with_file_name("sumatra-libra.ico");
+    if junto.is_file() {
+        return Some(junto);
+    }
+    ruta_icono_fuente()
 }
 
 /// Reemplaza el recurso de icono principal de un PE por las imágenes de
 /// nuestro `.ico`, sin tocar el resto del ejecutable (Begin/Update/End).
 pub fn reemplazar_icono(destino: &Path, ico: &[u8]) -> Result<(), String> {
-    use windows::Win32::Foundation::FreeLibrary;
     use windows::Win32::System::LibraryLoader::{
         BeginUpdateResourceW, EndUpdateResourceW, LOAD_LIBRARY_AS_DATAFILE,
         LoadLibraryExW, UpdateResourceW,
@@ -402,6 +626,8 @@ pub fn reemplazar_icono(destino: &Path, ico: &[u8]) -> Result<(), String> {
     let (mut grupo_id, mut lang_grupo, mut lang_iconos, mut viejos) = (1u16, 0x0409u16, 0x0409u16, Vec::new());
     unsafe {
         if let Ok(modulo) = LoadLibraryExW(PCWSTR(ruta_w.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE) {
+            // FreeLibrary al salir de este bloque, en todos los caminos.
+            let _guardia = GuardiaModulo(modulo);
             if let Some(g) = enumerar_ids(modulo, RT_GRUPO_ICONO).first().copied() {
                 grupo_id = g;
             }
@@ -411,7 +637,6 @@ pub fn reemplazar_icono(destino: &Path, ico: &[u8]) -> Result<(), String> {
                 .first()
                 .and_then(|id| primer_lenguaje(modulo, RT_ICONO, *id))
                 .unwrap_or(lang_grupo);
-            let _ = FreeLibrary(modulo);
         }
     }
 
@@ -479,8 +704,13 @@ pub fn reemplazar_icono(destino: &Path, ico: &[u8]) -> Result<(), String> {
             };
         }
     }
-    unsafe {
-        let _ = EndUpdateResourceW(hupd, error.is_some());
+    // Con error previo se descarta (true); sin él, un fallo al cerrar también
+    // es fallo: el PE podría quedar sin escribir o a medias.
+    let cierre = unsafe { EndUpdateResourceW(hupd, error.is_some()) };
+    if error.is_none() {
+        if let Err(e) = cierre {
+            error = Some(format!("no pude cerrar la actualización de recursos en {}: {e}", destino.display()));
+        }
     }
     match error {
         Some(e) => Err(e),
@@ -531,6 +761,11 @@ pub fn instalar(exe: &Path, carpetas: &CarpetasUsuario) -> Vec<(String, Result<(
             None
         }
     };
+    // Fuera el arranque legado de Python: que no convivan dos daemons.
+    resultados.push((
+        format!("Acceso legado de arranque retirado — {}", ruta_legado_arranque(carpetas).display()),
+        eliminar_legado_arranque(carpetas),
+    ));
     for spec in accesos(exe, clon.as_deref(), carpetas) {
         let lnk = ruta_de(&spec);
         resultados.push((format!("{} — {}", lnk.display(), spec.nombre), crear_acceso(&lnk, &spec)));
@@ -547,15 +782,44 @@ pub fn verificar(exe: &Path, carpetas: &CarpetasUsuario) -> Vec<Chequeo> {
     for spec in accesos(exe, clon.as_deref(), carpetas) {
         let lnk = ruta_de(&spec);
         let (ok, detalle) = if lnk.is_file() {
-            match leer_acceso(&lnk) {
-                Some((destino, argumentos))
-                    if destino.eq_ignore_ascii_case(&spec.destino.to_string_lossy()) && argumentos == spec.argumentos =>
+            match leer_acceso_interno(&lnk) {
+                Some(leido)
+                    if leido.destino.eq_ignore_ascii_case(&spec.destino.to_string_lossy())
+                        && leido.argumentos == spec.argumentos
+                        && leido.aumid.as_deref() == Some(APP_USER_MODEL_ID) =>
                 {
-                    (true, format!("{} → {} {}", lnk.display(), destino, argumentos))
+                    (
+                        true,
+                        format!(
+                            "{} → {} {} [AppUserModelID {}]",
+                            lnk.display(),
+                            leido.destino,
+                            leido.argumentos,
+                            APP_USER_MODEL_ID
+                        ),
+                    )
                 }
-                Some((destino, argumentos)) => (
+                Some(leido)
+                    if leido.destino.eq_ignore_ascii_case(&spec.destino.to_string_lossy())
+                        && leido.argumentos == spec.argumentos =>
+                {
+                    (
+                        false,
+                        format!(
+                            "{} apunta bien pero su AppUserModelID es {:?} (ejecuta «reparar»)",
+                            lnk.display(),
+                            leido.aumid
+                        ),
+                    )
+                }
+                Some(leido) => (
                     false,
-                    format!("{} apunta a «{destino} {argumentos}» (ejecuta «reparar»)", lnk.display()),
+                    format!(
+                        "{} apunta a «{} {}» (ejecuta «reparar»)",
+                        lnk.display(),
+                        leido.destino,
+                        leido.argumentos
+                    ),
                 ),
                 None => (false, format!("{} existe pero no se puede leer", lnk.display())),
             }
@@ -564,6 +828,18 @@ pub fn verificar(exe: &Path, carpetas: &CarpetasUsuario) -> Vec<Chequeo> {
         };
         chequeos.push(Chequeo { nombre: format!("Acceso {}", spec.nombre), ok, detalle });
     }
+    // Sin arranque legado de Python: solo debe quedar el acceso Rust.
+    let legado = ruta_legado_arranque(carpetas);
+    let legado_presente = std::fs::symlink_metadata(&legado).is_ok();
+    chequeos.push(Chequeo {
+        nombre: "Arranque legado (Python)".into(),
+        ok: !legado_presente,
+        detalle: if legado_presente {
+            format!("sigue {}: ejecuta «sumatra-libra.exe reparar» para retirarlo", legado.display())
+        } else {
+            format!("sin acceso legado en {}", legado.display())
+        },
+    });
     // Sumatra instalado + versión.
     match crate::entorno::sumatra_instalado() {
         Some(inst) => {
@@ -603,12 +879,29 @@ pub fn verificar(exe: &Path, carpetas: &CarpetasUsuario) -> Vec<Chequeo> {
             detalle: "no creada (no hace falta para leer a diario)".into(),
         }),
     }
-    // Clon con icono verde embebido (su ventana sale verde en la barra).
+    // Clon con icono verde embebido (su ventana sale verde en la barra): no
+    // basta con que tenga grupo; sus imágenes deben ser las del .ico esperado.
     match &clon {
         Some(ruta) => {
-            let (ok, detalle) = match primer_grupo_y_conteo(ruta) {
-                Some((_, conteo)) => (true, format!("{} (grupo de icono con {conteo} imagenes)", ruta.display())),
-                None => (false, format!("{} sin grupo de icono legible", ruta.display())),
+            let (ok, detalle) = match ico_esperado_para(exe) {
+                Some(ico_path) => match std::fs::read(&ico_path) {
+                    Ok(esperado) => match comparar_icono_clon(ruta, &esperado) {
+                        Ok(conteo) => (
+                            true,
+                            format!(
+                                "{} (grupo de icono con {conteo} imagenes, identico a {})",
+                                ruta.display(),
+                                ico_path.display()
+                            ),
+                        ),
+                        Err(e) => (false, format!("{e} — ejecuta «sumatra-libra.exe reparar»")),
+                    },
+                    Err(e) => (false, format!("no pude leer el .ico esperado {}: {e}", ico_path.display())),
+                },
+                None => (
+                    false,
+                    format!("{}: no encuentro el .ico esperado para comparar el clon", ruta.display()),
+                ),
             };
             chequeos.push(Chequeo { nombre: "Clon SumatraLibra.exe (icono verde)".into(), ok, detalle });
             // Si Sumatra se actualizó, el clon queda viejo: `reparar` lo rehace.
@@ -778,6 +1071,20 @@ fn chequeo_pesados() -> Chequeo {
 // Sin tilde: schtasks devuelve su salida en la página OEM de la consola.
 pub const TAREA_VIGIA: &str = "Sumatra Libra vigia";
 
+/// Decodifica la salida de schtasks: `/XML` sale en UTF-16; el resto sale
+/// en la página OEM de la consola, así que lo no UTF-16 se lee como UTF-8
+/// con respaldo cp1252 (`entorno::utf8_con_respaldo_cp1252`) en vez de
+/// perder los bytes altos como U+FFFD.
+fn decodificar_salida_schtasks(b: &[u8]) -> String {
+    if b.len() >= 2 && b.iter().skip(1).step_by(2).take(64).filter(|&&c| c == 0).count() > 16 {
+        let u: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&u).trim_start_matches('\u{feff}').to_string()
+    } else {
+        let sin_bom = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b);
+        crate::entorno::utf8_con_respaldo_cp1252(sin_bom)
+    }
+}
+
 fn schtasks(args: &[&str]) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     let salida = std::process::Command::new("schtasks.exe")
@@ -785,16 +1092,7 @@ fn schtasks(args: &[&str]) -> Result<String, String> {
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
         .map_err(|e| format!("no pude ejecutar schtasks: {e}"))?;
-    // /XML sale en UTF-16; el resto en la página de la consola.
-    let decodificar = |b: &[u8]| -> String {
-        if b.len() >= 2 && b.iter().skip(1).step_by(2).take(64).filter(|&&c| c == 0).count() > 16 {
-            let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            String::from_utf16_lossy(&u).trim_start_matches('\u{feff}').to_string()
-        } else {
-            String::from_utf8_lossy(b).into_owned()
-        }
-    };
-    let texto = decodificar(&salida.stdout) + &decodificar(&salida.stderr);
+    let texto = decodificar_salida_schtasks(&salida.stdout) + &decodificar_salida_schtasks(&salida.stderr);
     if salida.status.success() {
         Ok(texto)
     } else {
@@ -809,10 +1107,93 @@ pub fn registrar_vigia(exe: &Path) -> Result<(), String> {
     schtasks(&["/Create", "/TN", TAREA_VIGIA, "/SC", "MINUTE", "/MO", "10", "/TR", &accion, "/F"]).map(|_| ())
 }
 
-/// ¿Existe la tarea y apunta a este exe?
+fn buscar_subslice(aguja: &[u8], desde: usize, en: &[u8]) -> Option<usize> {
+    if aguja.is_empty() || desde > en.len() || en.len() - desde < aguja.len() {
+        return None;
+    }
+    (desde..=en.len() - aguja.len()).find(|&i| &en[i..i + aguja.len()] == aguja)
+}
+
+fn desescapar_xml(texto: &str) -> String {
+    texto
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Contenido de cada bloque `<etiqueta>…</etiqueta>` del XML (sin las
+/// etiquetas externas), ya desescapado. Suficiente para el XML de schtasks:
+/// no necesita namespace porque busca por nombre de etiqueta.
+fn bloques_xml(xml: &str, etiqueta: &str) -> Vec<String> {
+    // Minúsculas ASCII conservando los índices de byte del original.
+    let minuscula: Vec<u8> = xml.bytes().map(|b| b.to_ascii_lowercase()).collect();
+    let apertura = format!("<{}", etiqueta.to_ascii_lowercase());
+    let cierre = format!("</{}>", etiqueta.to_ascii_lowercase());
+    let mut bloques = Vec::new();
+    let mut pos = 0usize;
+    while let Some(inicio) = buscar_subslice(apertura.as_bytes(), pos, &minuscula) {
+        let tras_apertura = inicio + apertura.len();
+        // Tras el nombre debe venir `>` o atributos (espacio): si no, es otra etiqueta.
+        match minuscula.get(tras_apertura) {
+            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') => {}
+            _ => {
+                pos = tras_apertura;
+                continue;
+            }
+        }
+        let Some(rel) = minuscula[tras_apertura..].iter().position(|&b| b == b'>') else { break };
+        if minuscula.get(tras_apertura + rel - 1) == Some(&b'/') {
+            pos = tras_apertura + rel + 1;
+            continue;
+        }
+        let inicio_contenido = tras_apertura + rel + 1;
+        let Some(fin) = buscar_subslice(cierre.as_bytes(), inicio_contenido, &minuscula) else { break };
+        let contenido = String::from_utf8_lossy(&xml.as_bytes()[inicio_contenido..fin]).into_owned();
+        bloques.push(desescapar_xml(&contenido));
+        pos = fin + cierre.len();
+    }
+    bloques
+}
+
+fn contiene_token(texto: &str, buscado: &str) -> bool {
+    texto
+        .split_whitespace()
+        .any(|t| t.trim_matches('"').eq_ignore_ascii_case(buscado))
+}
+
+/// ¿El XML de `schtasks /Query /TN … /XML` describe NUESTRA tarea? Exige las
+/// tres cosas: un Exec cuyo Command es este exe, la acción `asegurar` y la
+/// periodicidad de 10 minutos (`PT10M`). Una subcadena de ruta ya no basta.
+fn xml_de_vigia_valida(xml: &str, exe: &Path) -> bool {
+    let periodo_ok = bloques_xml(xml, "Interval")
+        .iter()
+        .any(|t| t.trim().eq_ignore_ascii_case("PT10M"));
+    if !periodo_ok {
+        return false;
+    }
+    let exe_txt = exe.display().to_string().to_lowercase();
+    let ejecs = bloques_xml(xml, "Exec");
+    // Sin bloques Exec (XML mínimo en pruebas), se mira el documento entero.
+    let ambitos: Vec<String> = if ejecs.is_empty() { vec![xml.to_string()] } else { ejecs };
+    ambitos.iter().any(|ambito| {
+        let comando_ok = bloques_xml(ambito, "Command").iter().any(|c| {
+            let c = c.trim().trim_matches('"').to_lowercase();
+            c == exe_txt || c.contains(&exe_txt)
+        });
+        let accion_ok = contiene_token(
+            &bloques_xml(ambito, "Arguments").join(" "),
+            "asegurar",
+        ) || bloques_xml(ambito, "Command").iter().any(|c| contiene_token(c, "asegurar"));
+        comando_ok && accion_ok
+    })
+}
+
+/// ¿Existe la tarea, apunta a este exe y corre `asegurar` cada 10 minutos?
 pub fn vigia_registrada(exe: &Path) -> bool {
     schtasks(&["/Query", "/TN", TAREA_VIGIA, "/XML"])
-        .map(|xml| xml.to_lowercase().contains(&exe.display().to_string().to_lowercase()))
+        .map(|xml| xml_de_vigia_valida(&xml, exe))
         .unwrap_or(false)
 }
 
@@ -845,7 +1226,18 @@ mod pruebas {
         let accesos_antes: Vec<&Chequeo> = antes.iter().filter(|c| c.nombre.starts_with("Acceso")).collect();
         assert!(accesos_antes.iter().all(|c| !c.ok), "sin accesos deben faltar: {:?}", accesos_antes.iter().map(|c| &c.nombre).collect::<Vec<_>>());
 
+        // El acceso de arranque del daemon legado (Python) debe retirarse al reparar.
+        let legado = carpetas.arranque.join("Copiar capítulo (fondo).lnk");
+        std::fs::create_dir_all(&carpetas.arranque).unwrap();
+        std::fs::write(&legado, b"acceso legado simulado").unwrap();
+        assert!(legado.is_file());
+
         let resultados = reparar(&exe, &carpetas);
+        assert!(
+            !std::fs::symlink_metadata(&legado).is_ok(),
+            "reparar debe retirar el acceso legado {}",
+            legado.display()
+        );
         // El clon puede faltar en máquinas sin Sumatra instalado: el resto debe ir bien.
         assert!(
             resultados.iter().all(|(n, r)| n.starts_with("Clon") || r.is_ok()),
@@ -862,6 +1254,37 @@ mod pruebas {
     }
 
     #[test]
+    fn eliminar_legado_arranque_solo_toca_su_ruta_exacta() {
+        let dir = std::env::temp_dir().join(format!("sumatra-libra-legado-exacto-{}", std::process::id()));
+        let carpetas = volcado(&dir);
+        std::fs::create_dir_all(&carpetas.arranque).unwrap();
+        // El legado y dos vecinos que deben quedar intactos.
+        let legado = ruta_legado_arranque(&carpetas);
+        assert_eq!(legado.file_name().unwrap(), ACCESO_LEGADO_ARRANQUE);
+        std::fs::write(&legado, b"legado").unwrap();
+        let rust_lnk = carpetas.arranque.join("Sumatra Libra (fondo).lnk");
+        let otro = carpetas.arranque.join("otro acceso.lnk");
+        std::fs::write(&rust_lnk, b"rust").unwrap();
+        std::fs::write(&otro, b"otro").unwrap();
+
+        eliminar_legado_arranque(&carpetas).unwrap();
+        assert!(!std::fs::symlink_metadata(&legado).is_ok(), "el legado debe desaparecer");
+        assert_eq!(std::fs::read(&rust_lnk).unwrap(), b"rust", "el acceso Rust no se toca");
+        assert_eq!(std::fs::read(&otro).unwrap(), b"otro", "ningún otro acceso se toca");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eliminar_legado_arranque_ausente_es_ok() {
+        let dir = std::env::temp_dir().join(format!("sumatra-libra-legado-ausente-{}", std::process::id()));
+        let carpetas = volcado(&dir);
+        // Ni siquiera existe la carpeta de arranque: nada que retirar.
+        eliminar_legado_arranque(&carpetas).unwrap();
+        assert!(!std::fs::symlink_metadata(ruta_legado_arranque(&carpetas)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reemplazar_icono_en_copia_de_exe() {
         // Copia del propio exe de pruebas: PE real con recursos.
         let origen = std::env::current_exe().unwrap();
@@ -873,6 +1296,234 @@ mod pruebas {
         assert!(grupo >= 1);
         assert_eq!(conteo, crate::icono::TAMANOS.len(), "el grupo debe referenciar nuestras 6 imagenes");
         let _ = std::fs::remove_file(&copia);
+    }
+
+    /// Crea un `.lnk` a mano (sin pasar por `crear_acceso`): con el AUMID
+    /// indicado, o sin ninguno si `aumid` es None. Para probar que
+    /// `verificar` detecta accesos sin AUMID o con el AUMID equivocado.
+    fn crear_acceso_manual(lnk: &Path, spec: &AccesoSpec, aumid: Option<&str>) {
+        use windows::Win32::Foundation::PROPERTYKEY;
+        use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        use windows::core::{GUID, Interface, PCWSTR};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let enlace: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            let destino = wchar(&spec.destino.to_string_lossy());
+            let argumentos = wchar(&spec.argumentos);
+            enlace.SetPath(PCWSTR(destino.as_ptr())).unwrap();
+            enlace.SetArguments(PCWSTR(argumentos.as_ptr())).unwrap();
+            if let Some(aumid) = aumid {
+                let clave = PROPERTYKEY {
+                    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+                    pid: 5,
+                };
+                let propiedades = enlace
+                    .cast::<windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore>()
+                    .unwrap();
+                let valor = PROPVARIANT::from(aumid);
+                propiedades.SetValue(&clave, &valor).unwrap();
+                propiedades.Commit().unwrap();
+            }
+            let persistente: IPersistFile = enlace.cast().unwrap();
+            std::fs::create_dir_all(lnk.parent().unwrap()).unwrap();
+            persistente
+                .Save(PCWSTR(wchar(&lnk.to_string_lossy()).as_ptr()), true)
+                .unwrap();
+        }
+    }
+
+    fn chequeo_acceso(chequeos: &[Chequeo], lnk: &Path) -> Chequeo {
+        let ruta = lnk.display().to_string();
+        chequeos
+            .iter()
+            .find(|c| c.nombre.starts_with("Acceso") && c.detalle.contains(&ruta))
+            .cloned()
+            .unwrap_or_else(|| panic!("sin chequeo de acceso para {ruta} en {chequeos:?}"))
+    }
+
+    #[test]
+    fn verificar_detecta_acceso_sin_aumid_o_con_aumid_erroneo() {
+        let dir = std::env::temp_dir().join(format!("sumatra-libra-aumid-{}", std::process::id()));
+        let carpetas = volcado(&dir);
+        let exe = std::env::current_exe().unwrap();
+        let specs = accesos(&exe, None, &carpetas);
+        for spec in &specs {
+            crear_acceso(&ruta_de(spec), spec).unwrap();
+        }
+        let chequeos = verificar(&exe, &carpetas);
+        assert!(chequeo_acceso(&chequeos, &ruta_de(&specs[0])).ok, "control: recien creado debe dar OK");
+
+        // Sin AppUserModelID: FALLO aunque destino y argumentos sean correctos.
+        crear_acceso_manual(&ruta_de(&specs[0]), &specs[0], None);
+        let chequeos = verificar(&exe, &carpetas);
+        let c = chequeo_acceso(&chequeos, &ruta_de(&specs[0]));
+        assert!(!c.ok, "sin AUMID debe dar FALLO: {c:?}");
+
+        // Con otro AUMID: tambien FALLO.
+        crear_acceso_manual(&ruta_de(&specs[0]), &specs[0], Some("Otro.Programa"));
+        let chequeos = verificar(&exe, &carpetas);
+        let c = chequeo_acceso(&chequeos, &ruta_de(&specs[0]));
+        assert!(!c.ok, "con AUMID ajeno debe dar FALLO: {c:?}");
+
+        // Recreadolo bien vuelve a OK.
+        crear_acceso(&ruta_de(&specs[0]), &specs[0]).unwrap();
+        let chequeos = verificar(&exe, &carpetas);
+        assert!(chequeo_acceso(&chequeos, &ruta_de(&specs[0])).ok, "recreado con AUMID debe dar OK");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clon_con_icono_alterado_falla_en_verificar() {
+        let dir = std::env::temp_dir().join(format!("sumatra-libra-clon-alterado-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe_falso = dir.join("sumatra-libra.exe");
+        let clon = ruta_clon(&dir);
+        std::fs::copy(std::env::current_exe().unwrap(), &clon).unwrap();
+        let ico = std::fs::read(ruta_icono_fuente().expect("debe existir el .ico esperado")).unwrap();
+        reemplazar_icono(&clon, &ico).unwrap();
+        let carpetas = volcado(&dir.join("usuario"));
+        let chequeos = verificar(&exe_falso, &carpetas);
+        let c = chequeos
+            .iter()
+            .find(|c| c.nombre == "Clon SumatraLibra.exe (icono verde)")
+            .expect("chequeo del clon");
+        assert!(c.ok, "clon recien creado con el .ico esperado debe dar OK: {c:?}");
+
+        // Mismo PE, otro icono (otra paleta): el grupo existe, pero no es el nuestro.
+        reemplazar_icono(&clon, &crate::icono::generar(crate::icono::Paleta::Error)).unwrap();
+        let chequeos = verificar(&exe_falso, &carpetas);
+        let c = chequeos
+            .iter()
+            .find(|c| c.nombre == "Clon SumatraLibra.exe (icono verde)")
+            .expect("chequeo del clon");
+        assert!(!c.ok, "clon con el icono alterado debe dar FALLO: {c:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handles_no_crecen_tras_50_ciclos_crear_leer_acceso() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        fn contar_handles() -> u32 {
+            let mut n = 0u32;
+            unsafe {
+                GetProcessHandleCount(GetCurrentProcess(), &mut n).unwrap();
+            }
+            n
+        }
+        let dir = std::env::temp_dir().join(format!("sumatra-libra-handles-{}", std::process::id()));
+        let carpetas = volcado(&dir);
+        let exe = std::env::current_exe().unwrap();
+        let spec = &accesos(&exe, None, &carpetas)[0];
+        let lnk = ruta_de(spec);
+        // Calentamiento: primera carga de shell32/COM y similares.
+        for _ in 0..3 {
+            crear_acceso(&lnk, spec).unwrap();
+            assert!(leer_acceso(&lnk).is_some());
+        }
+        let antes = contar_handles() as i64;
+        for _ in 0..50 {
+            crear_acceso(&lnk, spec).unwrap();
+            assert!(leer_acceso(&lnk).is_some());
+        }
+        let despues = contar_handles() as i64;
+        let delta = despues - antes;
+        assert!(delta <= 12, "los handles crecieron demasiado en 50 ciclos: {antes} -> {despues} (delta {delta})");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reparar_con_escritorio_redirigido_simulado_deja_accesos_ok() {
+        // Escritorio redirigido simulado: una ruta que no es %USERPROFILE%\Desktop.
+        let dir = std::env::temp_dir().join(format!("sumatra-libra-redirigido-{}", std::process::id()));
+        let escritorio_redirigido = dir.join("PerfilRedirigido").join("MiEscritorio");
+        let carpetas = carpetas_desde(
+            Some(escritorio_redirigido.clone()),
+            Some(dir.join("Start Menu").join("Programs")),
+            Some(dir.join("Start Menu").join("Programs").join("Startup")),
+        );
+        let exe = std::env::current_exe().unwrap();
+        let resultados = reparar(&exe, &carpetas);
+        assert!(
+            resultados.iter().all(|(n, r)| n.starts_with("Clon") || r.is_ok()),
+            "{resultados:?}"
+        );
+        for spec in accesos(&exe, None, &carpetas) {
+            assert!(ruta_de(&spec).is_file(), "{}", ruta_de(&spec).display());
+        }
+        assert!(escritorio_redirigido.join("Copiar capítulo.lnk").is_file());
+        let chequeos = verificar(&exe, &carpetas);
+        let malos: Vec<&Chequeo> = chequeos.iter().filter(|c| c.nombre.starts_with("Acceso") && !c.ok).collect();
+        assert!(malos.is_empty(), "con el Escritorio redirigido, tras reparar todo acceso OK: {malos:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn carpetas_usuario_usa_carpetas_conocidas() {
+        use windows::Win32::UI::Shell::FOLDERID_Desktop;
+        let reales = carpetas_usuario();
+        if let Some(escritorio) = carpeta_conocida(&FOLDERID_Desktop) {
+            assert_eq!(reales.escritorio, escritorio, "el Escritorio debe salir de la carpeta conocida");
+        }
+        // Sin overrides, el seam coincide con carpetas_usuario().
+        let desde_seam = carpetas_desde(None, None, None);
+        assert_eq!(desde_seam.inicio, reales.inicio);
+        assert_eq!(desde_seam.escritorio, reales.escritorio);
+        assert_eq!(desde_seam.arranque, reales.arranque);
+    }
+
+    fn xml_vigia_ejemplo(exe: &Path, accion: &str, intervalo: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+             <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+             \x20<RegistrationInfo><URI>\\{TAREA_VIGIA}</URI></RegistrationInfo>\n\
+             \x20<Triggers><TimeTrigger><StartBoundary>2026-01-01T00:00:00</StartBoundary>\
+             <Repetition><Interval>{intervalo}</Interval><StopAtEndOfDuration>true</StopAtEndOfDuration></Repetition>\
+             </TimeTrigger></Triggers>\n\
+             \x20<Actions Context=\"Author\"><Exec><Command>{}</Command><Arguments>{accion}</Arguments></Exec></Actions>\n\
+             </Task>",
+            exe.display()
+        )
+    }
+
+    #[test]
+    fn xml_vigia_exige_asegurar_y_periodo_de_10_minutos() {
+        let exe = Path::new(r"D:\kit\sumatra-libra.exe");
+        assert!(xml_de_vigia_valida(&xml_vigia_ejemplo(exe, "asegurar", "PT10M"), exe));
+        assert!(
+            !xml_de_vigia_valida(&xml_vigia_ejemplo(exe, "daemon", "PT10M"), exe),
+            "sin la accion asegurar no vale aunque el exe coincida"
+        );
+        assert!(
+            !xml_de_vigia_valida(&xml_vigia_ejemplo(exe, "asegurar", "PT1H"), exe),
+            "sin periodicidad de 10 minutos no vale"
+        );
+        assert!(
+            !xml_de_vigia_valida(&xml_vigia_ejemplo(exe, "asegurar", "PT10M"), Path::new(r"D:\otro\sumatra-libra.exe")),
+            "con otro exe no vale"
+        );
+        assert!(
+            !xml_de_vigia_valida("ERROR: no se encuentra el archivo especificado.", exe),
+            "salida que no es XML no vale"
+        );
+    }
+
+    #[test]
+    fn decodificar_salida_schtasks_trata_lo_no_utf16_como_oem() {
+        // UTF-16LE con BOM (asi sale /XML): se decodifica igual que antes.
+        let texto = "<Task>asegurar</Task>";
+        let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
+        utf16.extend(texto.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        assert_eq!(decodificar_salida_schtasks(&utf16), texto);
+        // UTF-8 valido se conserva tal cual.
+        assert_eq!(decodificar_salida_schtasks("capítulo".as_bytes()), "capítulo");
+        // Bytes sueltos de la pagina OEM/ANSI: respaldo cp1252, sin U+FFFD.
+        let crudo: &[u8] = b"sin contrase\xf1a \x93vig\xeda\x94";
+        assert_eq!(decodificar_salida_schtasks(crudo), crate::entorno::utf8_con_respaldo_cp1252(crudo));
+        assert!(decodificar_salida_schtasks(crudo).contains('ñ'));
     }
 }
 

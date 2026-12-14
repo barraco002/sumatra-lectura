@@ -141,8 +141,8 @@ pub fn normalizar_espacios(texto: &str) -> String {
 pub fn quitar_repetidos(paginas: &[String], titulos_protegidos: &[String]) -> Vec<String> {
     let protegidos: HashSet<String> = titulos_protegidos.iter().map(|t| normalizar(t)).collect();
     let mut conteo: HashMap<String, usize> = HashMap::new();
-    let primera = |pg: &str| pg.lines().find(|l| !l.trim().is_empty()).map(|l| normalizar(l));
-    let ultima = |pg: &str| pg.lines().rev().find(|l| !l.trim().is_empty()).map(|l| normalizar(l));
+    let primera = |pg: &str| pg.lines().find(|l| !l.trim().is_empty()).map(normalizar);
+    let ultima = |pg: &str| pg.lines().rev().find(|l| !l.trim().is_empty()).map(normalizar);
     for pg in paginas {
         let mut vistas = HashSet::new();
         if let Some(l) = primera(pg) {

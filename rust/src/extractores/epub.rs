@@ -87,7 +87,7 @@ fn decodificar_bytes_xml(datos: &[u8]) -> String {
     if datos.starts_with(&[0x3C, 0x00]) || datos.starts_with(&[0x00, 0x3C]) {
         let be = datos[0] == 0;
         let u16s: Vec<u16> = datos
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
             .collect();
         return String::from_utf16_lossy(&u16s);
@@ -109,7 +109,7 @@ fn decodificar_bytes_xml(datos: &[u8]) -> String {
             return datos.iter().map(|&b| crate::entorno::cp1252_char(b)).collect();
         }
         if n.contains("utf-16") {
-            let u16s: Vec<u16> = datos.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let u16s: Vec<u16> = datos.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             return String::from_utf16_lossy(&u16s);
         }
     }
@@ -648,19 +648,38 @@ fn extraer_epub(ruta: &Path, ini: &Entrada, ini_abre: bool, fin: Option<(&Entrad
     };
     let fin = fin.map(|(f, _)| f);
     let mut partes: Vec<String> = Vec::new();
+    // Ningún documento del rango se salta en silencio: si falta alguno, la
+    // copia saldría incompleta y el error nombra cada omitido y su motivo.
+    let mut omitidos: Vec<String> = Vec::new();
     for s in ini_spine..=ultimo {
         if s < 0 || s as usize >= documentos.len() {
+            omitidos.push(format!("no se pudo leer el documento {} del lomo: fuera del EPUB", s + 1));
             continue;
         }
-        let Some(nombre) = documentos[s as usize].as_ref() else { continue };
-        let Ok(datos) = leer_archivo(&mut z, nombre) else { continue };
+        let Some(nombre) = documentos[s as usize].as_ref() else {
+            omitidos.push(format!(
+                "no se pudo leer «{}»: falta en el manifiesto del EPUB",
+                man.spine[s as usize]
+            ));
+            continue;
+        };
+        let datos = match leer_archivo(&mut z, nombre) {
+            Ok(datos) => datos,
+            Err(e) => {
+                omitidos.push(e);
+                continue;
+            }
+        };
         let txt = preparar_xml(&datos);
         let doc = match parse_xml(&txt) {
             Ok(doc) => doc,
             // El documento donde empieza el capítulo no se puede saltar: sin
             // él solo quedaría el título y el aviso no diría por qué.
             Err(e) if s == ini_spine => return Err(format!("no se pudo leer «{nombre}»: {e}")),
-            Err(_) => continue,
+            Err(e) => {
+                omitidos.push(format!("no se pudo leer «{nombre}»: {e}"));
+                continue;
+            }
         };
         let mut ini_el: Option<roxmltree::NodeId> = None;
         let mut fin_el: Option<roxmltree::NodeId> = None;
@@ -682,6 +701,11 @@ fn extraer_epub(ruta: &Path, ini: &Entrada, ini_abre: bool, fin: Option<(&Entrad
                     .find(|e| e.is_element() && matches!(local(*e), "h1" | "h2" | "h3" | "h4" | "h5" | "h6"))
                     .map(|e| e.id());
                 if fin_el.is_none() {
+                    // Sin encabezado donde cortar, este documento tampoco
+                    // puede omitirse en silencio.
+                    omitidos.push(format!(
+                        "no se pudo leer «{nombre}»: no se encontró el comienzo del capítulo siguiente dentro del documento"
+                    ));
                     continue;
                 }
             }
@@ -693,6 +717,12 @@ fn extraer_epub(ruta: &Path, ini: &Entrada, ini_abre: bool, fin: Option<(&Entrad
         if !texto.is_empty() {
             partes.push(texto);
         }
+    }
+    if !omitidos.is_empty() {
+        return Err(format!(
+            "no se pudo completar la copia del capítulo; documentos omitidos: {}",
+            omitidos.join("; ")
+        ));
     }
     Ok(partes.join("\n\n"))
 }
@@ -998,6 +1028,31 @@ mod pruebas {
         assert!(t2.contains("Texto dos.") && !t2.contains("Texto uno."), "{t2}");
         let _ = std::fs::remove_file(&ruta13);
     }
+
+    /// Segundo documento del rango seleccionado inválido: no devolver una
+    /// copia parcial en `Ok` (Task 1.4); el error nombra el XHTML omitido.
+    #[test]
+    fn segundo_capitulo_invalido_devuelve_error() {
+        let opf = "<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\"><metadata/><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/><item id=\"c1\" href=\"c1.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"c2\" href=\"c2.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/><itemref idref=\"c2\"/></spine></package>";
+        let nav = "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><nav epub:type=\"toc\"><ol><li><a href=\"c1.xhtml\">Capítulo 1</a></li></ol></nav></body></html>";
+        let ruta = crear_epub(
+            "invalido-despues.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", opf),
+                ("OEBPS/nav.xhtml", nav),
+                (
+                    "OEBPS/c1.xhtml",
+                    "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>Capítulo 1</h1><p>Texto del capítulo uno.</p></body></html>",
+                ),
+                ("OEBPS/c2.xhtml", "<html><body><p>roto"),
+            ],
+        );
+        let entradas = entradas_epub(&ruta).unwrap();
+        let err = texto_capitulo_epub(&ruta, &entradas, 0, true).unwrap_err();
+        assert!(err.contains("c2.xhtml"), "{err}");
+        let _ = std::fs::remove_file(&ruta);
+    }
 }
 
 #[cfg(test)]
@@ -1013,6 +1068,15 @@ mod tests {
             v.extend(if be { u.to_be_bytes() } else { u.to_le_bytes() });
         }
         v
+    }
+
+    #[test]
+    fn iso_8859_1_declarado_se_decodifica() {
+        let mut datos = b"<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><r>Cap".to_vec();
+        datos.push(0xED); // «í» en latin-1: el byte a byte del caso B16.
+        datos.extend_from_slice(b"tulo</r>");
+        let texto = decodificar_bytes_xml(&datos);
+        assert!(texto.contains("Capítulo"), "{texto}");
     }
 
     #[test]

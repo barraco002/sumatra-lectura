@@ -74,7 +74,8 @@ fn icono_app() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
     use windows::Win32::UI::WindowsAndMessaging::{IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW};
     let modulo = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok()?;
     let inst = windows::Win32::Foundation::HINSTANCE(modulo.0);
-    let h = unsafe { LoadImageW(Some(inst), PCWSTR(1usize as *const u16), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR) }.ok()?;
+    // MAKEINTRESOURCE(1): codifica el id de recurso 1, no es un puntero real.
+    let h = unsafe { LoadImageW(Some(inst), PCWSTR(std::ptr::without_provenance::<u16>(1)), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR) }.ok()?;
     Some(windows::Win32::UI::WindowsAndMessaging::HICON(h.0))
 }
 
@@ -145,11 +146,13 @@ pub fn mostrar(d: Dialogo) -> Respuesta {
     let pie = d.pie.as_deref().map(anchos);
     let estado = RefCell::new(Estado { vigilante: d.vigilante, texto_actual: Vec::new() });
 
-    let mut cfg = TASKDIALOGCONFIG::default();
-    cfg.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
+    let mut cfg = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        ..Default::default()
+    };
     let mut banderas = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER;
     if let Some(icono) = icono_app() {
-        banderas = banderas | TDF_USE_HICON_MAIN;
+        banderas |= TDF_USE_HICON_MAIN;
         cfg.Anonymous1 = windows::Win32::UI::Controls::TASKDIALOGCONFIG_0 { hMainIcon: icono };
     }
     cfg.dwFlags = banderas;

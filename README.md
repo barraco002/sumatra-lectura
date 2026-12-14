@@ -39,13 +39,14 @@ Los colores salen del color de acento de Windows con el sistema de color de Mate
 - Empieza con el historial y las tapas del Sumatra instalado; desde ahí cada uno guarda lo suyo. Lecturas recientes y Alt+R abren los libros en Sumatra Lectura.
 - Cuando actualizas Sumatra, el acceso pone al día la copia la próxima vez que la abres.
 
-**Copiar capítulo al portapapeles** (`copiar_indice.py`)
+**Copiar capítulo al portapapeles** (`sumatra-libra.exe`)
 
-- Con un libro abierto en Sumatra (EPUB, PDF, Markdown, texto o HTML), **clic derecho sobre un capítulo en el índice** copia su texto entero al portapapeles, listo para pegar en Obsidian o Word. Con **Ctrl+Alt+C** se abre el índice en una ventanita para buscarlo por nombre (sin tildes vale).
+- Con un libro abierto en Sumatra (EPUB, PDF, Markdown, texto o HTML), **clic derecho sobre un capítulo en el índice** (menú del demonio) copia su texto entero al portapapeles, listo para pegar en Obsidian o Word. Con **Ctrl+Alt+C** se abre el índice en una ventanita para buscarlo por nombre (sin tildes vale).
 - Elige un capítulo con secciones y las incluye; elige una sección y para antes del capítulo siguiente. En PDF empieza en el título, no en el borde de la página.
 - Con **Ctrl+Alt+T** copias solo la lista de títulos.
+- Desde la consola: `sumatra-libra.exe copiar-capitulo [libro] [capitulo]` elige un capítulo y lo copia (con el número 1-based según el índice copia ese capítulo sin ventana); sin `libro` usa el libro abierto en Sumatra. `sumatra-libra.exe copiar-indice` copia solo los títulos del índice.
 - Detecta solo el libro que tienes en pantalla, aunque tengas varias ventanas de Sumatra abiertas, y funciona igual con la copia aparte y con el Sumatra instalado.
-- Un proceso en segundo plano arranca con Windows y escucha Ctrl+Alt+C; si algún día no responde, el acceso «Copiar capítulo» del escritorio lo abre a mano.
+- Un proceso en segundo plano (`sumatra-libra.exe daemon`, arranca con Windows) escucha Ctrl+Alt+C/T/D; si algún día no responde, el acceso «Copiar capítulo» del escritorio lo abre a mano.
 - La ventanita de Ctrl+Alt+C muestra los niveles del índice con sangría, cuenta los resultados del filtro («12 de 1.935»), se puede agrandar y acepta doble clic.
 
 **Libros demasiado grandes para Sumatra** (`sumatra-libra.exe`)
@@ -161,7 +162,7 @@ calibre-debug -e pruebas\pruebas.py
 calibre-debug -e pruebas\demo.py
 ```
 
-`pruebas.py` corre 24 pruebas en una carpeta temporal, sin tocar tu configuración. Las de PDF usan un Python del sistema con PyMuPDF (`pruebas/pdf_copiar_indice.py`), porque el de calibre no lo incluye; si no hay ninguno, la prueba falla avisando en vez de dar un falso «ok». calibre ejecuta Python con `-OO`, que elimina las sentencias `assert`, por eso las pruebas comprueban con `comprobar()`. `demo.py` regenera las capturas de la ventana con obras de dominio público.
+`pruebas.py` corre 31 pruebas en una carpeta temporal, sin tocar tu configuración. calibre ejecuta Python con `-OO`, que elimina las sentencias `assert`, por eso las pruebas comprueban con `comprobar()`. `demo.py` regenera las capturas de la ventana con obras de dominio público. Las pruebas del copiador de capítulos (EPUB, PDF, HTML, texto, selector y rangos de páginas) viven en Rust: `cargo test` en la carpeta `rust\` corre 123 pruebas.
 
 ## Variables de entorno
 

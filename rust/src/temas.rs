@@ -8,7 +8,7 @@
 //! - `papel`: `Theme = Light Warm` (tema nativo de la build 3.7.0.24414,
 //!   validado en sandbox: se retiene sin entrada en `Themes`).
 //! - `noche`: `Theme = Dark` (nativo, validado igual).
-//! Ambos solo añaden `DocumentColorsFollowTheme = smart`.
+//!   Ambos solo añaden `DocumentColorsFollowTheme = smart`.
 //!
 //! Claves gestionadas (ninguna más): top-level `Theme` y
 //! `DocumentColorsFollowTheme`; con flags, `FixedPageUI.Scrollbars` y
@@ -22,8 +22,17 @@
 //!
 //! Escritura atómica: temporal en el mismo directorio + `MoveFileExW`
 //! con `MOVEFILE_REPLACE_EXISTING`, para que Sumatra recargue en caliente.
+//!
+//! Serialización entre procesos (contrato compartido con el Python de la
+//! tarea 1.7): el named mutex `Local\SumatraLibraAjustes` se mantiene en
+//! captura, lectura, transformación y reemplazo; antes de escribir se
+//! releen los bytes crudos y se comparan con los que se transformaron,
+//! con hasta 3 intentos totales. Sumatra no toma ese mutex, así que la
+//! comparación también protege de escrituras suyas en mitad de la operación.
 
 use std::path::{Path, PathBuf};
+
+use windows::Win32::Foundation::HANDLE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TemaKind {
@@ -40,6 +49,17 @@ pub const NOMBRE_PAPEL: &str = "Light Warm";
 pub const NOMBRE_NOCHE: &str = "Dark";
 /// Verde salvia translúcido para la selección (alfa 0x66 ≈ 40 %).
 pub const SELECCION_ALFA: &str = "#66A8C686";
+
+/// Nombre del named mutex que serializa los cambios de ajustes entre
+/// procesos (namespace `Local`, mismo usuario/sesión). El Python de la
+/// tarea 1.7 debe abrir exactamente este nombre: `Local\SumatraLibraAjustes`.
+pub const NOMBRE_MUTEX_AJUSTES: &str = "Local\\SumatraLibraAjustes";
+
+/// Intentos totales al aplicar un tema (1 inicial + reintentos) cuando los
+/// bytes crudos cambian entre la lectura/transformación y la escritura.
+/// Python (1.7) usa el mismo número: 3 intentos totales, luego error sin
+/// reemplazar.
+pub const INTENTOS_MAXIMOS: usize = 3;
 
 impl TemaKind {
     /// Etiqueta corta del CLI (`tema papel`, …).
@@ -77,6 +97,52 @@ pub struct OpcionesTema {
     pub scrollbars: Option<String>,
     /// Aplicar `FixedPageUI.SelectionColor = #66A8C686`.
     pub seleccion: bool,
+}
+
+// ------------------------------------------------------- exclusión mutua
+
+/// Guarda RAII del named mutex de ajustes: se crea (o se abre si ya existe)
+/// y se espera sin timeout hasta adquirirlo; al caer, lo libera y cierra el
+/// handle. `WAIT_ABANDONED` (el dueño anterior murió teniéndolo) también
+/// cuenta como adquirido. Cualquier fallo de creación/espera es `Err`:
+/// jamás se escribe ajustes «a pelo», sin exclusión.
+struct GuardiaAjustes {
+    mango: HANDLE,
+}
+
+impl GuardiaAjustes {
+    fn adquirir() -> Result<Self, String> {
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
+        use windows::core::PCWSTR;
+        let nombre: Vec<u16> = NOMBRE_MUTEX_AJUSTES.encode_utf16().chain(std::iter::once(0)).collect();
+        // CreateMutexW devuelve Ok igual si el mutex ya existía: el handle
+        // sirve para esperar, no hace falta distinguir «creado» de «abierto».
+        let mango = unsafe { CreateMutexW(None, false, PCWSTR(nombre.as_ptr())) }
+            .map_err(|e| format!("no pude crear el bloqueo de ajustes ({NOMBRE_MUTEX_AJUSTES}): {e}"))?;
+        match unsafe { WaitForSingleObject(mango, INFINITE) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self { mango }),
+            otro => {
+                let codigo = unsafe { GetLastError() }.0;
+                let _ = unsafe { CloseHandle(mango) };
+                Err(format!(
+                    "no pude esperar el bloqueo de ajustes ({NOMBRE_MUTEX_AJUSTES}) (resultado {}, error {codigo})",
+                    otro.0
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for GuardiaAjustes {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::ReleaseMutex;
+        unsafe {
+            let _ = ReleaseMutex(self.mango);
+            let _ = CloseHandle(self.mango);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- formato
@@ -283,57 +349,97 @@ pub fn ruta_snapshot() -> PathBuf {
 
 /// Captura el perfil actual como `default` si aún no hay snapshot.
 /// Nunca sobrescribe uno existente: tu configuración de partida manda.
+/// Toma el mutex de ajustes durante toda la operación.
 pub fn capturar_default(ruta: &Path) -> Result<PathBuf, String> {
-    let destino = ruta_snapshot();
+    capturar_default_bloqueado(ruta, &ruta_snapshot())
+}
+
+/// Como `capturar_default` pero con la ruta del snapshot explícita (seam
+/// para pruebas) y tomando el mutex de ajustes.
+fn capturar_default_bloqueado(ruta: &Path, destino: &Path) -> Result<PathBuf, String> {
+    let _guardia = GuardiaAjustes::adquirir()?;
+    capturar_default_bajo_mutex(ruta, destino)
+}
+
+/// La captura automática, ya con el mutex tomado: solo crea el snapshot si
+/// no existe; jamás sobrescribe uno presente.
+fn capturar_default_bajo_mutex(ruta: &Path, destino: &Path) -> Result<PathBuf, String> {
     if destino.is_file() {
-        return Ok(destino);
+        return Ok(destino.to_path_buf());
     }
-    guardar_default(ruta)
+    guardar_default_bajo_mutex(ruta, destino)
 }
 
 /// Recaptura explícita del perfil actual sobre el snapshot (`tema
 /// guardar-default`). Solo la invocación manual sobrescribe; la ruta
-/// automática de `aplicar_en`/`ciclar_en` jamás lo hace.
+/// automática de `aplicar_en`/`ciclar_en` jamás lo hace. Toma el mismo
+/// mutex de ajustes y escribe atómico (temporal + `MoveFileExW`), byte a
+/// byte como estaba el archivo de ajustes.
 pub fn guardar_default(ruta: &Path) -> Result<PathBuf, String> {
-    let destino = ruta_snapshot();
+    guardar_default_bloqueado(ruta, &ruta_snapshot())
+}
+
+/// Como `guardar_default` pero con la ruta del snapshot explícita (seam
+/// para pruebas) y tomando el mutex de ajustes.
+fn guardar_default_bloqueado(ruta: &Path, destino: &Path) -> Result<PathBuf, String> {
+    let _guardia = GuardiaAjustes::adquirir()?;
+    guardar_default_bajo_mutex(ruta, destino)
+}
+
+/// La recaptura manual, ya con el mutex tomado: copia los bytes crudos del
+/// ajustes al snapshot de forma atómica.
+fn guardar_default_bajo_mutex(ruta: &Path, destino: &Path) -> Result<PathBuf, String> {
     if let Some(padre) = destino.parent() {
         std::fs::create_dir_all(padre).map_err(|e| format!("no pude crear {}: {e}", padre.display()))?;
     }
-    std::fs::copy(ruta, &destino)
+    let datos = std::fs::read(ruta)
         .map_err(|e| format!("no pude guardar tu perfil actual en {}: {e}", destino.display()))?;
-    Ok(destino)
+    escribir_bytes_atomico(destino, &datos)?;
+    Ok(destino.to_path_buf())
 }
 
-fn leer_snapshot() -> Result<String, String> {
-    let ruta = ruta_snapshot();
-    crate::entorno::leer_ajustes(&ruta)
-        .ok_or_else(|| format!("no existe tu perfil capturado en {}", ruta.display()))
+fn leer_snapshot_en(destino: &Path) -> Result<String, String> {
+    crate::entorno::leer_ajustes(destino)
+        .ok_or_else(|| format!("no existe tu perfil capturado en {}", destino.display()))
 }
 
-/// Escritura atómica: temporal en el mismo directorio + `MoveFileExW`
-/// (`MOVEFILE_REPLACE_EXISTING`), con BOM y CRLF como escribe Sumatra.
+/// Escritura atómica de texto: temporal en el mismo directorio +
+/// `MoveFileExW` (`MOVEFILE_REPLACE_EXISTING`), con BOM y CRLF como
+/// escribe Sumatra.
 pub fn escribir_atomico(ruta: &Path, texto: &str) -> Result<(), String> {
+    let crlf = texto.replace("\r\n", "\n").replace('\n', "\r\n");
+    let mut datos = vec![0xEF, 0xBB, 0xBF];
+    datos.extend_from_slice(crlf.as_bytes());
+    escribir_bytes_atomico(ruta, &datos)
+}
+
+/// Escritura atómica de bytes crudos (la usan el ajustes y la recaptura
+/// manual del snapshot, byte a byte): temporal en el mismo directorio +
+/// `MoveFileExW` con `MOVEFILE_REPLACE_EXISTING`. El nombre del temporal
+/// lleva PID + contador para que dos hilos del mismo proceso no colisionen
+/// si se llama sin el mutex.
+fn escribir_bytes_atomico(ruta: &Path, datos: &[u8]) -> Result<(), String> {
     use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
     use windows::core::PCWSTR;
+    static CONTADOR_TEMPORAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let carpeta = ruta.parent().ok_or("la configuración no tiene carpeta")?;
     std::fs::create_dir_all(carpeta).map_err(|e| format!("no pude crear {carpeta:?}: {e}"))?;
     let nombre = ruta
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "SumatraPDF-settings.txt".into());
-    let temporal = carpeta.join(format!(".{nombre}.tmp{}", std::process::id()));
-    let crlf = texto.replace("\r\n", "\n").replace('\n', "\r\n");
+    let n = CONTADOR_TEMPORAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporal = carpeta.join(format!(".{nombre}.tmp{}-{n}", std::process::id()));
     let resultado = (|| -> Result<(), String> {
         use std::io::Write;
         let mut f = std::fs::File::create(&temporal).map_err(|e| format!("no pude crear el temporal: {e}"))?;
-        f.write_all(&[0xEF, 0xBB, 0xBF]).map_err(|e| e.to_string())?;
-        f.write_all(crlf.as_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(datos).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
         drop(f);
         let origen: Vec<u16> = temporal.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
         let destino: Vec<u16> = ruta.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
         unsafe { MoveFileExW(PCWSTR(origen.as_ptr()), PCWSTR(destino.as_ptr()), MOVEFILE_REPLACE_EXISTING) }
-            .map_err(|e| format!("no pude reemplazar la configuración: {e}"))?;
+            .map_err(|e| format!("no pude reemplazar {}: {e}", ruta.display()))?;
         Ok(())
     })();
     if resultado.is_err() {
@@ -343,24 +449,233 @@ pub fn escribir_atomico(ruta: &Path, texto: &str) -> Result<(), String> {
 }
 
 /// Aplica `kind` capturando antes el perfil actual si es la primera vez.
+/// Mantiene el named mutex de ajustes de principio a fin y, antes de
+/// reemplazar, compara los bytes crudos: si otro escritor (Sumatra u otro
+/// que no tome el mutex) cambió el archivo entre la transformación y la
+/// escritura, retransforma sobre la versión fresca hasta
+/// `INTENTOS_MAXIMOS` intentos totales y luego devuelve error sin
+/// reemplazar.
 pub fn aplicar_en(ruta: &Path, kind: TemaKind, opts: &OpcionesTema) -> Result<TemaKind, String> {
-    capturar_default(ruta)?;
-    let actual = crate::entorno::leer_ajustes(ruta)
-        .ok_or_else(|| format!("no existe la configuración de Sumatra en {}", ruta.display()))?;
-    let snapshot = leer_snapshot()?;
-    let nuevo = aplicar_preset(&actual, &snapshot, kind, opts);
-    escribir_atomico(ruta, &nuevo)?;
-    Ok(kind)
+    aplicar_o_ciclar_bloqueado(ruta, &ruta_snapshot(), ModoTema::Fijo(kind, opts), &mut |_| {})
 }
 
-/// Cicla default → papel → noche → default según el estado actual.
+/// Cicla default → papel → noche → default según el estado actual, con el
+/// mismo mutex y los mismos reintentos que `aplicar_en`.
 pub fn ciclar_en(ruta: &Path, opts: &OpcionesTema) -> Result<TemaKind, String> {
-    capturar_default(ruta)?;
-    let actual = crate::entorno::leer_ajustes(ruta)
-        .ok_or_else(|| format!("no existe la configuración de Sumatra en {}", ruta.display()))?;
-    let snapshot = leer_snapshot()?;
-    let siguiente = clasificar(&actual, &snapshot).siguiente();
-    let nuevo = aplicar_preset(&actual, &snapshot, siguiente, opts);
-    escribir_atomico(ruta, &nuevo)?;
-    Ok(siguiente)
+    aplicar_o_ciclar_bloqueado(ruta, &ruta_snapshot(), ModoTema::Ciclar(opts), &mut |_| {})
+}
+
+/// Qué hacer en `aplicar_o_ciclar_*`: un preset fijo o avanzar el ciclo
+/// según el estado leído (en cada intento, sobre el contenido fresco).
+#[derive(Clone, Copy)]
+enum ModoTema<'a> {
+    Fijo(TemaKind, &'a OpcionesTema),
+    Ciclar(&'a OpcionesTema),
+}
+
+/// Aplica/cicla tomando el mutex de ajustes durante toda la operación.
+/// `gancho` corre tras transformar cada intento y antes de la comparación
+/// de bytes: en producción es un no-op; las pruebas lo usan para simular
+/// al escritor concurrente que no toma el mutex.
+fn aplicar_o_ciclar_bloqueado(
+    ruta: &Path,
+    destino_snapshot: &Path,
+    modo: ModoTema,
+    gancho: &mut dyn FnMut(usize),
+) -> Result<TemaKind, String> {
+    let _guardia = GuardiaAjustes::adquirir()?;
+    aplicar_o_ciclar_bajo_mutex(ruta, destino_snapshot, modo, gancho)
+}
+
+/// El bucle ya con el mutex tomado: captura inicial si falta, y por intento
+/// lee bytes crudos, lee el snapshot, transforma, relee y compara; solo
+/// escribe si los bytes releídos son los mismos que se transformaron. Si el
+/// texto transformado es idéntico al actual, devuelve sin escribir.
+fn aplicar_o_ciclar_bajo_mutex(
+    ruta: &Path,
+    destino_snapshot: &Path,
+    modo: ModoTema,
+    gancho: &mut dyn FnMut(usize),
+) -> Result<TemaKind, String> {
+    capturar_default_bajo_mutex(ruta, destino_snapshot)?;
+    for intento in 1..=INTENTOS_MAXIMOS {
+        let bytes_actuales = leer_bytes_ajustes(ruta)?;
+        let actual = crate::entorno::decode_text_like_python(&bytes_actuales)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        let snapshot = leer_snapshot_en(destino_snapshot)?;
+        let (kind, nuevo) = match modo {
+            ModoTema::Fijo(kind, opts) => (kind, aplicar_preset(&actual, &snapshot, kind, opts)),
+            ModoTema::Ciclar(opts) => {
+                let siguiente = clasificar(&actual, &snapshot).siguiente();
+                (siguiente, aplicar_preset(&actual, &snapshot, siguiente, opts))
+            }
+        };
+        gancho(intento);
+        let intacto = std::fs::read(ruta).map(|frescos| frescos == bytes_actuales).unwrap_or(false);
+        if !intacto {
+            if intento == INTENTOS_MAXIMOS {
+                return Err(format!(
+                    "la configuración cambió mientras se aplicaba el tema ({INTENTOS_MAXIMOS} intentos); no se reemplazó {}",
+                    ruta.display()
+                ));
+            }
+            continue;
+        }
+        // Sin cambio: el texto transformado es idéntico al actual
+        // decodificado; no escribir (ni tocar el mtime).
+        if nuevo == actual {
+            return Ok(kind);
+        }
+        escribir_atomico(ruta, &nuevo)?;
+        return Ok(kind);
+    }
+    unreachable!("el último intento siempre devuelve Ok o Err")
+}
+
+fn leer_bytes_ajustes(ruta: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(ruta)
+        .map_err(|_| format!("no existe la configuración de Sumatra en {}", ruta.display()))
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const AJUSTES: &str = "Theme = Material claro\nDocumentColorsFollowTheme = smart\nFileStates [\n\t[\n\t\tFilePath = C:\\libros\\uno.epub\n\t\tPageNo = bm:2:3:4\n\t\tPageCount = 0\n\t]\n]\nUiLanguage = es\n";
+
+    fn dir_unico(nombre: &str) -> PathBuf {
+        static CONTADOR: AtomicU64 = AtomicU64::new(0);
+        let n = CONTADOR.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir()
+            .join(format!("sumatra-libra-temas-{nombre}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Escritor ajeno (como Sumatra, que no toma nuestro mutex): inserta una
+    /// entrada `FilePath` nueva en `FileStates` escribiendo el archivo tal
+    /// cual. Sirve de gancho entre la transformación y la escritura.
+    fn insertar_filepath(ruta: &Path, libro: &str) {
+        let texto = crate::entorno::leer_ajustes(ruta).expect("ajustes legibles");
+        let bloque = format!("\t[\n\t\tFilePath = C:\\libros\\{libro}\n\t\tPageNo = bm:9:9:9\n\t]\n");
+        let actualizado = texto.replace("\t]\n]\n", &format!("\t]\n{bloque}]\n"));
+        assert!(actualizado != texto, "la inserción debe cambiar el contenido");
+        std::fs::write(ruta, actualizado).unwrap();
+    }
+
+    fn sin_temporales(dir: &Path) {
+        assert!(
+            !dir.read_dir().unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".tmp")),
+            "sin temporales huérfanos en {dir:?}"
+        );
+    }
+
+    #[test]
+    fn reintento_conserva_filepath_insertada_entre_transformacion_y_escritura() {
+        let dir = dir_unico("reintento");
+        let ruta = dir.join("SumatraPDF-settings.txt");
+        let snapshot = dir.join("tema-default.txt");
+        std::fs::write(&ruta, AJUSTES).unwrap();
+        std::fs::write(&snapshot, AJUSTES).unwrap();
+
+        // En el primer intento, otro escritor inserta un FilePath ENTRE la
+        // transformación y la escritura: debe detectarse, retransformar
+        // sobre la versión fresca y conservar la entrada.
+        let ruta_gancho = ruta.clone();
+        let intentos = Cell::new(0usize);
+        let intentos_ref = &intentos;
+        let mut gancho = |intento: usize| {
+            intentos_ref.set(intento);
+            if intento == 1 {
+                insertar_filepath(&ruta_gancho, "insertado.epub");
+            }
+        };
+        let resultado = aplicar_o_ciclar_bloqueado(
+            &ruta,
+            &snapshot,
+            ModoTema::Fijo(TemaKind::Papel, &OpcionesTema::default()),
+            &mut gancho,
+        );
+        assert_eq!(resultado.unwrap(), TemaKind::Papel);
+        assert_eq!(intentos.get(), 2, "el primer intento detecta el cambio y hay un segundo");
+
+        let leido = crate::entorno::leer_ajustes(&ruta).unwrap();
+        assert!(leido.contains("insertado.epub"), "la entrada insertada se conserva: {leido}");
+        assert!(leido.contains("uno.epub"), "la entrada original se conserva: {leido}");
+        assert!(leido.contains("Theme = Light Warm"), "el tema se aplicó sobre la versión fresca: {leido}");
+        assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), AJUSTES, "snapshot intacto");
+        sin_temporales(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tres_intentos_agotados_devuelve_error_sin_reemplazar() {
+        let dir = dir_unico("agotados");
+        let ruta = dir.join("SumatraPDF-settings.txt");
+        let snapshot = dir.join("tema-default.txt");
+        std::fs::write(&ruta, AJUSTES).unwrap();
+        std::fs::write(&snapshot, AJUSTES).unwrap();
+
+        // El archivo cambia en CADA intento: al agotar los 3 intentos totales
+        // debe devolver error y no reemplazar lo último que escribió el otro.
+        let ruta_gancho = ruta.clone();
+        let intentos = Cell::new(0usize);
+        let intentos_ref = &intentos;
+        let mut gancho = |intento: usize| {
+            intentos_ref.set(intento);
+            insertar_filepath(&ruta_gancho, &format!("insertado{intento}.epub"));
+        };
+        let resultado = aplicar_o_ciclar_bloqueado(
+            &ruta,
+            &snapshot,
+            ModoTema::Fijo(TemaKind::Noche, &OpcionesTema::default()),
+            &mut gancho,
+        );
+        let error = resultado.expect_err("con cambios en cada intento debe agotar y fallar");
+        assert!(error.contains("no se reemplazó"), "mensaje claro: {error}");
+        assert_eq!(intentos.get(), INTENTOS_MAXIMOS, "exactamente {INTENTOS_MAXIMOS} intentos totales");
+
+        let leido = crate::entorno::leer_ajustes(&ruta).unwrap();
+        assert!(leido.contains("insertado3.epub"), "queda la última versión ajena: {leido}");
+        assert!(leido.contains("Theme = Material claro"), "el tema NO se aplicó: {leido}");
+        assert!(!leido.contains("Theme = Dark"), "el tema NO se aplicó: {leido}");
+        assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), AJUSTES, "snapshot intacto");
+        sin_temporales(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn captura_no_sobrescribe_y_guardar_manual_sobrescribe_byte_a_byte() {
+        let dir = dir_unico("captura");
+        let ruta = dir.join("SumatraPDF-settings.txt");
+        let snapshot = dir.join("tema-default.txt");
+        // Bytes tal cual los escribe Sumatra (BOM UTF-8 + CRLF).
+        let original: Vec<u8> = {
+            let mut v = vec![0xEF, 0xBB, 0xBF];
+            v.extend_from_slice(AJUSTES.replace('\n', "\r\n").as_bytes());
+            v
+        };
+        std::fs::write(&ruta, &original).unwrap();
+
+        // Primera captura: copia byte a byte.
+        capturar_default_bloqueado(&ruta, &snapshot).unwrap();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), original, "la captura es byte a byte");
+
+        // La captura automática jamás sobrescribe un snapshot existente…
+        let nuevo: Vec<u8> = b"\xEF\xBB\xBFTheme = Dark\r\nUiLanguage = en\r\n".to_vec();
+        std::fs::write(&ruta, &nuevo).unwrap();
+        capturar_default_bloqueado(&ruta, &snapshot).unwrap();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), original, "la captura automática no sobrescribe");
+
+        // …pero la manual (guardar-default), bajo el mismo mutex, sí: atómica
+        // y byte a byte.
+        guardar_default_bloqueado(&ruta, &snapshot).unwrap();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), nuevo, "guardar-default recaptura byte a byte");
+        sin_temporales(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

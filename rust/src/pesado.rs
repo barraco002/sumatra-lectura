@@ -44,7 +44,7 @@ fn extension(ruta: &Path) -> String {
 
 /// ¿Es de un formato que Sumatra maqueta entero (y que `medir` sabe medir)?
 pub fn medible(ruta: &Path) -> bool {
-    matches!(extension(ruta).as_str(), "epub" | "fb2" | "fbz" | "mobi" | "azw" | "azw3" | "prc")
+    matches!(extension(ruta).as_str(), "epub" | "fb2" | "fbz" | "fb2z" | "mobi" | "azw" | "azw3" | "prc")
         || nombre_minusculas(ruta).ends_with(".fb2.zip")
 }
 
@@ -74,7 +74,9 @@ pub fn medir(ruta: &Path) -> Option<Peso> {
             Some(Peso { texto: tam, documentos: 1 })
         }
         // FB2 comprimido: lo que pesa el .fb2 de dentro.
-        "fbz" | "zip" if extension(ruta) == "fbz" || nombre_minusculas(ruta).ends_with(".fb2.zip") => {
+        "fbz" | "fb2z" | "zip"
+            if extension(ruta) == "fbz" || extension(ruta) == "fb2z" || nombre_minusculas(ruta).ends_with(".fb2.zip") =>
+        {
             let mut z = zip::ZipArchive::new(std::fs::File::open(ruta).ok()?).ok()?;
             let mut texto = 0u64;
             for i in 0..z.len() {
@@ -158,7 +160,7 @@ pub fn miles(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push('.');
         }
         out.push(c);
@@ -408,5 +410,36 @@ mod pruebas {
         std::fs::write(&otro, vec![0u8; 200]).unwrap();
         assert!(medir(&otro).is_none(), "sin firma BOOKMOBI no se mide");
         let _ = std::fs::remove_file(&otro);
+    }
+
+    #[test]
+    fn mide_fb2z_y_conserva_fbz() {
+        let dir = std::env::temp_dir().join(format!("libra-pesado-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let crear = |nombre: &str, bytes: usize| -> PathBuf {
+            let ruta = dir.join(nombre);
+            let f = std::fs::File::create(&ruta).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let op = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            z.start_file("interior.fb2", op).unwrap();
+            z.write_all("a".repeat(bytes).as_bytes()).unwrap();
+            z.finish().unwrap();
+            ruta
+        };
+        // Un `.fb2z` con 25 MB declarados de FB2: medible, medido y pesado
+        // con los umbrales existentes (25 MB × 10 = 250 MB de RAM estimada).
+        let ruta = crear("libro.fb2z", 25_000_000);
+        assert!(medible(&ruta), ".fb2z debe ser medible");
+        let peso = medir(&ruta).expect(".fb2z debe medirse");
+        assert_eq!(peso, Peso { texto: 25_000_000, documentos: 1 });
+        assert!(es_pesado(&peso, Some(100_000_000)));
+        let _ = std::fs::remove_file(&ruta);
+        // `fbz` y `.fb2.zip` siguen midiéndose como antes.
+        for nombre in ["libro.fbz", "libro.fb2.zip"] {
+            let r = crear(nombre, 1234);
+            assert!(medible(&r), "{nombre} debe seguir siendo medible");
+            assert_eq!(medir(&r).unwrap().texto, 1234, "{nombre}");
+            let _ = std::fs::remove_file(&r);
+        }
     }
 }

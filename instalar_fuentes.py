@@ -63,7 +63,20 @@ def nombre_completo(datos):
     return None
 
 
-def instalar(datos, archivo, registro):
+def _descartar(ruta, archivo):
+    """Borra el archivo recién escrito para que la próxima ejecución reintente
+    la instalación (si quedara en DESTINO, main lo daría por «ya estaba» para
+    siempre). Si aun así no se puede borrar, se dice claramente: no es lo
+    mismo que un rechazo limpio."""
+    try:
+        os.remove(ruta)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f'  OJO: no pude borrar el archivo a medias {archivo} ({e}); se quedará como «ya estaba» y habrá que quitarlo a mano.')
+
+
+def instalar(datos, archivo, registro, add_font_resource=None, remove_font_resource=None):
     nombre = nombre_completo(datos)
     if not nombre:
         print('  no es una fuente válida, la salto:', archivo)
@@ -71,10 +84,34 @@ def instalar(datos, archivo, registro):
     ruta = os.path.join(DESTINO, archivo)
     if os.path.exists(ruta):
         return False
-    with open(ruta, 'wb') as f:
-        f.write(datos)
-    winreg.SetValueEx(registro, f'{nombre} (TrueType)', 0, winreg.REG_SZ, ruta)
-    ctypes.windll.gdi32.AddFontResourceW(ruta)
+    anadir = add_font_resource or ctypes.windll.gdi32.AddFontResourceW
+    retirar = remove_font_resource or ctypes.windll.gdi32.RemoveFontResourceW
+    anadida = False
+    try:
+        with open(ruta, 'wb') as f:
+            f.write(datos)
+        if not anadir(ruta):
+            # AddFontResourceW devolvió 0: Windows rechazó la fuente. No se
+            # escribe el valor de registro como instalada y se borra el
+            # archivo recién escrito, para el reintento de la próxima vez.
+            print('  Windows rechazó la fuente (AddFontResourceW=0); no la marco instalada:', archivo)
+            _descartar(ruta, archivo)
+            return False
+        anadida = True
+        winreg.SetValueEx(registro, f'{nombre} (TrueType)', 0, winreg.REG_SZ, ruta)
+    except Exception as e:
+        # Fallo a mitad de camino (escritura parcial, registro denegado…):
+        # sin limpieza, el archivo quedaría en DESTINO y main lo tomaría por
+        # «ya estaba» para siempre. Se desregistra de la sesión si llegó a
+        # añadirse, se borra el archivo y se devuelve False para reintentar.
+        if anadida:
+            try:
+                retirar(ruta)
+            except Exception as e2:
+                print(f'  OJO: no pude retirar de esta sesión la fuente a medias {archivo} ({e2}); seguirá visible hasta reiniciar las aplicaciones.')
+        print('  no pude instalar la fuente; no la marco instalada y se reintentará:', archivo, e)
+        _descartar(ruta, archivo)
+        return False
     return True
 
 

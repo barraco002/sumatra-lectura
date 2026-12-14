@@ -6,7 +6,7 @@
 //! parche Python de reinstalar cada 60 s desaparece; queda reinstalación
 //! solo tras reanudar de suspensión y a petición desde la bandeja).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Mutex, OnceLock};
@@ -34,7 +34,10 @@ const VK_D: u32 = 0x44;
 pub enum Tarea {
     /// `gen`: número de clic aceptado; `desde`: GetTickCount64 al aceptarlo.
     Anticlick { x: i32, y: i32, arbol: usize, raiz: usize, gen: u64, desde: u64 },
-    CopiarIndice,
+    /// Ctrl+Alt+T: `raiz` es la ventana de Sumatra capturada al pulsar; el
+    /// trabajador resuelve el libro sobre ella, no sobre la que esté al
+    /// frente cuando la tarea salga de la cola.
+    CopiarIndice { raiz: usize },
 }
 
 static TX_TAREAS: OnceLock<SyncSender<Tarea>> = OnceLock::new();
@@ -106,6 +109,14 @@ static ATAJOS_PENDIENTES: Mutex<Vec<(i32, u32, &'static str)>> = Mutex::new(Vec:
 /// sin él cada clic derecho iría al menú nativo con la bandeja en verde.
 static TRABAJADOR_VIVO: AtomicBool = AtomicBool::new(false);
 static RELANZAR_AL_SALIR: AtomicBool = AtomicBool::new(false);
+/// Inicio (ms, GetTickCount64) de la tarea que el trabajador atiende ahora;
+/// 0 = no hay tarea. Junto a `ULTIMO_LATIDO` permite detectar una tarea
+/// bloqueada aunque el hilo siga vivo.
+static TAREA_DESDE: AtomicU64 = AtomicU64::new(0);
+/// Último latido del trabajador: se marca al empezar y al terminar cada tarea.
+static ULTIMO_LATIDO: AtomicU64 = AtomicU64::new(0);
+/// Tope de una tarea del trabajador en producción (las pruebas usan otro).
+const TAREA_LIMITE_MS: u64 = 60_000;
 
 struct GuardiaTrabajador;
 impl Drop for GuardiaTrabajador {
@@ -118,17 +129,145 @@ fn ahora_ms() -> u64 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
 }
 
-fn liberar_menu(gen: u64) {
-    if GENERACION.load(Ordering::Relaxed) == gen {
-        MENU_ABIERTO.store(false, Ordering::Relaxed);
+/// Línea de una sola pieza para el log de rendimiento: etiqueta, tiempos por
+/// etapa en ms y mensajes Win32 de la lectura. Se arma siempre en el hilo
+/// trabajador (nunca en el callback del gancho) y solo se anota al terminar
+/// la etapa medida; su coste es tres lecturas de reloj por tarea.
+fn linea_rendimiento(etiqueta: &str, etapas_ms: &[(&str, u128)], mensajes_win32: u64) -> String {
+    let mut linea = format!("rendimiento {etiqueta}:");
+    for (nombre, ms) in etapas_ms {
+        linea.push_str(&format!(" {nombre}={ms}ms"));
     }
+    linea.push_str(&format!(" mensajes_win32={mensajes_win32}"));
+    linea
+}
+
+/// Deja solo las etapas que llegaron a medirse, en el orden dado: los fallos
+/// a mitad de camino anotan lo que tardó lo intentado (`Some`) y omiten lo
+/// que nunca se intentó (`None`), sin inventar ceros.
+fn etapas_rendimiento(etapas: &[(&'static str, Option<u128>)]) -> Vec<(&'static str, u128)> {
+    etapas.iter().filter_map(|(nombre, ms)| ms.map(|v| (*nombre, v))).collect()
+}
+
+fn liberar_menu_en(gen: u64, generacion: &AtomicU64, menu_abierto: &AtomicBool) {
+    if generacion.load(Ordering::Relaxed) == gen {
+        menu_abierto.store(false, Ordering::Relaxed);
+    }
+}
+
+fn liberar_menu(gen: u64) {
+    liberar_menu_en(gen, &GENERACION, &MENU_ABIERTO);
+}
+
+/// Libera el menú tras un pánico solo si la tarea/mensaje llevaba la generación
+/// vigente. `None` (p. ej. `CopiarIndice`) no toca ningún menú: no es suyo.
+fn liberar_tras_panico(gen_tarea: Option<u64>, generacion: &AtomicU64, menu_abierto: &AtomicBool) {
+    if let Some(gen) = gen_tarea {
+        liberar_menu_en(gen, generacion, menu_abierto);
+    }
+}
+
+/// Cierra el menú por caducidad solo si `gen` (leída antes de mirar el reloj)
+/// sigue siendo la vigente; devuelve si el menú sigue ocupado. Que la
+/// generación haya cambiado en medio significa que hay un menú más nuevo:
+/// no se cierra y sigue ocupado.
+fn caducar_menu_si_vigente(
+    gen: u64,
+    ahora: u64,
+    caduca_ms: u64,
+    generacion: &AtomicU64,
+    menu_desde: &AtomicU64,
+    menu_abierto: &AtomicBool,
+) -> bool {
+    if generacion.load(Ordering::Relaxed) == gen
+        && ahora.saturating_sub(menu_desde.load(Ordering::Relaxed)) > caduca_ms
+    {
+        liberar_menu_en(gen, generacion, menu_abierto);
+    }
+    menu_abierto.load(Ordering::Relaxed)
+}
+
+/// Publica el estado del menú: primero la generación, abierta al final.
+fn publicar_menu(
+    gen: u64,
+    desde: u64,
+    generacion: &AtomicU64,
+    menu_desde: &AtomicU64,
+    menu_abierto: &AtomicBool,
+) {
+    generacion.store(gen, Ordering::Relaxed);
+    menu_desde.store(desde, Ordering::Relaxed);
+    menu_abierto.store(true, Ordering::Relaxed);
+}
+
+/// Publica el estado ANTES de enviar la tarea y solo revierte si el envío
+/// falla y la generación sigue siendo la propia. Publicar después dejaba
+/// una ventana en la que una tarea que terminaba al instante no podía
+/// liberar su menú (su generación aún no era la vigente) y este quedaba
+/// bloqueado hasta `MENU_CADUCA_MS`.
+fn publicar_y_enviar(
+    gen: u64,
+    desde: u64,
+    generacion: &AtomicU64,
+    menu_desde: &AtomicU64,
+    menu_abierto: &AtomicBool,
+    enviar: impl FnOnce() -> bool,
+) -> bool {
+    publicar_menu(gen, desde, generacion, menu_desde, menu_abierto);
+    if enviar() {
+        true
+    } else {
+        liberar_menu_en(gen, generacion, menu_abierto);
+        false
+    }
+}
+
+/// Sube la generación (las tareas viejas quedan invalidadas) y cierra el menú.
+fn invalidar_tareas(generacion: &AtomicU64, menu_abierto: &AtomicBool) -> u64 {
+    let nueva = generacion.fetch_add(1, Ordering::Relaxed) + 1;
+    menu_abierto.store(false, Ordering::Relaxed);
+    nueva
 }
 
 /// Pausa o reinicio desde la bandeja: nada pendiente debe sobrevivir.
 fn limpiar_menu_pendiente() {
-    MENU_ABIERTO.store(false, Ordering::Relaxed);
+    invalidar_tareas(&GENERACION, &MENU_ABIERTO);
     TRAGAR_SUBIDA.store(false, Ordering::Relaxed);
     PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
+// Latido primero al empezar y tarea a cero primero al terminar: el vigía
+// nunca ve una tarea a medias.
+fn marcar_inicio_tarea(ahora: u64, tarea_desde: &AtomicU64, ultimo_latido: &AtomicU64) {
+    ultimo_latido.store(ahora, Ordering::Relaxed);
+    tarea_desde.store(ahora, Ordering::Relaxed);
+}
+
+fn marcar_fin_tarea(ahora: u64, tarea_desde: &AtomicU64, ultimo_latido: &AtomicU64) {
+    tarea_desde.store(0, Ordering::Relaxed);
+    ultimo_latido.store(ahora, Ordering::Relaxed);
+}
+
+fn tarea_bloqueada(tarea_desde: &AtomicU64, ultimo_latido: &AtomicU64, ahora: u64, limite_ms: u64) -> bool {
+    let desde = tarea_desde.load(Ordering::Relaxed);
+    if desde == 0 {
+        return false;
+    }
+    let latido = ultimo_latido.load(Ordering::Relaxed);
+    ahora.saturating_sub(desde) > limite_ms
+        || (latido != 0 && ahora.saturating_sub(latido) > limite_ms)
+}
+
+/// Vigilar solo que el hilo exista no basta: una tarea bloqueada con el hilo
+/// vivo también manda relanzar el daemon.
+fn supervision_exige_relanzamiento(
+    trabajador_vivo: bool,
+    tarea_desde: &AtomicU64,
+    ultimo_latido: &AtomicU64,
+    ahora: u64,
+    limite_ms: u64,
+) -> bool {
+    !trabajador_vivo || tarea_bloqueada(tarea_desde, ultimo_latido, ahora, limite_ms)
 }
 
 /// Trabajo de disco (tema, verificar) fuera del hilo del gancho: si este hilo
@@ -145,11 +284,8 @@ fn menu_ocupado() -> bool {
     if !MENU_ABIERTO.load(Ordering::Relaxed) {
         return false;
     }
-    if ahora_ms().saturating_sub(MENU_DESDE.load(Ordering::Relaxed)) > MENU_CADUCA_MS {
-        MENU_ABIERTO.store(false, Ordering::Relaxed);
-        return false;
-    }
-    true
+    let gen = GENERACION.load(Ordering::Relaxed);
+    caducar_menu_si_vigente(gen, ahora_ms(), MENU_CADUCA_MS, &GENERACION, &MENU_DESDE, &MENU_ABIERTO)
 }
 
 /// Petición de menú al hilo del bucle de mensajes: `TrackPopupMenu` se muestra
@@ -202,26 +338,27 @@ unsafe extern "system" fn proc_hook(codigo: i32, wparam: WPARAM, lparam: LPARAM)
                         TRAGAR_SUBIDA.store(true, Ordering::Relaxed);
                         return LRESULT(1);
                     }
-                    let gen = GENERACION.load(Ordering::Relaxed) + 1;
+                    let gen = GENERACION.fetch_add(1, Ordering::Relaxed) + 1;
                     let desde = ahora_ms();
+                    // El estado se publica antes del envío (y se revierte solo
+                    // si falla y sigue siendo propio): ver `publicar_y_enviar`.
                     let enviado = TX_TAREAS.get().is_some_and(|tx| {
-                        tx.try_send(Tarea::Anticlick {
-                            x,
-                            y,
-                            arbol: arbol.0 as usize,
-                            raiz: raiz.0 as usize,
-                            gen,
-                            desde,
+                        publicar_y_enviar(gen, desde, &GENERACION, &MENU_DESDE, &MENU_ABIERTO, || {
+                            tx.try_send(Tarea::Anticlick {
+                                x,
+                                y,
+                                arbol: arbol.0 as usize,
+                                raiz: raiz.0 as usize,
+                                gen,
+                                desde,
+                            })
+                            .is_ok()
                         })
-                        .is_ok()
                     });
-                    // Solo se marca y se traga si la tarea llegó al trabajador;
+                    // Solo se traga la subida si la tarea llegó al trabajador;
                     // si no (cola llena, trabajador caído) el clic pasa a Sumatra
                     // en vez de dejar el menú bloqueado para siempre.
                     if enviado {
-                        GENERACION.store(gen, Ordering::Relaxed);
-                        MENU_DESDE.store(desde, Ordering::Relaxed);
-                        MENU_ABIERTO.store(true, Ordering::Relaxed);
                         TRAGAR_RAIZ.store(raiz.0 as usize, Ordering::Relaxed);
                         TRAGAR_SUBIDA.store(true, Ordering::Relaxed);
                         return LRESULT(1); // nuestro: que no salga el menú de Sumatra
@@ -448,7 +585,7 @@ pub fn asegurar_daemon() {
     }
 }
 
-fn spawn_sin_consola(exe: &PathBuf, args: &[&str]) {
+fn spawn_sin_consola(exe: &Path, args: &[&str]) {
     let _ = crate::entorno::lanzar_suelto(exe, args);
 }
 
@@ -469,10 +606,13 @@ fn avisar_error(texto: String) {
 /// Un pánico no puede cruzar `extern "system"` (abortaría el proceso): se
 /// atrapa, se anota y el daemon sigue.
 unsafe extern "system" fn proc_daemon(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Generación vigente al llegar el mensaje: si al atenderlo entra en pánico,
+    // solo se libera esa; un menú más nuevo publicado en medio no se cierra.
+    let gen_al_llegar = GENERACION.load(Ordering::Relaxed);
     match std::panic::catch_unwind(|| unsafe { proc_daemon_interno(hwnd, msg, wparam, lparam) }) {
         Ok(r) => r,
         Err(_) => {
-            MENU_ABIERTO.store(false, Ordering::Relaxed);
+            liberar_tras_panico(Some(gen_al_llegar), &GENERACION, &MENU_ABIERTO);
             crate::registro::registrar(&format!("error: pánico atendiendo el mensaje 0x{msg:X}; el daemon sigue"));
             LRESULT(0)
         }
@@ -491,7 +631,12 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 }
                 HOTKEY_INDICE => {
                     if let Some(tx) = TX_TAREAS.get() {
-                        let _ = tx.try_send(Tarea::CopiarIndice);
+                        // La ventana se captura AL PULSAR: si el trabajador
+                        // está ocupado y el usuario cambia de ventana antes
+                        // de que la tarea salga de la cola, el índice copiado
+                        // sigue siendo el del libro que tenía delante.
+                        let raiz = crate::win32_focus::hwnd_actual().map(|h| h.0 as usize).unwrap_or(0);
+                        let _ = tx.try_send(Tarea::CopiarIndice { raiz });
                     }
                 }
                 HOTKEY_TEMA => en_segundo_plano(|| {
@@ -538,8 +683,18 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 }
             }
             registrar_atajos(hwnd, false);
-            if !TRABAJADOR_VIVO.load(Ordering::Relaxed) {
-                crate::registro::registrar("error: el hilo trabajador murió; relanzo el daemon");
+            if supervision_exige_relanzamiento(
+                TRABAJADOR_VIVO.load(Ordering::Relaxed),
+                &TAREA_DESDE,
+                &ULTIMO_LATIDO,
+                ahora_ms(),
+                TAREA_LIMITE_MS,
+            ) {
+                crate::registro::registrar(if tarea_bloqueada(&TAREA_DESDE, &ULTIMO_LATIDO, ahora_ms(), TAREA_LIMITE_MS) {
+                    "error: una tarea del trabajador superó el límite; relanzo el daemon"
+                } else {
+                    "error: el hilo trabajador murió; relanzo el daemon"
+                });
                 RELANZAR_AL_SALIR.store(true, Ordering::Relaxed);
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
@@ -560,11 +715,10 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         WM_POWERBROADCAST => {
             // PBT_APMRESUMEAUTOMATIC (0x12): tras suspensión/hibernación el
             // gancho puede haberse perdido; solo entonces se reinstala.
-            if wparam.0 == 0x12 && !PAUSADO.load(Ordering::Relaxed) {
-                if instalar_hook() {
+            if wparam.0 == 0x12 && !PAUSADO.load(Ordering::Relaxed)
+                && instalar_hook() {
                     crate::registro::registrar("gancho reinstalado tras reanudar");
                 }
-            }
             LRESULT(1)
         }
         x if x == WM_SHOW_MENU => {
@@ -746,7 +900,7 @@ fn manejar_comando_bandeja(hwnd: HWND, comando: crate::bandeja::ComandoBandeja) 
     }
 }
 
-fn abrir_con_shellexecute(ruta: &PathBuf) {
+fn abrir_con_shellexecute(ruta: &Path) {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
     let ruta_w: Vec<u16> = ruta.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
@@ -777,6 +931,102 @@ fn entregar(texto: String, ruta: &std::path::Path, titulo: &str) -> bool {
 }
 
 /// Pide a Sumatra su menú contextual del índice en (x, y) de pantalla.
+/// Clave de la caché de índices: ruta normalizada + tamaño + `mtime`. Si
+/// cambia cualquier componente, el índice guardado ya no sirve.
+#[derive(Clone, PartialEq)]
+struct ClaveEntradas {
+    ruta: String,
+    tamano: u64,
+    modificado: std::time::SystemTime,
+}
+
+struct EntradaCacheada {
+    clave: ClaveEntradas,
+    entradas: Vec<crate::extractores::Entrada>,
+}
+
+/// Caché de una sola entrada para el índice del último libro leído: el
+/// trabajador pide el mismo EPUB en cada clic y releer su ZIP era la etapa
+/// lenta de 2.1. Vive solo en el proceso daemon; los subcomandos de un solo
+/// uso ni la necesitan ni la comparten.
+struct CacheEntradas {
+    entrada: Mutex<Option<EntradaCacheada>>,
+}
+
+impl CacheEntradas {
+    const fn nueva() -> Self {
+        CacheEntradas { entrada: Mutex::new(None) }
+    }
+
+    /// Devuelve el índice de `ruta`: el guardado si la clave sigue igual o,
+    /// si no, lo que lea `cargar`. Un error de `cargar` no se guarda nunca.
+    fn obtener<F>(
+        &self,
+        ruta: &Path,
+        cargar: F,
+    ) -> Result<Vec<crate::extractores::Entrada>, String>
+    where
+        F: FnOnce(&Path) -> Result<Vec<crate::extractores::Entrada>, String>,
+    {
+        // Sin tamaño/mtime no hay clave fiable: se lee siempre y no se guarda.
+        let Some(clave) = clave_de_entradas(ruta) else {
+            return cargar(ruta);
+        };
+        let mut guard = self.entrada.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(guardada) = guard.as_ref().filter(|g| g.clave == clave) {
+            return Ok(guardada.entradas.clone());
+        }
+        // El Mutex se mantiene durante la lectura: el trabajador es el único
+        // llamador hoy, y así dos llamadas simultáneas no leen el mismo libro.
+        // `cargar` nunca vuelve a esta caché, así que no hay reentrada.
+        let entradas = cargar(ruta)?;
+        // Si el archivo cambió mientras se leía, lo leído no corresponde a la
+        // clave calculada: se devuelve, pero no se guarda bajo esa clave.
+        if clave_de_entradas(ruta).as_ref() == Some(&clave) {
+            *guard = Some(EntradaCacheada { clave, entradas: entradas.clone() });
+        }
+        Ok(entradas)
+    }
+}
+
+static CACHE_ENTRADAS: CacheEntradas = CacheEntradas::nueva();
+
+/// Ruta para la clave: absoluta y sin distinguir mayúsculas, como
+/// `entorno::misma_ruta` en Windows. `canonicalize` resuelve además `.`/`..`
+/// y enlaces cuando el archivo existe; si no, se antepone el directorio actual.
+fn ruta_normalizada_para_cache(ruta: &Path) -> String {
+    let absoluta = std::fs::canonicalize(ruta).unwrap_or_else(|_| {
+        if ruta.is_absolute() {
+            ruta.to_path_buf()
+        } else {
+            std::env::current_dir().map(|cwd| cwd.join(ruta)).unwrap_or_else(|_| ruta.to_path_buf())
+        }
+    });
+    absoluta.to_string_lossy().replace('/', "\\").to_ascii_lowercase()
+}
+
+fn clave_de_entradas(ruta: &Path) -> Option<ClaveEntradas> {
+    let meta = std::fs::metadata(ruta).ok()?;
+    Some(ClaveEntradas {
+        ruta: ruta_normalizada_para_cache(ruta),
+        tamano: meta.len(),
+        modificado: meta.modified().ok()?,
+    })
+}
+
+/// `entradas_de` con la caché del daemon. El cargador se inyecta para poder
+/// contar lecturas en las pruebas sin abrir libros de verdad.
+fn entradas_cacheadas(
+    ruta: &Path,
+    cargar: impl FnOnce(&Path) -> Result<Vec<crate::extractores::Entrada>, String>,
+) -> Result<Vec<crate::extractores::Entrada>, String> {
+    CACHE_ENTRADAS.obtener(ruta, cargar)
+}
+
+fn entradas_de_cacheadas(ruta: &Path) -> Result<Vec<crate::extractores::Entrada>, String> {
+    entradas_cacheadas(ruta, crate::extractores::entradas_de)
+}
+
 fn menu_nativo(arbol: HWND, x: i32, y: i32) {
     use windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU;
     let punto = ((x as u32 & 0xFFFF) | ((y as u32 & 0xFFFF) << 16)) as isize;
@@ -787,24 +1037,64 @@ fn menu_nativo(arbol: HWND, x: i32, y: i32) {
 
 fn tarea_anticlick(x: i32, y: i32, arbol_usize: usize, raiz_usize: usize, gen: u64) -> bool {
     let raiz = crate::arbol_sumatra::hw(raiz_usize);
-    let Some(titulo_ventana) = crate::arbol_sumatra::titulo_de_ventana(raiz) else {
+    // Rendimiento por etapas (línea base 2.1): tres relojes en este hilo
+    // trabajador, sin tocar el callback del gancho. Cada salida temprana
+    // anota lo medido hasta el fallo (sin sesgo de supervivencia): la línea
+    // de éxito es la misma, con las tres etapas.
+    let t_resolver = std::time::Instant::now();
+    crate::arbol_sumatra::reiniciar_contador_mensajes_win32();
+    // Guarda de título legible; la identificación en sí es la de 1.3
+    // (línea de comandos exacta primero, título solo si desambigua y
+    // Restart Manager acotado a las candidatas del título), no una
+    // composición título-o-proceso que copie otro libro con título ambiguo.
+    let Some(_titulo_legible) = crate::arbol_sumatra::titulo_de_ventana(raiz) else {
+        crate::registro::registrar(&linea_rendimiento(
+            "anticlick",
+            &etapas_rendimiento(&[
+                ("resolver_libro", Some(t_resolver.elapsed().as_millis())),
+                ("leer_entradas", None),
+                ("leer_arbol", None),
+            ]),
+            crate::arbol_sumatra::tomar_contador_mensajes_win32(),
+        ));
         avisar_error("No he podido saber qué libro es este.\nAbre el libro en Sumatra y pulsa de nuevo.".into());
         return false;
     };
-    let Some(ruta) = crate::guardia::libro_de_titulo(&titulo_ventana)
-        .or_else(|| crate::guardia::libro_del_proceso(crate::guardia::pid_de(raiz)))
-    else {
+    let Some(ruta) = crate::guardia::libro_de_ventana(raiz) else {
+        crate::registro::registrar(&linea_rendimiento(
+            "anticlick",
+            &etapas_rendimiento(&[
+                ("resolver_libro", Some(t_resolver.elapsed().as_millis())),
+                ("leer_entradas", None),
+                ("leer_arbol", None),
+            ]),
+            crate::arbol_sumatra::tomar_contador_mensajes_win32(),
+        ));
         avisar_error("No he podido saber qué libro es este.\nAbre el libro en Sumatra y pulsa de nuevo.".into());
         return false;
     };
-    let entradas = match crate::extractores::entradas_de(&ruta) {
+    let resolver_libro_ms = t_resolver.elapsed().as_millis();
+    let t_entradas = std::time::Instant::now();
+    let entradas = match entradas_de_cacheadas(&ruta) {
         Ok(e) => e,
         Err(e) => {
+            crate::registro::registrar(&linea_rendimiento(
+                "anticlick",
+                &etapas_rendimiento(&[
+                    ("resolver_libro", Some(resolver_libro_ms)),
+                    ("leer_entradas", Some(t_entradas.elapsed().as_millis())),
+                    ("leer_arbol", None),
+                ]),
+                crate::arbol_sumatra::tomar_contador_mensajes_win32(),
+            ));
             avisar_error(format!("No se pudo leer el índice de «{}»:\n{e}", ruta.display()));
             return false;
         }
     };
+    let leer_entradas_ms = t_entradas.elapsed().as_millis();
     let arbol = crate::arbol_sumatra::hw(arbol_usize);
+    crate::arbol_sumatra::reiniciar_contador_mensajes_win32();
+    let t_arbol = std::time::Instant::now();
     let fila = match crate::arbol_sumatra::ArbolRemoto::new(arbol) {
         Ok(remoto) => {
             let f = remoto.fila_en(x, y);
@@ -812,10 +1102,28 @@ fn tarea_anticlick(x: i32, y: i32, arbol_usize: usize, raiz_usize: usize, gen: u
             f
         }
         Err(e) => {
+            crate::registro::registrar(&linea_rendimiento(
+                "anticlick",
+                &etapas_rendimiento(&[
+                    ("resolver_libro", Some(resolver_libro_ms)),
+                    ("leer_entradas", Some(leer_entradas_ms)),
+                    ("leer_arbol", Some(t_arbol.elapsed().as_millis())),
+                ]),
+                crate::arbol_sumatra::tomar_contador_mensajes_win32(),
+            ));
             avisar_error(e);
             return false;
         }
     };
+    crate::registro::registrar(&linea_rendimiento(
+        "anticlick",
+        &[
+            ("resolver_libro", resolver_libro_ms),
+            ("leer_entradas", leer_entradas_ms),
+            ("leer_arbol", t_arbol.elapsed().as_millis()),
+        ],
+        crate::arbol_sumatra::tomar_contador_mensajes_win32(),
+    ));
     let (texto_fila, posicion, total) = match fila {
         Ok(Some(f)) => f,
         Ok(None) => {
@@ -886,11 +1194,17 @@ fn ejecutar_opcion_menu(pendiente: PendingMenu, opcion: crate::arbol_sumatra::Op
     match opcion {
         O::CopiarCapitulo | O::CopiarSoloSeccion => {
             let incluir_hijos = opcion == O::CopiarCapitulo;
+            let t_extraer = std::time::Instant::now();
             let resultado = if incluir_hijos {
                 crate::extractores::texto_capitulo(&ruta, &entradas, indice, &opciones)
             } else {
                 crate::extractores::texto_seccion(&ruta, &entradas, indice, &opciones)
             };
+            crate::registro::registrar(&linea_rendimiento(
+                if incluir_hijos { "copiar-capitulo" } else { "copiar-seccion" },
+                &[("extraer", t_extraer.elapsed().as_millis())],
+                0,
+            ));
             match resultado {
                 Ok(texto) if !texto.trim().is_empty() && texto.trim() != titulo.trim() => {
                     entregar(texto, &ruta, &titulo);
@@ -900,31 +1214,51 @@ fn ejecutar_opcion_menu(pendiente: PendingMenu, opcion: crate::arbol_sumatra::Op
             }
         }
         O::CopiarRangoPaginas => {
-            match crate::selector::pedir_texto("Copiar rango de páginas", "Páginas (ej. 12-30):") {
-                Some(rango_texto) => match parsear_rango(&rango_texto) {
-                    Some((ini, fin)) => {
-                        match crate::extractores::texto_rango_paginas(&ruta, ini, fin, &opciones) {
-                            Ok(texto) if !texto.trim().is_empty() => {
-                                entregar(texto, &ruta, &format!("páginas {ini}-{fin}"));
-                            }
-                            Ok(_) => avisar_error("Ese rango de páginas no trae texto legible.".into()),
-                            Err(e) => avisar_error(e),
+            // 3.3b: Esc = Cancelado (silencio, sin copiar, como hasta ahora);
+            // Err de creación = Fallo visible y tampoco se copia nada.
+            let rango_texto = match crate::selector::decision_selector(crate::selector::pedir_texto("Copiar rango de páginas", "Páginas (ej. 12-30):")) {
+                crate::selector::DecisionSelector::Elegido(t) => Some(t),
+                crate::selector::DecisionSelector::Cancelado => None,
+                crate::selector::DecisionSelector::Fallo(e) => {
+                    avisar_error(e);
+                    None
+                }
+            };
+            if let Some(rango_texto) = rango_texto { match parsear_rango(&rango_texto) {
+                Some((ini, fin)) => {
+                    let t_extraer = std::time::Instant::now();
+                    let rango = crate::extractores::texto_rango_paginas(&ruta, ini, fin, &opciones);
+                    crate::registro::registrar(&linea_rendimiento(
+                        "copiar-rango",
+                        &[("extraer", t_extraer.elapsed().as_millis())],
+                        0,
+                    ));
+                    match rango {
+                        Ok(texto) if !texto.trim().is_empty() => {
+                            entregar(texto, &ruta, &format!("páginas {ini}-{fin}"));
                         }
+                        Ok(_) => avisar_error("Ese rango de páginas no trae texto legible.".into()),
+                        Err(e) => avisar_error(e),
                     }
-                    None => avisar_error("No entendí el rango: escribe algo como 12-30.".into()),
-                },
-                None => {}
-            }
+                }
+                None => avisar_error("No entendí el rango: escribe algo como 12-30.".into()),
+            } }
         }
         O::CopiarIndiceCompleto => {
+            let t_extraer = std::time::Instant::now();
             let texto = crate::extractores::a_texto(&entradas);
+            crate::registro::registrar(&linea_rendimiento(
+                "copiar-indice",
+                &[("extraer", t_extraer.elapsed().as_millis())],
+                0,
+            ));
             if texto.is_empty() {
                 avisar_error("Este libro no trae índice de capítulos.".into());
             } else if let Err(e) = crate::portapapeles::copiar(&texto) {
                 avisar_error(format!("No se pudo copiar al portapapeles:\n{e}"));
             } else {
                 let n = texto.lines().count();
-                avisar_ok(format!("Índice copiado: {n} entradas{}", crate::entorno::nota_homonimos(&ruta)));
+                avisar_ok(texto_confirmacion_copiar_indice(n, &ruta));
             }
         }
     }
@@ -932,7 +1266,7 @@ fn ejecutar_opcion_menu(pendiente: PendingMenu, opcion: crate::arbol_sumatra::Op
 
 /// «12-30», «12–30» o «12» → (ini, fin) 1-based.
 pub fn parsear_rango(texto: &str) -> Option<(u32, u32)> {
-    let limpio = texto.trim().replace('–', "-").replace('—', "-").replace(' ', "");
+    let limpio = texto.trim().replace(['–', '—'], "-").replace(' ', "");
     if limpio.is_empty() {
         return None;
     }
@@ -953,25 +1287,88 @@ pub fn parsear_rango(texto: &str) -> Option<(u32, u32)> {
     }
 }
 
-fn tarea_copiar_indice() {
-    let Some(ruta) = crate::win32_focus::libro_actual() else {
+/// Resuelve el libro de un Ctrl+Alt+T sobre la ventana capturada al pulsar
+/// (`raiz`), con el mismo resolvedor que el anticlick (`guardia`): nunca
+/// sobre la ventana que esté al frente cuando el trabajador atienda la
+/// tarea. Sin raíz capturada no hay libro que resolver: no se cae en
+/// silencio al libro actual.
+fn ruta_copiar_indice_desde(
+    raiz: usize,
+    resolver: impl FnOnce(HWND) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if raiz == 0 {
+        None
+    } else {
+        resolver(crate::arbol_sumatra::hw(raiz))
+    }
+}
+
+/// Confirmación de «índice copiado»: nombra siempre el archivo, no solo el
+/// conteo (la nota de homónimos sigue añadiendo la ruta completa cuando
+/// hubo varios libros con el mismo nombre).
+fn texto_confirmacion_copiar_indice(n: usize, ruta: &Path) -> String {
+    let nombre = ruta
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ruta.display().to_string());
+    format!(
+        "Índice copiado: {n} entradas\n{nombre}{}",
+        crate::entorno::nota_homonimos(ruta)
+    )
+}
+
+fn tarea_copiar_indice(raiz: usize) {
+    let t_resolver = std::time::Instant::now();
+    let Some(ruta) = ruta_copiar_indice_desde(raiz, crate::guardia::libro_de_ventana) else {
+        crate::registro::registrar(&linea_rendimiento(
+            "copiar-indice",
+            &etapas_rendimiento(&[
+                ("resolver_libro", Some(t_resolver.elapsed().as_millis())),
+                ("leer_entradas", None),
+                ("extraer", None),
+            ]),
+            0,
+        ));
         avisar_error("No he podido saber qué libro tienes abierto en Sumatra.\nAbre el libro y vuelve a pulsar Ctrl+Alt+T.".into());
         return;
     };
-    let entradas = match crate::extractores::entradas_de(&ruta) {
+    let resolver_libro_ms = t_resolver.elapsed().as_millis();
+    let t_entradas = std::time::Instant::now();
+    let entradas = match entradas_de_cacheadas(&ruta) {
         Ok(e) => e,
         Err(e) => {
+            crate::registro::registrar(&linea_rendimiento(
+                "copiar-indice",
+                &etapas_rendimiento(&[
+                    ("resolver_libro", Some(resolver_libro_ms)),
+                    ("leer_entradas", Some(t_entradas.elapsed().as_millis())),
+                    ("extraer", None),
+                ]),
+                0,
+            ));
             avisar_error(format!("No se pudo leer el índice de «{}»:\n{e}", ruta.display()));
             return;
         }
     };
+    let leer_entradas_ms = t_entradas.elapsed().as_millis();
+    let t_extraer = std::time::Instant::now();
     let texto = crate::extractores::a_texto(&entradas);
+    crate::registro::registrar(&linea_rendimiento(
+        "copiar-indice",
+        &[
+            ("resolver_libro", resolver_libro_ms),
+            ("leer_entradas", leer_entradas_ms),
+            ("extraer", t_extraer.elapsed().as_millis()),
+        ],
+        0,
+    ));
     if texto.is_empty() {
         avisar_error("Este libro no trae índice de capítulos.".into());
         return;
     }
     match crate::portapapeles::copiar(&texto) {
-        Ok(()) => avisar_ok(format!("Índice copiado: {} entradas{}", texto.lines().count(), crate::entorno::nota_homonimos(&ruta))),
+        Ok(()) => avisar_ok(texto_confirmacion_copiar_indice(texto.lines().count(), &ruta)),
         Err(e) => avisar_error(format!("No se pudo copiar al portapapeles:\n{e}")),
     }
 }
@@ -979,14 +1376,23 @@ fn tarea_copiar_indice() {
 fn bucle_trabajador(rx: Receiver<Tarea>) {
     let _guardia = GuardiaTrabajador;
     while let Ok(tarea) = rx.recv() {
+        marcar_inicio_tarea(ahora_ms(), &TAREA_DESDE, &ULTIMO_LATIDO);
+        // Generación de la tarea antes de que el closure la consuma: si entra en
+        // pánico, solo se libera su propio menú (`CopiarIndice` no tiene).
+        let gen_tarea = match &tarea {
+            Tarea::Anticlick { gen, .. } => Some(*gen),
+            Tarea::CopiarIndice { .. } => None,
+        };
         // Un libro raro que haga entrar en pánico al extractor no debe matar
         // el hilo: sin él, cada clic derecho posterior se perdería en silencio.
         let resultado = std::panic::catch_unwind(|| match tarea {
             Tarea::Anticlick { x, y, arbol, raiz, gen, desde } => {
-                // Un clic que esperó en la cola más de lo razonable, o que
-                // llegó con el clic derecho ya en pausa, se descarta: su menú
-                // saldría fuera de contexto, quizá con otro libro delante.
+                // Un clic que esperó en la cola más de lo razonable, que llegó
+                // con el clic derecho en pausa o cuya generación invalidó una
+                // pausa/reinicio, se descarta: su menú saldría fuera de
+                // contexto, quizá con otro libro delante.
                 let vigente = !PAUSADO.load(Ordering::Relaxed)
+                    && GENERACION.load(Ordering::Relaxed) == gen
                     && ahora_ms().saturating_sub(desde) <= MENU_CADUCA_MS;
                 // Si el menú quedó pendiente, lo libera el hilo del bucle
                 // cuando el menú se cierra; si no hubo menú, se libera aquí.
@@ -994,10 +1400,11 @@ fn bucle_trabajador(rx: Receiver<Tarea>) {
                     liberar_menu(gen);
                 }
             }
-            Tarea::CopiarIndice => tarea_copiar_indice(),
+            Tarea::CopiarIndice { raiz } => tarea_copiar_indice(raiz),
         });
+        marcar_fin_tarea(ahora_ms(), &TAREA_DESDE, &ULTIMO_LATIDO);
         if resultado.is_err() {
-            MENU_ABIERTO.store(false, Ordering::Relaxed);
+            liberar_tras_panico(gen_tarea, &GENERACION, &MENU_ABIERTO);
             avisar_error("Algo falló leyendo ese libro (error interno, detalle en el log).".into());
         }
     }
@@ -1021,6 +1428,7 @@ pub fn daemon() -> i32 {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Tarea>(64);
     let _ = TX_TAREAS.set(tx);
     TRABAJADOR_VIVO.store(true, Ordering::Relaxed);
+    ULTIMO_LATIDO.store(ahora_ms(), Ordering::Relaxed);
     std::thread::spawn(move || bucle_trabajador(rx));
     reparar_registro_si_se_movio();
 
@@ -1179,6 +1587,408 @@ fn reparar_registro_si_se_movio() {
         match crate::instalador::registrar_programa(&exe) {
             Ok(()) => crate::registro::registrar(&format!("«Abrir con» actualizado a {}", exe.display())),
             Err(e) => crate::registro::registrar(&format!("error: no pude actualizar «Abrir con»: {e}")),
+        };
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn finalizacion_inmediata_durante_el_envio_desbloquea_sin_esperar_la_caducidad() {
+        let generacion = AtomicU64::new(0);
+        let menu_desde = AtomicU64::new(0);
+        let menu_abierto = AtomicBool::new(false);
+        let gen = 1;
+        // El trabajador puede terminar en el acto (entrega inmediata): su
+        // liberación ocurre dentro del propio envío. Con el estado publicado
+        // antes de enviar, esa liberación sí ve su generación y desbloquea
+        // ya, sin esperar a que expire `MENU_CADUCA_MS` (20 s).
+        let enviado = publicar_y_enviar(gen, 1000, &generacion, &menu_desde, &menu_abierto, || {
+            liberar_menu_en(gen, &generacion, &menu_abierto);
+            true
+        });
+        assert!(enviado);
+        assert_eq!(generacion.load(Ordering::Relaxed), gen);
+        assert_eq!(menu_desde.load(Ordering::Relaxed), 1000);
+        assert!(
+            !menu_abierto.load(Ordering::Relaxed),
+            "debió desbloquearse ya, sin esperar MENU_CADUCA_MS"
+        );
+    }
+
+    #[test]
+    fn si_el_envio_falla_solo_revierte_lo_propio() {
+        // Envío fallido con la generación propia: se revierte el menú.
+        let generacion = AtomicU64::new(0);
+        let menu_desde = AtomicU64::new(0);
+        let menu_abierto = AtomicBool::new(false);
+        let enviado = publicar_y_enviar(1, 1000, &generacion, &menu_desde, &menu_abierto, || false);
+        assert!(!enviado);
+        assert!(!menu_abierto.load(Ordering::Relaxed));
+
+        // Envío fallido pero la generación ya no es la propia (pausa/reinicio
+        // o un clic más nuevo en medio): no se toca el menú ajeno.
+        let generacion = AtomicU64::new(0);
+        let menu_desde = AtomicU64::new(0);
+        let menu_abierto = AtomicBool::new(false);
+        let enviado = publicar_y_enviar(1, 1000, &generacion, &menu_desde, &menu_abierto, || {
+            generacion.store(2, Ordering::Relaxed);
+            menu_abierto.store(true, Ordering::Relaxed);
+            false
+        });
+        assert!(!enviado);
+        assert_eq!(generacion.load(Ordering::Relaxed), 2);
+        assert!(menu_abierto.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn invalidar_impide_que_una_tarea_vieja_libere_el_menu_nuevo() {
+        let generacion = AtomicU64::new(0);
+        let menu_desde = AtomicU64::new(0);
+        let menu_abierto = AtomicBool::new(false);
+        publicar_menu(1, 1000, &generacion, &menu_desde, &menu_abierto);
+        assert!(menu_abierto.load(Ordering::Relaxed));
+
+        let nueva = invalidar_tareas(&generacion, &menu_abierto);
+        assert_eq!(nueva, 2);
+        assert!(!menu_abierto.load(Ordering::Relaxed));
+
+        publicar_menu(nueva, 2000, &generacion, &menu_desde, &menu_abierto);
+        liberar_menu_en(1, &generacion, &menu_abierto); // tarea vieja
+        assert!(menu_abierto.load(Ordering::Relaxed), "la tarea vieja no debe liberar el menú nuevo");
+        liberar_menu_en(nueva, &generacion, &menu_abierto);
+        assert!(!menu_abierto.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn tarea_bloqueada_superando_limite_corto_exige_relanzar_aunque_el_hilo_viva() {
+        let tarea_desde = AtomicU64::new(0);
+        let ultimo_latido = AtomicU64::new(0);
+        let limite = 50; // ms: corto a propósito en la prueba
+
+        marcar_inicio_tarea(1000, &tarea_desde, &ultimo_latido);
+        assert_eq!(tarea_desde.load(Ordering::Relaxed), 1000);
+        assert_eq!(ultimo_latido.load(Ordering::Relaxed), 1000);
+        assert!(!tarea_bloqueada(&tarea_desde, &ultimo_latido, 1049, limite));
+        assert!(!supervision_exige_relanzamiento(true, &tarea_desde, &ultimo_latido, 1049, limite));
+
+        // Aunque el hilo trabajador siga vivo, una tarea que supera el
+        // límite debe mandar relanzar el daemon.
+        assert!(tarea_bloqueada(&tarea_desde, &ultimo_latido, 1051, limite));
+        assert!(supervision_exige_relanzamiento(true, &tarea_desde, &ultimo_latido, 1051, limite));
+
+        marcar_fin_tarea(2000, &tarea_desde, &ultimo_latido);
+        assert_eq!(tarea_desde.load(Ordering::Relaxed), 0);
+        assert_eq!(ultimo_latido.load(Ordering::Relaxed), 2000);
+        assert!(!tarea_bloqueada(&tarea_desde, &ultimo_latido, 999_999, limite));
+        assert!(!supervision_exige_relanzamiento(true, &tarea_desde, &ultimo_latido, 999_999, limite));
+        // Sin hilo trabajador sí se relanza, como hasta ahora.
+        assert!(supervision_exige_relanzamiento(false, &tarea_desde, &ultimo_latido, 999_999, limite));
+    }
+
+    #[test]
+    fn panico_de_tarea_vieja_no_cierra_el_menu_de_una_generacion_nueva() {
+        let generacion = AtomicU64::new(0);
+        let menu_desde = AtomicU64::new(0);
+        let menu_abierto = AtomicBool::new(false);
+        publicar_menu(1, 1000, &generacion, &menu_desde, &menu_abierto);
+        // El menú de la generación 1 expiró y ya se publicó uno nuevo.
+        publicar_menu(2, 25_000, &generacion, &menu_desde, &menu_abierto);
+
+        liberar_tras_panico(Some(1), &generacion, &menu_abierto);
+        assert!(menu_abierto.load(Ordering::Relaxed), "el pánico viejo no debe cerrar el menú nuevo");
+
+        // `CopiarIndice` no tiene generación: su pánico tampoco cierra un menú ajeno.
+        liberar_tras_panico(None, &generacion, &menu_abierto);
+        assert!(menu_abierto.load(Ordering::Relaxed));
+
+        // La generación vigente sí se libera al entrar en pánico su tarea.
+        liberar_tras_panico(Some(2), &generacion, &menu_abierto);
+        assert!(!menu_abierto.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn caducidad_no_cierra_el_menu_de_una_generacion_nueva() {
+        let generacion = AtomicU64::new(0);
+        let menu_desde = AtomicU64::new(0);
+        let menu_abierto = AtomicBool::new(false);
+        publicar_menu(1, 1000, &generacion, &menu_desde, &menu_abierto);
+        let gen_vista = 1; // generación leída al empezar a mirar si caducó
+        // Mientras tanto se publicó un menú nuevo, todavía fresco.
+        publicar_menu(2, 25_000, &generacion, &menu_desde, &menu_abierto);
+
+        let ocupado = caducar_menu_si_vigente(gen_vista, 26_000, MENU_CADUCA_MS, &generacion, &menu_desde, &menu_abierto);
+        assert!(ocupado);
+        assert!(menu_abierto.load(Ordering::Relaxed));
+
+        // Caducada la vigencia propia, sí se cierra.
+        let ocupado = caducar_menu_si_vigente(2, 46_000, MENU_CADUCA_MS, &generacion, &menu_desde, &menu_abierto);
+        assert!(!ocupado);
+        assert!(!menu_abierto.load(Ordering::Relaxed));
+
+        // Sin caducar, el menú sigue ocupado.
+        publicar_menu(3, 50_000, &generacion, &menu_desde, &menu_abierto);
+        assert!(caducar_menu_si_vigente(3, 60_000, MENU_CADUCA_MS, &generacion, &menu_desde, &menu_abierto));
+        assert!(menu_abierto.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn linea_rendimiento_lista_etapas_y_mensajes() {
+        let linea = linea_rendimiento(
+            "anticlick",
+            &[("resolver_libro", 3), ("leer_entradas", 10), ("leer_arbol", 25)],
+            137,
+        );
+        assert_eq!(
+            linea,
+            "rendimiento anticlick: resolver_libro=3ms leer_entradas=10ms leer_arbol=25ms mensajes_win32=137"
+        );
+        let extraer = linea_rendimiento("copiar-capitulo", &[("extraer", 42)], 0);
+        assert_eq!(extraer, "rendimiento copiar-capitulo: extraer=42ms mensajes_win32=0");
+    }
+
+    #[test]
+    fn etapas_rendimiento_deja_solo_las_medianas_en_orden() {
+        // Fallo al resolver: solo consta la etapa intentada, con lo que tardó.
+        let parcial = etapas_rendimiento(&[
+            ("resolver_libro", Some(7)),
+            ("leer_entradas", None),
+            ("leer_arbol", None),
+        ]);
+        assert_eq!(
+            linea_rendimiento("anticlick", &parcial, 0),
+            "rendimiento anticlick: resolver_libro=7ms mensajes_win32=0"
+        );
+        // Fallo al leer entradas: resolver + entradas, sin leer_arbol.
+        let parcial = etapas_rendimiento(&[
+            ("resolver_libro", Some(3)),
+            ("leer_entradas", Some(50_000)),
+            ("leer_arbol", None),
+        ]);
+        assert_eq!(
+            linea_rendimiento("anticlick", &parcial, 0),
+            "rendimiento anticlick: resolver_libro=3ms leer_entradas=50000ms mensajes_win32=0"
+        );
+        // Sin ninguna etapa medida no se inventa ninguna.
+        assert!(etapas_rendimiento(&[("resolver_libro", None)]).is_empty());
+    }
+
+    // -- Caché de índices (2.3b): una entrada, clave ruta+tamaño+mtime. --
+    fn archivo_cache(nombre: &str, contenido: &[u8]) -> PathBuf {
+        let ruta = std::env::temp_dir().join(format!("sumatra-libra-cache-{nombre}-{}.epub", std::process::id()));
+        std::fs::write(&ruta, contenido).unwrap();
+        ruta
+    }
+
+    fn fijar_mtime_cache(ruta: &std::path::Path, cuando: std::time::SystemTime) {
+        let f = std::fs::OpenOptions::new().write(true).open(ruta).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(cuando)).unwrap();
+    }
+
+    fn entradas_cache_prueba(titulo: &str) -> Vec<crate::extractores::Entrada> {
+        vec![crate::extractores::Entrada::new(
+            0,
+            titulo,
+            crate::extractores::Destino::Spine { indice: 0, fragmento: String::new() },
+        )]
+    }
+
+    /// Cargador que cuenta sus llamadas y titula según la llamada: si una
+    /// segunda lectura devuelve «carga-1» sin contar, vino de la caché.
+    fn cargador_contando(
+        llamadas: &std::sync::Arc<AtomicUsize>,
+    ) -> impl FnOnce(&std::path::Path) -> Result<Vec<crate::extractores::Entrada>, String> {
+        let llamadas = std::sync::Arc::clone(llamadas);
+        move |_ruta| {
+            let n = llamadas.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(entradas_cache_prueba(&format!("carga-{n}")))
         }
+    }
+
+    #[test]
+    fn segunda_lectura_con_la_misma_clave_no_vuelve_a_leer_el_libro() {
+        let ruta = archivo_cache("misma-clave", b"contenido");
+        fijar_mtime_cache(&ruta, std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000));
+        let cache = CacheEntradas::nueva();
+        let llamadas = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let mut primera = cache.obtener(&ruta, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 1);
+        assert_eq!(primera, entradas_cache_prueba("carga-1"));
+        // Tocar lo devuelto no debe tocar lo guardado: copia propia.
+        primera.push(crate::extractores::Entrada::new(
+            0,
+            "extra",
+            crate::extractores::Destino::Spine { indice: 1, fragmento: String::new() },
+        ));
+
+        let segunda = cache.obtener(&ruta, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 1, "la segunda lectura debió venir de la caché");
+        assert_eq!(segunda, entradas_cache_prueba("carga-1"));
+
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn cambiar_el_tamano_recarga_aunque_el_mtime_sea_el_mismo() {
+        let ruta = archivo_cache("cambia-tamano", b"12345");
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fijar_mtime_cache(&ruta, t0);
+        let cache = CacheEntradas::nueva();
+        let llamadas = std::sync::Arc::new(AtomicUsize::new(0));
+
+        cache.obtener(&ruta, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 1);
+
+        // Otro tamaño, pero el mtime se repone al mismo instante.
+        std::fs::write(&ruta, b"123456789").unwrap();
+        fijar_mtime_cache(&ruta, t0);
+
+        let segunda = cache.obtener(&ruta, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 2, "distinto tamaño debió recargar");
+        assert_eq!(segunda, entradas_cache_prueba("carga-2"));
+
+        // Y la clave nueva ya quedó cacheada.
+        cache.obtener(&ruta, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 2);
+
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn cambiar_el_mtime_recarga_aunque_el_tamano_sea_el_mismo() {
+        let ruta = archivo_cache("cambia-mtime", b"12345");
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fijar_mtime_cache(&ruta, t0);
+        let cache = CacheEntradas::nueva();
+        let llamadas = std::sync::Arc::new(AtomicUsize::new(0));
+
+        cache.obtener(&ruta, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 1);
+
+        // Mismo tamaño y contenido; solo se mueve el mtime.
+        fijar_mtime_cache(&ruta, t0 + std::time::Duration::from_secs(60));
+
+        let segunda = cache.obtener(&ruta, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 2, "distinto mtime debió recargar");
+        assert_eq!(segunda, entradas_cache_prueba("carga-2"));
+
+        // Y la clave nueva ya quedó cacheada.
+        cache.obtener(&ruta, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 2);
+
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn un_error_no_se_cachea_y_la_siguiente_llamada_reintenta() {
+        let ruta = archivo_cache("error-no-cachea", b"contenido");
+        fijar_mtime_cache(&ruta, std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000));
+        let cache = CacheEntradas::nueva();
+        let llamadas = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let fallo = {
+            let llamadas = std::sync::Arc::clone(&llamadas);
+            move |_ruta: &std::path::Path| {
+                llamadas.fetch_add(1, Ordering::Relaxed);
+                Err("fallo de prueba".to_string())
+            }
+        };
+        assert_eq!(cache.obtener(&ruta, fallo).unwrap_err(), "fallo de prueba");
+        assert_eq!(llamadas.load(Ordering::Relaxed), 1);
+
+        // La siguiente llamada reintenta el cargador (no repite el error guardado).
+        let ok = cache.obtener(&ruta, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 2, "tras un error debió reintentar");
+        assert_eq!(ok, entradas_cache_prueba("carga-2"));
+
+        // Y el éxito sí quedó cacheado.
+        cache.obtener(&ruta, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 2);
+
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn una_ruta_distinta_recarga_y_desplaza_a_la_anterior() {
+        let ruta_a = archivo_cache("ruta-a", b"mismo contenido");
+        let ruta_b = archivo_cache("ruta-b", b"mismo contenido");
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fijar_mtime_cache(&ruta_a, t0);
+        fijar_mtime_cache(&ruta_b, t0);
+        let cache = CacheEntradas::nueva();
+        let llamadas = std::sync::Arc::new(AtomicUsize::new(0));
+
+        cache.obtener(&ruta_a, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 1);
+
+        // Mismo tamaño y mtime: solo cambia la ruta.
+        cache.obtener(&ruta_b, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 2, "otra ruta debió recargar");
+
+        // La caché guarda una sola entrada: volver a la primera recarga.
+        cache.obtener(&ruta_a, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 3, "la entrada anterior ya fue desplazada");
+
+        cache.obtener(&ruta_a, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 3);
+
+        let _ = std::fs::remove_file(&ruta_a);
+        let _ = std::fs::remove_file(&ruta_b);
+    }
+
+    #[test]
+    fn una_ruta_con_otras_mayusculas_usa_la_misma_entrada() {
+        let ruta = archivo_cache("con-MAYUSCULAS", b"contenido");
+        fijar_mtime_cache(&ruta, std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000));
+        let otra_forma = PathBuf::from(ruta.to_string_lossy().to_uppercase());
+        let cache = CacheEntradas::nueva();
+        let llamadas = std::sync::Arc::new(AtomicUsize::new(0));
+
+        cache.obtener(&ruta, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 1);
+
+        cache.obtener(&otra_forma, cargador_contando(&llamadas)).unwrap();
+        assert_eq!(llamadas.load(Ordering::Relaxed), 1, "Windows no distingue estas rutas");
+
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn copiar_indice_resuelve_sobre_la_raiz_capturada_al_pulsar() {
+        // Ctrl+Alt+T: la raíz se captura al pulsar y el trabajador resuelve
+        // sobre ESA ventana aunque para cuando se atiende la tarea el foco
+        // ya haya saltado a otro libro.
+        let raiz_a = 0xA001usize;
+        let libro_a = PathBuf::from(r"D:\libros-a\LibroA.epub");
+        let ruta = ruta_copiar_indice_desde(raiz_a, |hw| {
+            assert_eq!(hw.0 as usize, raiz_a, "debió resolver sobre la ventana capturada al pulsar");
+            Some(libro_a.clone())
+        });
+        assert_eq!(ruta, Some(libro_a.clone()));
+        // Sin ventana capturada no se consulta al resolvedor: nunca se cae
+        // en silencio al libro que esté al frente cuando se atiende la cola.
+        let ruta = ruta_copiar_indice_desde(0, |_hw| panic!("sin raíz capturada no debió resolver nada"));
+        assert_eq!(ruta, None);
+
+        // La confirmación nombra el archivo copiado, no solo cuántas entradas.
+        let texto = texto_confirmacion_copiar_indice(3, Path::new(r"D:\libros\Mi Libro.epub"));
+        assert!(texto.contains("3 entradas"), "falta el conteo: {texto}");
+        assert!(texto.contains("Mi Libro.epub"), "falta el nombre del archivo: {texto}");
+    }
+
+    #[test]
+    fn parsear_rango_casos() {
+        // G11: casos exactos del parser del prompt de rango.
+        assert_eq!(parsear_rango("12-30"), Some((12, 30)));
+        assert_eq!(parsear_rango("12\u{2013}30"), Some((12, 30))); // en-dash
+        assert_eq!(parsear_rango(" 12 - 30 "), Some((12, 30)));
+        assert_eq!(parsear_rango("12"), Some((12, 12)));
+        assert_eq!(parsear_rango("0"), None);
+        assert_eq!(parsear_rango("30-12"), None);
+        assert_eq!(parsear_rango("abc"), None);
+        assert_eq!(parsear_rango("12-"), None);
     }
 }

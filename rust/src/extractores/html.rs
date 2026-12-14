@@ -312,6 +312,23 @@ mod pruebas {
     }
 
     #[test]
+    fn entradas_y_texto_exactos_via_fichero() {
+        // G8: filas 10/20 del inventario — vía `entradas_html`/
+        // `texto_capitulo_html`, no solo por bloques.
+        let ruta = std::env::temp_dir().join(format!("sumatra-libra-g8-{}.html", std::process::id()));
+        std::fs::write(
+            &ruta,
+            "<HTML><HEAD><META charset=\"utf-8\"><TITLE>X</TITLE></HEAD><BODY><H1>Uno</H1><P>linea uno<BR>linea dos<IMG src=\"x.png\"></P><H1>Dos</H1><P>dos</P></BODY></HTML>",
+        )
+        .unwrap();
+        let e = entradas_html(&ruta).unwrap();
+        assert_eq!(e.iter().map(|x| x.titulo.as_str()).collect::<Vec<_>>(), vec!["Uno", "Dos"]);
+        assert_eq!(texto_capitulo_html(&ruta, &e, 0, true).unwrap(), "Uno\n\nlinea uno\n\nlinea dos");
+        assert_eq!(texto_capitulo_html(&ruta, &e, 1, true).unwrap(), "Dos\n\ndos");
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
     fn entidades() {
         assert_eq!(decodificar_entidades("Cap&iacute;tulo&nbsp;1"), "Capítulo 1");
         assert_eq!(decodificar_entidades("Uno&mdash;dos &#8212; tres"), "Uno—dos — tres");

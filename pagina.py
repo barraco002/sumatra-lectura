@@ -125,19 +125,29 @@ def _poner(cuerpo, clave, valor, indent):
 
 def _entrada(t, archivo):
     """(inicio, fin) del cuerpo del FileState cuyo archivo se llama `archivo`, y su ruta. El primero que aparece
-    es el más reciente. Acepta un nombre suelto o una ruta completa."""
+    es el más reciente. Acepta un nombre suelto o una ruta completa. Si hay más de una ruta distinta con el
+    mismo nombre (Windows no distingue mayúsculas ni barras al comparar), no se adivina cuál es: KeyError.
+    La misma ruta repetida sí vale: es el mismo libro y manda su primera entrada."""
     if not archivo:
         return None
     try:
         fs = tema_sumatra._bloque(t, 'FileStates')
     except KeyError:
         return None
-    buscado = os.path.basename(archivo).lower()
+    buscado = os.path.normcase(os.path.basename(archivo))
+    halladas = []
     for m in re.finditer(r'^\t\[\n(.*?)^\t\]$', fs.group(1), re.M | re.S):
         ruta = re.search(r'^\t\tFilePath = (.*)$', m.group(1), re.M)
-        if ruta and os.path.basename(ruta.group(1).strip()).lower() == buscado:
-            return fs.start(1) + m.start(1), fs.start(1) + m.end(1), ruta.group(1).strip()
-    return None
+        if ruta and os.path.normcase(os.path.basename(ruta.group(1).strip())) == buscado:
+            halladas.append((fs.start(1) + m.start(1), fs.start(1) + m.end(1), ruta.group(1).strip()))
+    rutas = []
+    for _, _, ruta in halladas:
+        if os.path.normcase(ruta) not in {os.path.normcase(r) for r in rutas}:
+            rutas.append(ruta)
+    if len(rutas) > 1:
+        raise KeyError(f'hay más de un libro llamado «{os.path.basename(archivo)}» en el historial de Sumatra '
+                       f'({", ".join(rutas)}): no sé cuál es el abierto')
+    return halladas[0] if halladas else None
 
 
 _SUB = re.compile(r'^\t\tEBookUI \[\n(.*?)^\t\t\]\n', re.M | re.S)
@@ -166,8 +176,8 @@ def escribir_pagina(t, ancho, alto, margen, archivo=None, solo_libro=False):
     """Devuelve la configuración con la página nueva. Para todos: el bloque general, y el libro abierto deja de
     tener página propia (si no, no se vería el cambio). Solo para el libro: su propio bloque EBookUI."""
     valores = {'LayoutDx': round(ancho), 'LayoutDy': round(alto), 'Margin': round(margen)}
-    e = _entrada(t, archivo)
     if solo_libro:
+        e = _entrada(t, archivo)  # con homónimos, el KeyError de _entrada: aquí no se puede adivinar
         if not e:
             raise KeyError(f'no encuentro «{archivo}» en el historial de Sumatra')
         cuerpo = t[e[0]:e[1]]
@@ -184,7 +194,10 @@ def escribir_pagina(t, ancho, alto, margen, archivo=None, solo_libro=False):
         return t[:e[0]] + cuerpo + t[e[1]:]
     for k, v in valores.items():
         t = tema_sumatra.poner_en(t, 'EBookUI', k, v)
-    e = _entrada(t, archivo)
+    try:
+        e = _entrada(t, archivo)
+    except KeyError:
+        e = None  # homónimos: el cambio general sí va; no se toca el bloque propio de ninguno de los dos
     if e:
         cuerpo = t[e[0]:e[1]]
         sub = _SUB.search(cuerpo)
@@ -214,7 +227,10 @@ def restaurar_bloques(t, copia, archivo=None):
     if g is not None:
         m = tema_sumatra._bloque(t, 'EBookUI')
         t = t[:m.start(1)] + g + t[m.end(1):]
-    e = _entrada(t, archivo)
+    try:
+        e = _entrada(t, archivo)
+    except KeyError:
+        e = None  # homónimos: el bloque general ya quedó restaurado; el propio de cada libro no se toca
     if e:
         cuerpo = t[e[0]:e[1]]
         sub = _SUB.search(cuerpo)
@@ -295,8 +311,20 @@ def construir(hwnd, ruta_ajustes):
             self.cargando = True
             self.archivo = archivo_del_titulo(titulo_de(hwnd)) if hwnd else os.environ.get('PAGINA_LIBRO')
             t = tema_sumatra.leer(ruta_ajustes)
-            self.copia = bloques_de_pagina(t, self.archivo)
-            actual = leer_pagina(t, self.archivo)
+            self.homonimos = False
+            try:
+                self.copia = bloques_de_pagina(t, self.archivo)
+                actual = leer_pagina(t, self.archivo)
+            except KeyError:
+                # Dos libros con el mismo nombre: no se adivina cuál está abierto. El panel abre con lo
+                # general y lo explica en la nota; «Solo este libro» queda apagado hasta que se aclare.
+                self.homonimos = True
+                try:
+                    general = tema_sumatra._bloque(t, 'EBookUI').group(1)
+                except KeyError:
+                    general = None
+                self.copia = (general, None)
+                actual = leer_pagina(t, None)
 
             fuente = QFont()
             fuente.setFamilies(['Segoe UI Variable Text', 'Segoe UI'])
@@ -443,12 +471,15 @@ def construir(hwnd, ruta_ajustes):
             libro = self.archivo or ''
             if not libro:
                 self.nota.setText('No hay un libro abierto: los cambios valdrán para los libros que abras.')
+            elif self.homonimos:
+                self.nota.setText(f'Hay dos libros llamados «{libro}» en el historial: los cambios valdrán '
+                                  'para todos salvo los que tengan página propia.')
             elif not libro.lower().endswith(LIBROS):
                 self.nota.setText('Este documento tiene páginas fijas (PDF u otro): solo cambian los libros '
                                   'EPUB, MOBI, FB2 y parecidos.')
             else:
                 self.nota.setText(f'Abierto: {libro}')
-            self.solo.setEnabled(bool(libro))
+            self.solo.setEnabled(bool(libro) and not self.homonimos)
 
         def elegir_formato(self, i):
             if i < len(FORMATOS):
@@ -468,10 +499,11 @@ def construir(hwnd, ruta_ajustes):
         def aplicar(self):
             v = self.valores()
             try:
-                t = tema_sumatra.leer(ruta_ajustes)
-                t = escribir_pagina(t, v['ancho'], v['alto'], v['margen'], self.archivo,
-                                    solo_libro=self.solo.isChecked() and bool(self.archivo))
-                tema_sumatra.escribir(ruta_ajustes, t)
+                def transformar(t):
+                    return escribir_pagina(t, v['ancho'], v['alto'], v['margen'], self.archivo,
+                                           solo_libro=self.solo.isChecked() and bool(self.archivo))
+
+                tema_sumatra.modificar_ajustes(ruta_ajustes, transformar)
             except (OSError, KeyError) as e:
                 self.nota.setText(f'No pude guardar el cambio: {e}')
                 return
@@ -482,14 +514,19 @@ def construir(hwnd, ruta_ajustes):
         def volver(self):
             self.reloj.stop()
             try:
-                t = restaurar_bloques(tema_sumatra.leer(ruta_ajustes), self.copia, self.archivo)
-                tema_sumatra.escribir(ruta_ajustes, t)
+                def transformar(t):
+                    return restaurar_bloques(t, self.copia, self.archivo)
+
+                t, _escribio = tema_sumatra.modificar_ajustes(ruta_ajustes, transformar)
             except (OSError, KeyError) as e:
                 self.nota.setText(f'No pude deshacer: {e}')
                 return
             if hwnd:
                 QTimer.singleShot(250, lambda: recargar(hwnd))
-            actual = leer_pagina(t, self.archivo)
+            # Con homónimos no se sabe qué libro propio mostrar: vale lo general (sin KeyError).
+            # Aplicar/deshacer solo toca los bloques EBookUI, no el historial: los homónimos
+            # siguen siéndolo, así que el estado no se recalcula.
+            actual = leer_pagina(t, None if self.homonimos else self.archivo)
             self.cargando = True
             (self.solo if actual['propio'] else self.todos).setChecked(True)
             self.cargando = False

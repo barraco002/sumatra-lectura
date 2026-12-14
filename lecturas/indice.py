@@ -6,7 +6,7 @@ Guarda el resultado en lecturas.json, junto a este archivo.
 Se ejecuta dentro de calibre-debug para aprovechar sus lectores de metadatos.
 Lo costoso (metadatos, portada, estructura del EPUB) se calcula una sola vez por versión de cada archivo.
 """
-import hashlib, html, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, unicodedata, zipfile
+import ctypes, hashlib, html, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, unicodedata, zipfile
 from datetime import datetime, timezone
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -24,6 +24,8 @@ POPPLER = entorno.calibre_bin()
 # Caracteres por página de Sumatra 3.7 con el CSS de lectura (medido: 853 264 caracteres ocupan 600 páginas).
 CARACTERES_POR_PAGINA = 1420
 SIN_VENTANA = 0x08000000  # CREATE_NO_WINDOW: que pdftoppm no abra consolas
+MUTEX_LECTURAS = r'Local\SumatraLecturasJson'
+TIMEOUT_POPPLER = 20  # segundos por subproceso de poppler (y por la limpieza de temporales)
 ETIQUETA = re.compile(r'<[^>]+>')
 ESPACIOS = re.compile(r'\s+')
 
@@ -175,33 +177,45 @@ def _pdf_temporal(ruta):
     return copia, carpeta
 
 
-def _poppler(herramienta, *args):
-    return subprocess.run([os.path.join(POPPLER, herramienta), *args], capture_output=True, creationflags=SIN_VENTANA)
+def _poppler(herramienta, *args, timeout=None):
+    if timeout is None:
+        timeout = TIMEOUT_POPPLER
+    return subprocess.run([os.path.join(POPPLER, herramienta), *args], capture_output=True,
+                          creationflags=SIN_VENTANA, timeout=timeout)
 
 
 def _limpiar(temporal):
     if temporal:
-        subprocess.run(['cmd', '/c', 'rmdir', '/s', '/q', temporal], creationflags=SIN_VENTANA)
+        try:
+            subprocess.run(['cmd', '/c', 'rmdir', '/s', '/q', temporal], creationflags=SIN_VENTANA,
+                           timeout=TIMEOUT_POPPLER)
+        except (subprocess.TimeoutExpired, OSError):
+            pass  # una limpieza colgada no debe colgar la indexación ni tapar el error que la provocó
+
+
+def _info_pdf(origen):
+    """Título, autor y páginas de pdfinfo sobre una ruta ya resuelta para poppler."""
+    salida = _poppler('pdfinfo.exe', '-enc', 'UTF-8', origen).stdout.decode('utf-8', 'replace')
+    campos = dict(re.findall(r'^(\w[\w ]*?):\s+(.*?)\s*$', salida, re.M))
+    paginas = campos.get('Pages', '')
+    return campos.get('Title') or None, campos.get('Author') or None, int(paginas) if paginas.isdigit() else None
 
 
 def info_pdf(ruta):
     """Título, autor y páginas de un PDF en una sola llamada a pdfinfo."""
     origen, temporal = _pdf_temporal(ruta)
     try:
-        salida = _poppler('pdfinfo.exe', '-enc', 'UTF-8', origen).stdout.decode('utf-8', 'replace')
+        return _info_pdf(origen)
     finally:
         _limpiar(temporal)
-    campos = dict(re.findall(r'^(\w[\w ]*?):\s+(.*?)\s*$', salida, re.M))
-    paginas = campos.get('Pages', '')
-    return campos.get('Title') or None, campos.get('Author') or None, int(paginas) if paginas.isdigit() else None
 
 
 def paginas_pdf(ruta):
     return info_pdf(ruta)[2]
 
 
-def portada_pdf(ruta):
-    origen, temporal = _pdf_temporal(ruta)
+def _portada_pdf(origen):
+    """Primera página en JPEG de pdftoppm sobre una ruta ya resuelta para poppler."""
     # Carpeta propia por llamada: la ventana e inicio.py pueden indexar a la vez y no deben cruzarse portadas.
     carpeta = tempfile.mkdtemp(prefix='lecturas-portada-')
     salida = os.path.join(carpeta, 'portada')
@@ -212,8 +226,15 @@ def portada_pdf(ruta):
                 return f.read()
     finally:
         _limpiar(carpeta)
-        _limpiar(temporal)
     return None
+
+
+def portada_pdf(ruta):
+    origen, temporal = _pdf_temporal(ruta)
+    try:
+        return _portada_pdf(origen)
+    finally:
+        _limpiar(temporal)
 
 
 def estructura_epub(ruta):
@@ -290,50 +311,75 @@ def metadatos_epub(ruta):
     return (html.unescape(re.sub(r'<[^>]+>', '', titulo.group(1))).strip() if titulo else None), [a for a in autores if a], datos
 
 
+def _leer_metadatos(ruta):
+    """Metadatos como leer_metadatos, más las páginas del pdfinfo ya hecho y si se hizo.
+
+    `info_obtenida` distingue «pdfinfo ya corrió sobre esta versión» de «ni se le llamó»
+    (la biblioteca de calibre ya daba título y portada): solo entonces _refrescar_archivo
+    debe pedir las páginas, y una sola vez. La ruta para poppler se resuelve una vez por
+    llamada (origen()) y sirve para pdfinfo y pdftoppm: sin segunda copia temporal.
+    """
+    titulo, autores, portada = None, [], None
+    paginas, info_obtenida = None, False
+    origen_pdf, temporal_pdf = None, None
+
+    def origen():
+        nonlocal origen_pdf, temporal_pdf
+        if origen_pdf is None:
+            origen_pdf, temporal_pdf = _pdf_temporal(ruta)
+        return origen_pdf
+
+    try:
+        carpeta = os.path.dirname(ruta)
+        lib = biblioteca()
+        if lib and clave(ruta).startswith(clave(lib)) and os.path.exists(os.path.join(carpeta, 'metadata.opf')):
+            opf = open(os.path.join(carpeta, 'metadata.opf'), encoding='utf-8', errors='replace').read()
+            t = re.search(r'<dc:title[^>]*>(.*?)</dc:title>', opf, re.S)
+            titulo = html.unescape(t.group(1)).strip() if t else None
+            autores = [html.unescape(a).strip() for a in re.findall(r'<dc:creator[^>]*>(.*?)</dc:creator>', opf, re.S)]
+            if os.path.exists(os.path.join(carpeta, 'cover.jpg')):
+                portada = open(os.path.join(carpeta, 'cover.jpg'), 'rb').read()
+        ext = os.path.splitext(ruta)[1][1:].lower()
+        if _desconocido(titulo) or portada is None:
+            try:
+                if ext == 'epub':
+                    t, a, p = metadatos_epub(ruta)
+                elif ext == 'pdf':
+                    t, autor, paginas = _info_pdf(origen())
+                    info_obtenida = True
+                    a, p = ([autor] if autor else []), None
+                else:  # MOBI, AZW3, FB2…: los lectores de calibre
+                    from calibre.ebooks.metadata.meta import get_metadata
+                    with open(ruta, 'rb') as f:
+                        mi = get_metadata(f, ext, force_read_metadata=True)
+                    t, a, p = mi.title, list(mi.authors or []), (mi.cover_data[1] if mi.cover_data else None)
+                if _desconocido(titulo) and not _desconocido(t):
+                    titulo = t
+                if not autores and a and not _desconocido(a[0]):
+                    autores = a
+                if portada is None:
+                    portada = p
+                if portada is None and ext == 'epub':  # portada hecha solo de texto (XHTML): calibre la renderiza
+                    from calibre.ebooks.metadata.meta import get_metadata
+                    with open(ruta, 'rb') as f:
+                        mi = get_metadata(f, ext, force_read_metadata=True)
+                    portada = mi.cover_data[1] if mi.cover_data else None
+            except Exception:
+                pass
+        if portada is None and ext == 'pdf':
+            portada = _portada_pdf(origen())
+        if _desconocido(titulo) or not autores:
+            t, a = _desde_nombre(ruta)
+            titulo = t if _desconocido(titulo) else titulo
+            autores = autores or a
+        return titulo, autores, portada, paginas, info_obtenida
+    finally:
+        _limpiar(temporal_pdf)
+
+
 def leer_metadatos(ruta):
     """Título, autores y bytes de portada; prefiere lo que calibre ya tiene curado en su biblioteca."""
-    titulo, autores, portada = None, [], None
-    carpeta = os.path.dirname(ruta)
-    lib = biblioteca()
-    if lib and clave(ruta).startswith(clave(lib)) and os.path.exists(os.path.join(carpeta, 'metadata.opf')):
-        opf = open(os.path.join(carpeta, 'metadata.opf'), encoding='utf-8', errors='replace').read()
-        t = re.search(r'<dc:title[^>]*>(.*?)</dc:title>', opf, re.S)
-        titulo = html.unescape(t.group(1)).strip() if t else None
-        autores = [html.unescape(a).strip() for a in re.findall(r'<dc:creator[^>]*>(.*?)</dc:creator>', opf, re.S)]
-        if os.path.exists(os.path.join(carpeta, 'cover.jpg')):
-            portada = open(os.path.join(carpeta, 'cover.jpg'), 'rb').read()
-    ext = os.path.splitext(ruta)[1][1:].lower()
-    if _desconocido(titulo) or portada is None:
-        try:
-            if ext == 'epub':
-                t, a, p = metadatos_epub(ruta)
-            elif ext == 'pdf':
-                t, autor, _ = info_pdf(ruta)
-                a, p = ([autor] if autor else []), None
-            else:  # MOBI, AZW3, FB2…: los lectores de calibre
-                from calibre.ebooks.metadata.meta import get_metadata
-                with open(ruta, 'rb') as f:
-                    mi = get_metadata(f, ext, force_read_metadata=True)
-                t, a, p = mi.title, list(mi.authors or []), (mi.cover_data[1] if mi.cover_data else None)
-            if _desconocido(titulo) and not _desconocido(t):
-                titulo = t
-            if not autores and a and not _desconocido(a[0]):
-                autores = a
-            if portada is None:
-                portada = p
-            if portada is None and ext == 'epub':  # portada hecha solo de texto (XHTML): calibre la renderiza
-                from calibre.ebooks.metadata.meta import get_metadata
-                with open(ruta, 'rb') as f:
-                    mi = get_metadata(f, ext, force_read_metadata=True)
-                portada = mi.cover_data[1] if mi.cover_data else None
-        except Exception:
-            pass
-    if portada is None and ext == 'pdf':
-        portada = portada_pdf(ruta)
-    if _desconocido(titulo) or not autores:
-        t, a = _desde_nombre(ruta)
-        titulo = t if _desconocido(titulo) else titulo
-        autores = autores or a
+    titulo, autores, portada, _paginas, _info_obtenida = _leer_metadatos(ruta)
     return titulo, autores, portada
 
 
@@ -349,6 +395,88 @@ def guardar_portada(datos, destino):
 
 # ---------------------------------------------------------------- índice
 
+class ActualizacionCancelada(Exception):
+    """La indexación se canceló a mitad (p. ej. porque la ventana se está cerrando): no se guarda nada."""
+
+
+class BloqueoLecturasTimeout(Exception):
+    """La espera acotada venció con el mutex de lecturas tomado por otro hilo/proceso.
+
+    Distinguible a propósito de OSError: quien llama desde la interfaz no
+    debe tratarlo como «no se pudo guardar», sino encolar su mutación y
+    dejar que el trabajador la aplique bloqueando sin molestar. Solo lo
+    levanta una adquisición CON timeout; la espera INFINITE del trabajador
+    y de la CLI jamás llega aquí (WaitForSingleObject no devuelve
+    WAIT_TIMEOUT sin plazo)."""
+
+
+class _BloqueoLecturas:
+    """El named mutex de lecturas.json: CreateMutexW y espera INFINITE (timeout_ms=None, el
+    default) o acotada en ms si se pide plazo; WAIT_OBJECT_0 (0) y WAIT_ABANDONED
+    (0x80, el dueño anterior murió teniéndolo) cuentan como adquirido. Sondeo con plazo que
+    vence: BloqueoLecturasTimeout, sin quedar nada tomado. Cualquier otro resultado es error y
+    jamás se lee-modifica-escribe sin exclusión. Al salir siempre se suelta y se cierra el mango. El mutex
+    de Windows es recursivo por hilo: _actualizar() ya lo tiene y su guardar() final lo vuelve a tomar en el
+    mismo hilo sin bloquearse (la recursión se suelta al salir de cada `with`)."""
+
+    def __init__(self, timeout_ms=None):
+        self.mango = None
+        self.timeout_ms = timeout_ms
+
+    def __enter__(self):
+        if not hasattr(ctypes, 'windll'):
+            raise OSError(f'no pude crear el bloqueo de lecturas ({MUTEX_LECTURAS}): esto solo funciona en Windows')
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint
+        kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+        kernel32.ReleaseMutex.restype = ctypes.c_bool
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        mango = kernel32.CreateMutexW(None, False, MUTEX_LECTURAS)
+        if not mango:
+            raise OSError(f'no pude crear el bloqueo de lecturas ({MUTEX_LECTURAS}): error {ctypes.get_last_error()}')
+        self.mango = mango
+        plazo = 0xFFFFFFFF if self.timeout_ms is None else int(self.timeout_ms)  # INFINITE o acotado
+        espera = kernel32.WaitForSingleObject(mango, plazo)
+        if espera == 0x102:  # WAIT_TIMEOUT: solo posible con plazo
+            kernel32.CloseHandle(mango)
+            self.mango = None
+            raise BloqueoLecturasTimeout(
+                f'el bloqueo de lecturas ({MUTEX_LECTURAS}) sigue ocupado tras {plazo} ms')
+        if espera not in (0, 0x80):  # WAIT_OBJECT_0, WAIT_ABANDONED
+            error = ctypes.get_last_error()
+            kernel32.CloseHandle(mango)
+            self.mango = None
+            raise OSError(f'no pude esperar el bloqueo de lecturas ({MUTEX_LECTURAS}) '
+                          f'(resultado {espera}, error {error})')
+        return self
+
+    def __exit__(self, *exc):
+        if self.mango:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.ReleaseMutex(self.mango)
+            kernel32.CloseHandle(self.mango)
+            self.mango = None
+        return False
+
+
+def bloqueo_lecturas(timeout_ms=None):
+    """Contexto con el bloqueo de lecturas.json tomado durante todo el `with`.
+
+    `timeout_ms=None` (default) espera INFINITE, como siempre para el
+    trabajador y la CLI. Con un plazo en ms, si vence levanta
+    BloqueoLecturasTimeout sin tomar nada: es la vía de la interfaz, que
+    encola su mutación en vez de congelarse."""
+    return _BloqueoLecturas(timeout_ms=timeout_ms)
+
+
+def _debe_cancelar(cancelar):
+    return bool(cancelar() if callable(cancelar) else cancelar)
+
+
 def cargar():
     try:
         return json.load(open(DATOS, encoding='utf-8'))
@@ -356,7 +484,7 @@ def cargar():
         return {'libros': {}}
 
 
-def guardar(datos):
+def _guardar_sin_bloqueo(datos):
     # Temporal único por llamada (no por proceso): la ventana guarda desde su hilo indexador y desde la
     # interfaz, e inicio.py puede coincidir con ambos.
     fd, temporal = tempfile.mkstemp(prefix='lecturas-', suffix='.tmp', dir=os.path.dirname(DATOS))
@@ -367,6 +495,12 @@ def guardar(datos):
     finally:
         if os.path.exists(temporal):
             os.unlink(temporal)
+
+
+def guardar(datos):
+    """Guarda bajo el mutex de lecturas (recursivo por hilo: _actualizar ya lo tiene al llamar aquí)."""
+    with bloqueo_lecturas():
+        _guardar_sin_bloqueo(datos)
 
 
 def _registro(libros, ruta):
@@ -405,12 +539,16 @@ def _refrescar_archivo(rec):
     firma = f'{st.st_size}-{int(st.st_mtime)}'
     es_pdf = rec['ruta'].lower().endswith('.pdf')
     if rec.get('firma') != firma:
-        titulo, autores, portada = leer_metadatos(rec['ruta'])
+        titulo, autores, portada, paginas, info_obtenida = _leer_metadatos(rec['ruta'])
         rec['titulo'], rec['autores'] = titulo, autores
         destino = os.path.join(PORTADAS, hashlib.sha1(clave(rec['ruta']).encode()).hexdigest()[:16] + '.jpg')
         rec['portada'] = os.path.relpath(destino, DATOS_DIR) if guardar_portada(portada, destino) else None
         if es_pdf:
-            rec['paginas'], rec['paginas_exactas'] = paginas_pdf(rec['ruta']), True
+            # Las páginas ya vienen del mismo pdfinfo que los metadatos; solo si nadie lo
+            # llamó (calibre ya daba título y portada) se piden aquí, una única vez.
+            if not info_obtenida:
+                paginas = paginas_pdf(rec['ruta'])
+            rec['paginas'], rec['paginas_exactas'] = paginas, True
         rec.pop('pesos', None)
         rec['firma'] = firma
     if not es_pdf and 'pesos' not in rec:
@@ -423,13 +561,23 @@ def _refrescar_archivo(rec):
         rec['paginas_exactas'] = False
 
 
-def actualizar():
+def actualizar(cancelar=None):
+    """Recalcula el índice y lo guarda, todo bajo el mutex de lecturas: nadie más toca lecturas.json
+    entre la lectura y la escritura. `cancelar` (callable sin argumentos o bandera) se consulta por libro;
+    si pide parar, se levanta ActualizacionCancelada y no se guarda la pasada a medias."""
+    with bloqueo_lecturas():
+        return _actualizar(cancelar)
+
+
+def _actualizar(cancelar=None):
     datos = cargar()
     libros = datos.setdefault('libros', {})
     previas = {k: rec.get('ultima') for k, rec in libros.items()}
     sumatra, fecha_ajustes = leer_sumatra()
 
     for i, s in enumerate(sumatra):
+        if _debe_cancelar(cancelar):
+            raise ActualizacionCancelada('indexación cancelada durante el historial de Sumatra')
         rec = _registro(libros, s['ruta'])
         _fuente(rec, 'sumatra')
         anterior = rec.get('pos_sumatra', str(rec['pagina_sumatra']) if 'pagina_sumatra' in rec else None)
@@ -447,6 +595,8 @@ def actualizar():
             rec['paginas'], rec['paginas_exactas'] = s['total'], True
 
     for c in leer_calibre():
+        if _debe_cancelar(cancelar):
+            raise ActualizacionCancelada('indexación cancelada durante el historial de calibre')
         ruta = c['ruta'] if os.path.exists(c['ruta']) else (relocalizar(c['ruta']) or c['ruta'])
         rec = _registro(libros, ruta)
         _fuente(rec, 'calibre')
@@ -457,6 +607,8 @@ def actualizar():
         rec.setdefault('autores_calibre', c['autores'])
 
     for k, rec in libros.items():
+        if _debe_cancelar(cancelar):
+            raise ActualizacionCancelada('indexación cancelada durante el refresco de libros')
         if rec.get('oculto') and previas.get(k) and (rec.get('ultima') or '') > previas[k]:
             rec['oculto'] = False  # lo quitaste de la lista, pero lo volviste a leer
         rec['falta'] = not os.path.exists(rec['ruta'])
@@ -487,6 +639,8 @@ def actualizar():
         except Exception as e:
             rec['error'] = f'{type(e).__name__}: {e}'[:200]
 
+    if _debe_cancelar(cancelar):
+        raise ActualizacionCancelada('indexación cancelada antes de guardar')
     datos['actualizado'] = ahora()
     guardar(datos)
     return datos

@@ -2,7 +2,7 @@
 ' Antes la pone al dia si el Sumatra instalado es mas nuevo (si la copia esta abierta, lo deja para la proxima).
 ' Los archivos que reciba (por ejemplo, arrastrados sobre el acceso) se abren en la copia.
 Option Explicit
-Dim sh, fso, carpeta, copia, origen, instalado, args, i
+Dim sh, fso, carpeta, copia, origen, instalado, args, i, errNum, errDesc
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 carpeta = fso.GetParentFolderName(WScript.ScriptFullName) & "\sumatra"
@@ -34,9 +34,25 @@ If fso.FileExists(origen) Then
     instalado = Trim(fso.OpenTextFile(origen, 1, False, -1).ReadAll)
     If instalado <> "" And fso.FileExists(instalado) Then
         If MasNueva(fso.GetFileVersion(instalado), fso.GetFileVersion(copia)) Then
+            ' Capturar Err tras la copia: si la copia esta abierta (en uso),
+            ' avisar y abrir la version anterior; cualquier otro error tambien
+            ' avisa. En ambos casos se sigue y abre la copia que ya haya.
+            ' En uso = 70 (sin permiso), 75 (acceso denegado) o 0x80070020.
             On Error Resume Next
+            Err.Clear
             fso.CopyFile instalado, copia, True
+            errNum = Err.Number
+            errDesc = Err.Description
             On Error GoTo 0
+            If errNum <> 0 Then
+                If errNum = 70 Or errNum = 75 Or errNum = -2147024864 Then
+                    MsgBox "No pude actualizar la copia de SumatraPDF porque esta abierta (archivo en uso)." & vbCrLf & _
+                        "Se abrira la version anterior; la nueva se copiara la proxima vez que no este en uso.", 48, "Sumatra Lectura"
+                Else
+                    MsgBox "No pude actualizar la copia de SumatraPDF (error " & errNum & ": " & errDesc & ")." & vbCrLf & _
+                        "Se abrira la version anterior.", 48, "Sumatra Lectura"
+                End If
+            End If
         End If
     End If
 End If

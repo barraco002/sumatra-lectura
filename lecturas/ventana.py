@@ -19,7 +19,13 @@ from qt.core import (QAbstractItemView, QAction, QApplication, QColor, QEasingCu
                      QStyle, QStyledItemDelegate, Qt, QThread, QTimer, QVariantAnimation, QVBoxLayout, QWidget, pyqtSignal)
 
 ROL = Qt.ItemDataRole.UserRole + 1
+CLAVE_BUSQUEDA = ROL + 1  # título+autores sin tildes, calculado una vez al mostrar cada fila
 MESES = ('ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic')
+# Espera acotada del mutex de lecturas desde la interfaz: si el indexador (que lo
+# tiene durante toda la pasada, lecturas de Poppler incluidas, minutos en libros
+# enormes) no lo suelta en este plazo, la mutación se encola y la aplica el
+# trabajador al terminar su pasada, que sí espera INFINITE sin congelar la UI.
+ESPERA_BLOQUEO_UI_MS = 150
 
 
 def movimiento_reducido():
@@ -33,6 +39,7 @@ class Tema:
 
     def __init__(self):
         self.tokens = tk.generar(tk.acento_de_windows())
+        self._fuentes, self._metricas = {}, {}
         self.usar(self.esquema_de_windows())
 
     @staticmethod
@@ -49,18 +56,26 @@ class Tema:
     def usar(self, esquema):
         self.esquema = esquema
         self.c = {k: QColor(v) for k, v in self.tokens[esquema].items()}
+        self._fuentes, self._metricas = {}, {}  # al cambiar de esquema, las fuentes cacheadas ya no valen
 
     def __getitem__(self, rol):
         return self.c[rol]
 
     def fuente(self, rol):
-        px, _, peso = self.tokens['tipo'][rol]
-        f = QFont()
-        f.setFamilies([self.tokens['tipo']['familia'], 'Segoe UI Variable Text', 'Segoe UI'])  # Inter no viene con Windows
-        f.setPixelSize(px)
-        f.setWeight(QFont.Weight(peso))
-        f.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
-        return f
+        if rol not in self._fuentes:
+            px, _, peso = self.tokens['tipo'][rol]
+            f = QFont()
+            f.setFamilies([self.tokens['tipo']['familia'], 'Segoe UI Variable Text', 'Segoe UI'])  # Inter no viene con Windows
+            f.setPixelSize(px)
+            f.setWeight(QFont.Weight(peso))
+            f.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
+            self._fuentes[rol] = f
+        return self._fuentes[rol]
+
+    def metricas(self, rol):
+        if rol not in self._metricas:
+            self._metricas[rol] = QFontMetrics(self.fuente(rol))
+        return self._metricas[rol]
 
     def alfa(self, rol, a):
         c = QColor(self.c[rol])
@@ -101,6 +116,11 @@ def resumen(rec):
     return '. '.join(p for p in partes if p)
 
 
+def clave_busqueda(rec):
+    """Clave normalizada (sin tildes) de título y autores con la que filtra Filtro, una vez por fila."""
+    return indice.sin_tildes(f"{rec.get('titulo', '')} {' '.join(rec.get('autores') or [])}")
+
+
 def camino_redondeado(r, arriba, abajo):
     """Rectángulo con radios distintos arriba y abajo (lista segmentada de Material 3 Expressive)."""
     p = QPainterPath()
@@ -137,6 +157,7 @@ class Fila(QStyledItemDelegate):
         super().__init__(ventana.lista)
         self.v = ventana
         self.portadas = {}
+        self.escaladas = {}
 
     def sizeHint(self, opt, idx):
         return QSize(opt.rect.width(), self.ALTO)
@@ -147,6 +168,20 @@ class Fila(QStyledItemDelegate):
             pm = QPixmap(os.path.join(indice.DATOS_DIR, ruta)) if ruta else QPixmap()
             self.portadas[ruta] = None if pm.isNull() else pm
         return self.portadas[ruta]
+
+    def portada_escalada(self, rec):
+        """El QPixmap ya escalado para pintar (72x108 a doble densidad), calculado una vez por portada."""
+        ruta = rec.get('portada')
+        if ruta not in self.escaladas:
+            pm = self.portada(rec)
+            self.escaladas[ruta] = None if pm is None else pm.scaled(
+                QSize(72, 108) * 2, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation)
+        return self.escaladas[ruta]
+
+    def invalidar(self):
+        self.portadas.clear()
+        self.escaladas.clear()
 
     def paint(self, p, opt, idx):
         t, rec = self.v.tema, idx.data(ROL)
@@ -171,11 +206,9 @@ class Fila(QStyledItemDelegate):
         caja = QRectF(r.left() + 16, r.top() + (r.height() - 108) / 2, 72, 108)
         borde = QPainterPath()
         borde.addRoundedRect(caja, 8, 8)
-        pm = self.portada(rec)
-        if pm:
+        escalada = self.portada_escalada(rec)
+        if escalada:
             p.setClipPath(borde)
-            escalada = pm.scaled(QSize(72, 108) * 2, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                                 Qt.TransformationMode.SmoothTransformation)
             p.drawPixmap(caja.toRect(), escalada, QRect((escalada.width() - 144) // 2, 0, 144, 216))
             p.setClipping(False)
         else:
@@ -197,7 +230,7 @@ class Fila(QStyledItemDelegate):
             p.setFont(f)
             p.setPen(color)
             p.drawText(QRectF(xx, y, w, t.tokens['tipo'][rol][1]), alinear | Qt.AlignmentFlag.AlignVCenter,
-                       QFontMetrics(f).elidedText(s, elision, int(w)))
+                       t.metricas(rol).elidedText(s, elision, int(w)))
 
         linea('titleLarge', texto, r.top() + 14, rec.get('titulo') or '')
         linea('bodyLarge', apoyo, r.top() + 44, ', '.join(rec.get('autores') or []))
@@ -229,7 +262,7 @@ class Fila(QStyledItemDelegate):
             linea('bodyMedium', apoyo, r.top() + 98, fechas)
             if 'sumatra' in rec.get('fuentes', []) and rec.get('pagina') and rec.get('paginas'):
                 de = rec['paginas'] if rec.get('paginas_exactas') else f'unas {rec["paginas"]}'
-                dx = QFontMetrics(t.fuente('bodyMedium')).horizontalAdvance(fechas) + 24
+                dx = t.metricas('bodyMedium').horizontalAdvance(fechas) + 24
                 linea('bodyMedium', apoyo, r.top() + 98, f'Página {rec["pagina"]} de {de}', w=ancho - dx, xx=x + dx)
         p.restore()
 
@@ -244,8 +277,11 @@ class Filtro(QSortFilterProxyModel):
         self.invalidateFilter()
 
     def filterAcceptsRow(self, fila, padre):
-        rec = self.sourceModel().item(fila).data(ROL)
-        return not self.texto or self.texto in indice.sin_tildes(f"{rec.get('titulo', '')} {' '.join(rec.get('autores') or [])}")
+        item = self.sourceModel().item(fila)
+        clave = item.data(CLAVE_BUSQUEDA)
+        if clave is None:  # fila que no pasó por mostrar(): se calcula como antes, solo para ella
+            clave = clave_busqueda(item.data(ROL))
+        return not self.texto or self.texto in clave
 
 
 class Carga(QWidget):
@@ -428,11 +464,20 @@ class Indexador(QThread):
     listo = pyqtSignal(object)
     fallo = pyqtSignal(str)
 
+    def cancelar(self):
+        self.requestInterruption()
+
     def run(self):
         try:
-            self.listo.emit(indice.actualizar())
+            datos = indice.actualizar(cancelar=self.isInterruptionRequested)
+        except indice.ActualizacionCancelada:
+            return  # cierre en curso: ni foto a medias ni aviso; finished hará salir a la aplicación
         except Exception as e:  # el índice anterior sigue sirviendo
-            self.fallo.emit(str(e))
+            if not self.isInterruptionRequested():
+                self.fallo.emit(str(e))
+            return
+        if not self.isInterruptionRequested():
+            self.listo.emit(datos)
 
 
 class Ventana(QWidget):
@@ -443,6 +488,8 @@ class Ventana(QWidget):
         self.foco_visible = False
         self.datos = indice.cargar()
         self.quitados = []
+        self.mutaciones_pendientes = []  # quitar/deshacer pedidos durante la indexación, en orden
+        self._cerrando = False
         self.setWindowTitle('Lecturas recientes')
         propio = os.path.join(os.path.dirname(AQUI), 'iconos', 'lecturas-recientes.ico')  # lo hace tema_sumatra.py
         self.setWindowIcon(QIcon(propio) if os.path.isfile(propio) else QFileIconProvider().icon(QFileInfo(indice.SUMATRA_EXE)))
@@ -513,9 +560,8 @@ class Ventana(QWidget):
             self.datos = {'libros': {}}
         self.indexador = Indexador()
         self.indexador.listo.connect(self.al_indexar)
-        self.indexador.fallo.connect(lambda e: (self.carga.correr(False),
-                                                self.aviso.mostrar('No pude actualizar la lista. Muestro la última guardada.'),
-                                                self._reindexar_si_pendiente()))
+        self.indexador.fallo.connect(self._al_fallar_indexacion)
+        self.indexador.finished.connect(self._al_terminar_indexador)
         # Sumatra guarda su historial al cerrar un libro: si cambia, la lista se actualiza sola.
         self.vigia = QFileSystemWatcher([p for p in (indice.SUMATRA_AJUSTES,) if os.path.exists(p)], self)
         self.vigia.fileChanged.connect(self.ajustes_cambiaron)
@@ -566,9 +612,10 @@ class Ventana(QWidget):
         for rec in indice.visibles(datos):
             item = QStandardItem(resumen(rec))
             item.setData(rec, ROL)
+            item.setData(clave_busqueda(rec), CLAVE_BUSQUEDA)
             item.setEditable(False)
             self.modelo.appendRow(item)
-        self.lista.itemDelegate().portadas.clear()
+        self.lista.itemDelegate().invalidar()
         # El mismo libro; si ya no está (lo quitaron), el que ocupó su lugar.
         fila = next((i for i in range(self.filtro.rowCount())
                      if elegido and self.filtro.index(i, 0).data(ROL)['ruta'] == elegido['ruta']),
@@ -579,10 +626,46 @@ class Ventana(QWidget):
 
     def al_indexar(self, datos):
         self.carga.correr(False)
+        datos, elegir = self._aplicar_mutaciones(datos)
         self.mostrar(datos)
+        if elegir:
+            fila = next((i for i in range(self.filtro.rowCount())
+                         if self.filtro.index(i, 0).data(ROL)['ruta'] in elegir), None)
+            if fila is not None:
+                self.lista.setCurrentIndex(self.filtro.index(fila, 0))
         self._reindexar_si_pendiente()
         if os.environ.get('LECTURAS_TIEMPOS'):
             print(f'índice listo: {(time.perf_counter() - T0) * 1000:.0f} ms desde el arranque', file=sys.stderr)
+
+    def _al_fallar_indexacion(self, _error):
+        self.carga.correr(False)
+        self.aviso.mostrar('No pude actualizar la lista. Muestro la última guardada.')
+        # Sin datos frescos no se aplica la cola a la foto vieja: se descarta antes de que un
+        # quitar/deshacer posterior la guarde sobre datos rancios. Pero un deshacer en cola de un
+        # quitar YA aplicado había vaciado quitados al encolarse: se reconstruye contra self.datos
+        # (sus registros, aún ocultos) para que Ctrl+Z siga funcionando tras el fallo.
+        descartadas, self.mutaciones_pendientes = self.mutaciones_pendientes, []
+        restaurados = []
+        for mutacion in descartadas:
+            if mutacion['accion'] != 'deshacer':
+                continue
+            rutas, clave = mutacion.get('rutas') or [], mutacion.get('clave')
+            restaurados = [r for r in self.datos.get('libros', {}).values()
+                           if r.get('ruta') in rutas or (clave and self._clave_fila(r) == clave)]
+        if restaurados:
+            self.quitados = restaurados
+        elif self.quitados and all('titulo' not in r for r in self.quitados):
+            self.quitados = []  # marcadores de un quitar en cola: no son registros de self.datos
+        self._reindexar_si_pendiente()
+
+    def _al_terminar_indexador(self):
+        if getattr(self, '_cerrando', False):
+            self.carga.correr(False)
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()  # salir solo desde finished: el hilo ya no corre y nada queda destruido en marcha
+            else:
+                self.close()
 
     def ajustes_cambiaron(self, ruta):
         if ruta not in self.vigia.files() and os.path.exists(ruta):  # Sumatra reemplaza el archivo al guardar
@@ -590,6 +673,8 @@ class Ventana(QWidget):
         self.pausa.start()  # espera a que termine de escribirlo
 
     def reindexar(self):
+        if getattr(self, '_cerrando', False):
+            return
         if self.indexador.isRunning():
             # Sumatra guardó mientras se indexaba: se repite al terminar, o la lista quedaría con la foto vieja.
             self.pendiente = True
@@ -599,6 +684,8 @@ class Ventana(QWidget):
         QTimer.singleShot(300, lambda: self.carga.correr(True) if self.indexador.isRunning() else None)
 
     def _reindexar_si_pendiente(self):
+        if getattr(self, '_cerrando', False):
+            return
         if getattr(self, 'pendiente', False):
             QTimer.singleShot(0, self.reindexar)
 
@@ -673,40 +760,189 @@ class Ventana(QWidget):
             except OSError:
                 self.aviso.mostrar('No pude abrir el Explorador de Windows.')
 
-    def _guardar(self):
+    @staticmethod
+    def _clave_fila(r):
+        # La misma clave que agrupa las filas en indice.visibles (título + primer autor): dos libros homónimos
+        # de autores distintos ya no desaparecen juntos.
+        return indice.sin_tildes(r.get('titulo')), indice.sin_tildes((r.get('autores') or [''])[0])
+
+    def _guardar_en(self, datos):
         try:
-            indice.guardar(self.datos)
+            indice.guardar(datos)
             return True
         except OSError:
             self.aviso.mostrar('No pude guardar el cambio en lecturas.json (¿carpeta de solo lectura?).')
             return False
 
+    def _encolar_quitar(self, rutas, clave, titulo):
+        # Con el indexador en marcha (o al vencer la espera acotada del mutex),
+        # self.datos es una foto vieja: guardar eso pisaría la posición fresca.
+        # Se encola la mutación (por rutas y clave de fila) y al_indexar la
+        # aplica a los datos frescos antes de mostrar y guardar.
+        # La fila sigue visible hasta aplicar la cola: un segundo quitar del mismo
+        # libro no debe encolar un duplicado (si luego se deshace, sobraría un
+        # quitar por aplicar).
+        if not any(m['accion'] == 'quitar' and
+                   (m.get('clave') == clave or set(m.get('rutas') or []) == set(rutas))
+                   for m in self.mutaciones_pendientes):
+            self.mutaciones_pendientes.append({'accion': 'quitar', 'rutas': rutas, 'clave': clave})
+        self.quitados = [{'ruta': ruta} for ruta in rutas]  # marcadores para deshacer en cola
+        self.aviso.mostrar(f'Quitaste «{titulo}» de la lista.', 'Deshacer')
+        if not self.indexador.isRunning():
+            self.reindexar()
+
+    def _encolar_deshacer(self, rutas, clave):
+        self.mutaciones_pendientes.append(
+            {'accion': 'deshacer', 'rutas': rutas, 'clave': clave})
+        self.quitados = []
+        self.aviso.ocultar()
+        if not self.indexador.isRunning():
+            self.reindexar()
+
+    def _aplicar_oculto_fresco(self, rutas, clave, oculto):
+        """Aplica solo el cambio de «oculto» pedido sobre lecturas.json recargado bajo bloqueo.
+
+        Devuelve (registros coincidentes en lo fresco, si se guardó). self.datos queda con lo
+        recargado; si el guardado falla, el oculto se revierte a su valor previo en esos registros
+        (guardar() vuelve a tomar el bloqueo en este hilo: recursivo en Windows)."""
+        rutas = set(rutas or [])
+        try:
+            # Espera acotada: este es hilo de interfaz y el mutex puede estar
+            # en manos del indexador durante minutos. Si vence, se propaga
+            # BloqueoLecturasTimeout y quien llama encola la mutación.
+            with indice.bloqueo_lecturas(timeout_ms=ESPERA_BLOQUEO_UI_MS):
+                frescos = indice.cargar()
+                coincidentes = [r for r in frescos.get('libros', {}).values()
+                                if r.get('ruta') in rutas or (clave and self._clave_fila(r) == clave)]
+                previos = [r.get('oculto', False) for r in coincidentes]
+                for r in coincidentes:
+                    r['oculto'] = oculto
+                if self._guardar_en(frescos):
+                    self.datos = frescos
+                    return coincidentes, True
+                for r, previo in zip(coincidentes, previos):
+                    r['oculto'] = previo
+                self.datos = frescos
+                return coincidentes, False
+        except indice.BloqueoLecturasTimeout:
+            raise  # no es un fallo de guardado: quien llama encola la mutación
+        except OSError:
+            self.aviso.mostrar('No pude guardar el cambio en lecturas.json (¿carpeta de solo lectura?).')
+            return [], False
+
+    def _aplicar_mutaciones(self, datos):
+        """Aplica en orden los quitar/deshacer pedidos durante la indexación y devuelve
+        (datos a mostrar, rutas a dejar elegidas o None). Los datos emitidos ya no están bajo
+        el mutex (actualizar lo soltó al volver): se recarga lecturas.json CON el bloqueo
+        tomado, se aplica la cola sobre lo recargado y se guarda ahí mismo, para no pisar
+        una actualización que otro escritor haya completado entre la emisión y este slot.
+        guardar() vuelve a tomar el bloqueo en este hilo (recursivo en Windows)."""
+        if not self.mutaciones_pendientes:
+            return datos, None
+        pendientes, self.mutaciones_pendientes = self.mutaciones_pendientes, []
+        elegir = None
+        try:
+            # Espera acotada también aquí (hilo de interfaz): otro proceso
+            # puede tener el mutex. Si vence, la cola vuelve tal cual y se
+            # reindexa: el trabajador bloqueará INFINITE sin molestar y
+            # aplicará la cola al terminar su pasada.
+            with indice.bloqueo_lecturas(timeout_ms=ESPERA_BLOQUEO_UI_MS):
+                frescos = indice.cargar()
+                for mutacion in pendientes:
+                    rutas = mutacion.get('rutas') or []
+                    clave = mutacion.get('clave')
+                    coincidentes = [r for r in frescos.get('libros', {}).values()
+                                    if r.get('ruta') in rutas or (clave and self._clave_fila(r) == clave)]
+                    if mutacion['accion'] == 'quitar':
+                        for r in coincidentes:
+                            r['oculto'] = True
+                        if not self._guardar_en(frescos):  # no se guardó: que la lista no finja lo contrario
+                            for r in coincidentes:
+                                r['oculto'] = False
+                            self.quitados = []
+                        else:
+                            self.quitados = coincidentes
+                    else:  # deshacer de un quitar ya aplicado antes de esta indexación
+                        for r in coincidentes:
+                            r['oculto'] = False
+                        if self._guardar_en(frescos):
+                            self.quitados = []
+                            elegir = rutas
+                        else:
+                            for r in coincidentes:
+                                r['oculto'] = True
+                            self.quitados = coincidentes
+                return frescos, elegir
+        except indice.BloqueoLecturasTimeout:
+            self.mutaciones_pendientes = pendientes + self.mutaciones_pendientes
+            self.reindexar()
+            return datos, None
+        except OSError:
+            # Sin exclusión no se aplica nada sobre la foto emitida: fail-closed, como el mutex.
+            self.aviso.mostrar('No pude guardar el cambio en lecturas.json (¿carpeta de solo lectura?).')
+            if self.quitados and all('titulo' not in r for r in self.quitados):
+                self.quitados = []
+            return datos, None
+
     def quitar(self, rec):
         if not rec:
             return
-        # La misma clave que agrupa las filas en indice.visibles (título + primer autor): dos libros homónimos
-        # de autores distintos ya no desaparecen juntos.
-        def clave(r):
-            return indice.sin_tildes(r.get('titulo')), indice.sin_tildes((r.get('autores') or [''])[0])
-        self.quitados = [r for r in self.datos['libros'].values() if clave(r) == clave(rec)]
-        for r in self.quitados:
-            r['oculto'] = True
-        if not self._guardar():
-            for r in self.quitados:
-                r['oculto'] = False  # no se guardó: que la lista no finja lo contrario
+        if self.indexador.isRunning() or self.mutaciones_pendientes:
+            rutas = [r['ruta'] for r in self.datos.get('libros', {}).values()
+                     if self._clave_fila(r) == self._clave_fila(rec)]
+            self._encolar_quitar(rutas, self._clave_fila(rec), rec["titulo"])
+            return
+        # En parado también se recarga bajo bloqueo: self.datos puede ser una foto vieja y
+        # guardarla pisaría lo que otro escritor haya puesto entretanto (solo va el oculto).
+        rutas = [r['ruta'] for r in self.datos.get('libros', {}).values()
+                 if self._clave_fila(r) == self._clave_fila(rec)]
+        clave = self._clave_fila(rec)
+        try:
+            coincidentes, guardado = self._aplicar_oculto_fresco(rutas, clave, True)
+        except indice.BloqueoLecturasTimeout:
+            # Mutex ocupado largamente (indexador u otro proceso tiene
+            # lecturas.json): la UI no espera; encola y reindexa, como si
+            # hubiera un indexador en marcha.
+            self._encolar_quitar(rutas, clave, rec["titulo"])
+            return
+        if not guardado:  # ya revertido el oculto en self.datos: que la lista no finja lo contrario
             self.quitados = []
             return
+        self.quitados = coincidentes
         self.mostrar(self.datos)
         self.aviso.mostrar(f'Quitaste «{rec["titulo"]}» de la lista.', 'Deshacer')
 
     def deshacer(self):
         if not self.quitados:
             return
-        rutas = {r['ruta'] for r in self.quitados}
-        for r in self.quitados:
-            r['oculto'] = False
-        self.quitados = []
-        guardado = self._guardar()
+        if self.indexador.isRunning() or self.mutaciones_pendientes:
+            # En cola: deshacer un quitar aún no aplicado lo cancela; deshacer uno ya aplicado
+            # se encola contra los datos frescos. En ningún caso se toca ni se guarda self.datos.
+            rutas = {r.get('ruta') for r in self.quitados}
+            # Se cancelan TODOS los quitar en cola que solapen (duplicados incluidos): deshacer
+            # es la última palabra del usuario sobre ese libro, no solo sobre la última copia.
+            restantes = [m for m in self.mutaciones_pendientes
+                         if not (m['accion'] == 'quitar' and
+                                 (not rutas or set(m.get('rutas') or []) & rutas))]
+            if len(restantes) != len(self.mutaciones_pendientes):
+                self.mutaciones_pendientes = restantes
+                self.quitados = []
+                self.aviso.ocultar()
+                return
+            clave = self._clave_fila(self.quitados[0]) if self.quitados[0].get('titulo') else None
+            self._encolar_deshacer(
+                [r['ruta'] for r in self.quitados if r.get('ruta')], clave)
+            return
+        rutas = {r['ruta'] for r in self.quitados if r.get('ruta')}
+        clave = self._clave_fila(self.quitados[0]) if self.quitados[0].get('titulo') else None
+        try:
+            coincidentes, guardado = self._aplicar_oculto_fresco(sorted(rutas), clave, False)
+        except indice.BloqueoLecturasTimeout:
+            # Igual que quitar: encolado y reindexado en vez de congelar la UI.
+            self._encolar_deshacer([r['ruta'] for r in self.quitados if r.get('ruta')], clave)
+            return
+        # Si no se guardó, el oculto ya quedó revertido en self.datos y el quitar sigue deshacible.
+        self.quitados = [] if guardado else (coincidentes or self.quitados)
         self.mostrar(self.datos)
         if guardado:
             self.aviso.ocultar()  # si falló, queda a la vista el aviso de que no se pudo guardar
@@ -764,11 +1000,30 @@ class Ventana(QWidget):
         geometria = self.preferencias().value('geometria')
         return bool(geometria) and self.restoreGeometry(geometria)  # Qt la recoloca si esa pantalla ya no está
 
-    def closeEvent(self, ev):
+    def _guardar_geometria(self):
         if not os.environ.get('LECTURAS_CAPTURA'):
             preferencias = self.preferencias()
             preferencias.setValue('geometria', self.saveGeometry())
             preferencias.sync()
+
+    def closeEvent(self, ev):
+        if getattr(self, 'indexador', None) is not None and self.indexador.isRunning():
+            # Cierre seguro: nunca se destruye un QThread en marcha. Se oculta la ventana, se ignora
+            # el evento y se pide la interrupción; _al_terminar_indexador (finished) hará el quit.
+            if not getattr(self, '_cerrando', False):
+                self._cerrando = True
+                self._guardar_geometria()
+                self.hide()
+                cancelar = getattr(self.indexador, 'cancelar', None)
+                if cancelar:
+                    cancelar()
+                else:
+                    self.indexador.requestInterruption()
+            else:
+                self.hide()
+            ev.ignore()
+            return
+        self._guardar_geometria()
         super().closeEvent(ev)
 
     def resizeEvent(self, ev):

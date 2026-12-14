@@ -151,8 +151,8 @@ pub fn pintar(tam: u32, p: Paleta) -> Vec<u8> {
             }
             let a = acc[3] / 16.0;
             if a > 0.5 {
-                for i in 0..3 {
-                    salida.push((acc[i] / 16.0 * 255.0 / a).round().clamp(0.0, 255.0) as u8);
+                for c in acc.iter().take(3) {
+                    salida.push((c / 16.0 * 255.0 / a).round().clamp(0.0, 255.0) as u8);
                 }
                 salida.push(a.round().clamp(0.0, 255.0) as u8);
             } else {
@@ -242,7 +242,7 @@ pub fn dib(tam: u32, rgba: &[u8]) -> Vec<u8> {
     v.extend_from_slice(&0i32.to_le_bytes());
     v.extend_from_slice(&0u32.to_le_bytes());
     v.extend_from_slice(&0u32.to_le_bytes());
-    let ancho_mascara = (((tam + 31) / 32) * 4) as usize;
+    let ancho_mascara = (tam.div_ceil(32) * 4) as usize;
     let mut mascara = Vec::new();
     for y in (0..tam).rev() {
         let mut bits = vec![0u8; ancho_mascara];

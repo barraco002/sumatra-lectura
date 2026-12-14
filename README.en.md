@@ -138,7 +138,7 @@ calibre-debug -e pruebas\pruebas.py
 calibre-debug -e pruebas\demo.py
 ```
 
-`pruebas.py` runs 24 tests in a temporary folder without touching your settings. calibre runs Python with `-OO`, which strips `assert` statements, so the tests check with `comprobar()`. `demo.py` regenerates the window screenshots using public-domain books.
+`pruebas.py` runs 31 tests in a temporary folder without touching your settings. calibre runs Python with `-OO`, which strips `assert` statements, so the tests check with `comprobar()`. `demo.py` regenerates the window screenshots using public-domain books. The chapter-copier tests (EPUB, PDF, HTML, text, selector and page ranges) live in Rust: `cargo test` in the `rust\` folder runs 123 tests.
 
 ## Environment variables
 
