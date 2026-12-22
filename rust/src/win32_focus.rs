@@ -16,6 +16,19 @@ use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
 static ULTIMO_SUMATRA: AtomicUsize = AtomicUsize::new(0);
+static NOTIFICAR_FOCO_HWND: AtomicUsize = AtomicUsize::new(0);
+static NOTIFICAR_FOCO_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Registra una ventana y mensaje para enterarse de cambios de primer plano
+/// (`wparam = 1` si Sumatra ganó el foco, `0` si pasó a otra ventana).
+pub fn registrar_notificacion_foco(hwnd: HWND, msg: u32) {
+    NOTIFICAR_FOCO_MSG.store(msg, Ordering::Relaxed);
+    NOTIFICAR_FOCO_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
+}
+
+pub fn quitar_notificacion_foco() {
+    NOTIFICAR_FOCO_HWND.store(0, Ordering::Relaxed);
+}
 
 /// (HWNDs como usize de HICON grande 32, HICON pequeño 16) creados una sola
 /// vez y mantenidos vivos durante toda la vida del daemon.
@@ -234,7 +247,22 @@ unsafe extern "system" fn proc_foreground(
 ) {
     // EVENT_SYSTEM_FOREGROUND = 3; OBJID_WINDOW = -4.
     if evento == 3 && id_objeto == -4 && !hwnd.is_invalid() {
-        recordar(hwnd);
+        let sumatra = es_sumatra(hwnd);
+        if sumatra {
+            recordar(hwnd);
+        }
+        let destino = NOTIFICAR_FOCO_HWND.load(Ordering::Relaxed);
+        let msg = NOTIFICAR_FOCO_MSG.load(Ordering::Relaxed);
+        if destino != 0 && msg != 0 {
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(crate::arbol_sumatra::hw(destino)),
+                    msg,
+                    WPARAM(usize::from(sumatra)),
+                    LPARAM(hwnd.0 as isize),
+                )
+            };
+        }
     }
 }
 

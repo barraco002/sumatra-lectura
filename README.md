@@ -46,7 +46,7 @@ Los colores salen del color de acento de Windows con el sistema de color de Mate
 - Con **Ctrl+Alt+T** copias solo la lista de títulos.
 - Desde la consola: `sumatra-libra.exe copiar-capitulo [libro] [capitulo]` elige un capítulo y lo copia (con el número 1-based según el índice copia ese capítulo sin ventana); sin `libro` usa el libro abierto en Sumatra. `sumatra-libra.exe copiar-indice` copia solo los títulos del índice.
 - Detecta solo el libro que tienes en pantalla, aunque tengas varias ventanas de Sumatra abiertas, y funciona igual con la copia aparte y con el Sumatra instalado.
-- Un proceso en segundo plano (`sumatra-libra.exe daemon`, arranca con Windows) escucha Ctrl+Alt+C/T/D; si algún día no responde, el acceso «Copiar capítulo» del escritorio lo abre a mano.
+- Un asistente (`sumatra-libra.exe daemon`) escucha Ctrl+Alt+C/T/D solo mientras Sumatra está al frente. Arranca al abrir un libro con Sumatra Libra y se cierra solo unos segundos después de cerrar la última ventana: sin libros abiertos no queda ningún proceso ni icono en la bandeja. Con `daemon --residente` se queda fijo hasta que pulses «Salir». Si algún día no responde, el acceso «Copiar capítulo» del escritorio lo abre a mano.
 - La ventanita de Ctrl+Alt+C muestra los niveles del índice con sangría, cuenta los resultados del filtro («12 de 1.935»), se puede agrandar y acepta doble clic.
 
 **Libros demasiado grandes para Sumatra** (`sumatra-libra.exe`)

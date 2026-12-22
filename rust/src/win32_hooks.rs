@@ -1,10 +1,10 @@
-﻿//! Daemon residente: hilo de mensajes con el gancho `WH_MOUSE_LL` y los
-//! atajos globales. El callback del gancho SOLO clasifica el clic
+//! Daemon bajo demanda (y opcionalmente `--residente`): hilo de mensajes con
+//! el gancho `WH_MOUSE_LL` y los atajos `Ctrl+Alt+C/T/D` activos solo mientras
+//! Sumatra está en primer plano. El callback del gancho SOLO clasifica el clic
 //! (WindowFromPoint + clases) y entrega (x, y, HWNDs) por un canal `mpsc`:
-//! ni I/O, ni extracción, ni esperas dentro — vuelve en microsegundos, así
-//! Windows ya no tiene motivo para desinstalar el gancho en silencio (el
-//! parche Python de reinstalar cada 60 s desaparece; queda reinstalación
-//! solo tras reanudar de suspensión y a petición desde la bandeja).
+//! ni I/O, ni extracción, ni esperas dentro — vuelve en microsegundos. En modo
+//! bajo demanda (por defecto), el proceso se cierra solo al cerrarse la última
+//! ventana de Sumatra (0 procesos, 0 hooks y 0 icono en bandeja al no leer).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -78,16 +78,31 @@ static PAUSADO: AtomicBool = AtomicBool::new(false);
 /// El gancho falló al instalarse en el último intento y dejó la bandeja en rojo;
 /// permite restaurar a verde en cuanto el mantenimiento logre reinstalarlo.
 static GANCHO_EN_ERROR: AtomicBool = AtomicBool::new(false);
-/// Temporizador de mantenimiento: reinstala el gancho cada minuto. Windows
-/// retira en silencio un WH_MOUSE_LL si una vez tarda demasiado (p. ej. con el
-/// equipo muy cargado) y no avisa; reinstalarlo es barato e idempotente.
+/// Temporizador de mantenimiento (cada minuto): vigila la salud del hilo
+/// trabajador y el gancho de foco. Ya no reinstala `WH_MOUSE_LL` cada minuto
+/// de forma ciega; solo lo recupera si falló (`GANCHO_EN_ERROR`) o tras
+/// reanudar de suspensión (`WM_POWERBROADCAST`).
 const TIMER_GANCHO: usize = 7;
 const TIMER_GANCHO_MS: u32 = 60_000;
-/// Vigía de ventanas de Sumatra colgadas (libros enormes, sobre todo EPUB).
-/// Va en un hilo propio que duerme entre vueltas, no con WM_TIMER: con el
-/// daemon ocioso el aviso no salía en 2 de 3 pruebas (2026-12-11; salía si
-/// algo le mandaba mensajes al daemon). Con el hilo salió 3 de 3.
-const VIGIA_INTERVALO: std::time::Duration = std::time::Duration::from_secs(3);
+/// Vigía de ventanas de Sumatra colgadas y de auto-cierre en modo bajo demanda.
+const VIGIA_INTERVALO: std::time::Duration = std::time::Duration::from_secs(2);
+/// Espera inicial al arrancar bajo demanda antes de concluir que Sumatra nunca
+/// abrió ventana (cubre EPUBs grandes que tardan varios segundos en dibujarse).
+const GRACIA_ARRANQUE_MS: u64 = 15_000;
+/// Espera tras cerrarse la última ventana de Sumatra antes de salir del daemon
+/// (evita cerrar y relanzar si el usuario cambia rápido de libro).
+const GRACIA_CIERRE_MS: u64 = 5_000;
+/// Si el daemon corre en modo residente (`--residente`) no se autocierra.
+static MODO_RESIDENTE: AtomicBool = AtomicBool::new(false);
+/// Señal para detener limpiamente el hilo vigía al salir del bucle principal.
+static DETENER_VIGIA: AtomicBool = AtomicBool::new(false);
+/// Si los atajos `Ctrl+Alt+C/T/D` están actualmente registrados (solo cuando
+/// Sumatra está en primer plano).
+static ATAJOS_ACTIVOS: AtomicBool = AtomicBool::new(false);
+/// Mensaje interno: cambio de foco notificado desde `win32_focus`.
+const WM_FOCO_CAMBIO: u32 = WM_USER + 78;
+/// Mensaje interno: auto-cierre limpio porque ya no quedan ventanas de Sumatra.
+const WM_AUTOCIERRE: u32 = WM_USER + 79;
 /// Tras cuánto sin responder se ofrece cerrarla.
 const COLGADA_AVISO_MS: u64 = 20_000;
 /// Cuánto tiene que responder seguida una ventana para dar por terminado el
@@ -259,6 +274,88 @@ fn tarea_bloqueada(tarea_desde: &AtomicU64, ultimo_latido: &AtomicU64, ahora: u6
     let latido = ultimo_latido.load(Ordering::Relaxed);
     ahora.saturating_sub(desde) > limite_ms
         || (latido != 0 && ahora.saturating_sub(latido) > limite_ms)
+}
+
+struct EstadoAutoCierre {
+    inicio_ms: u64,
+    vio_ventana: bool,
+    sin_ventanas_desde: Option<u64>,
+}
+
+impl EstadoAutoCierre {
+    fn nuevo(inicio_ms: u64) -> Self {
+        Self { inicio_ms, vio_ventana: false, sin_ventanas_desde: None }
+    }
+}
+
+fn supervisar_autocierre_estado(
+    estado: &mut EstadoAutoCierre,
+    residente: bool,
+    hay_ventanas: bool,
+    ocupado: bool,
+    ahora: u64,
+    gracia_arranque_ms: u64,
+    gracia_cierre_ms: u64,
+) -> bool {
+    if residente {
+        return false;
+    }
+    if hay_ventanas {
+        estado.vio_ventana = true;
+        estado.sin_ventanas_desde = None;
+        return false;
+    }
+    if ocupado {
+        estado.sin_ventanas_desde = None;
+        return false;
+    }
+    if estado.vio_ventana {
+        let desde = *estado.sin_ventanas_desde.get_or_insert(ahora);
+        ahora.saturating_sub(desde) >= gracia_cierre_ms
+    } else {
+        ahora.saturating_sub(estado.inicio_ms) >= gracia_arranque_ms
+    }
+}
+
+fn daemon_ocupado() -> bool {
+    menu_ocupado() || TAREA_DESDE.load(Ordering::Relaxed) != 0
+}
+
+fn pid_de_ventana(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+fn desregistrar_atajos(hwnd: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
+    if !ATAJOS_ACTIVOS.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        for (id, _, _) in ATAJOS {
+            let _ = UnregisterHotKey(Some(hwnd), id);
+        }
+    }
+    ATAJOS_POR_GANCHO.store(0, Ordering::Relaxed);
+    ATAJOS_PENDIENTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    desinstalar_teclado();
+}
+
+fn activar_atajos_si_sumatra(hwnd: HWND, primera_vez: bool) {
+    if ATAJOS_ACTIVOS.load(Ordering::Relaxed) {
+        return;
+    }
+    ATAJOS_ACTIVOS.store(true, Ordering::Relaxed);
+    *ATAJOS_PENDIENTES.lock().unwrap_or_else(|e| e.into_inner()) = ATAJOS.to_vec();
+    registrar_atajos(hwnd, primera_vez);
+}
+
+/// ¿Hay al menos una ventana principal de Sumatra abierta ahora?
+pub fn hay_ventanas_sumatra() -> bool {
+    !ventanas_sumatra().is_empty()
 }
 
 /// Vigilar solo que el hilo exista no basta: una tarea bloqueada con el hilo
@@ -623,9 +720,13 @@ unsafe extern "system" fn proc_daemon(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 }
 
 unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
     match msg {
         WM_HOTKEY => {
+            // Doble guarda: nunca actuar sobre atajos si Sumatra no está al frente.
+            if !sumatra_en_primer_plano() {
+                desregistrar_atajos(hwnd);
+                return LRESULT(0);
+            }
             match wparam.0 as i32 {
                 HOTKEY_COPIAR => {
                     if let Ok(exe) = std::env::current_exe() {
@@ -674,12 +775,10 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     crate::bandeja::cambiar_paleta(crate::icono::Paleta::Atenuado);
                 }
             }
-            if !PAUSADO.load(Ordering::Relaxed) {
-                if !instalar_hook() {
-                    GANCHO_EN_ERROR.store(true, Ordering::Relaxed);
-                    crate::registro::registrar("error: no pude reinstalar el gancho (mantenimiento)");
-                    crate::bandeja::cambiar_paleta(crate::icono::Paleta::Error);
-                } else if GANCHO_EN_ERROR.swap(false, Ordering::Relaxed) {
+            // Solo intenta recuperar el gancho si previamente falló; sin rotarlo cada minuto.
+            if !PAUSADO.load(Ordering::Relaxed) && GANCHO_EN_ERROR.load(Ordering::Relaxed) {
+                if instalar_hook() {
+                    GANCHO_EN_ERROR.store(false, Ordering::Relaxed);
                     crate::bandeja::cambiar_paleta(crate::icono::Paleta::Verde);
                     crate::registro::registrar("bandeja: gancho recuperado (mantenimiento)");
                 }
@@ -691,7 +790,15 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     crate::registro::registrar("gancho de foco instalado (mantenimiento)");
                 }
             }
-            registrar_atajos(hwnd, false);
+            if sumatra_en_primer_plano() {
+                if ATAJOS_ACTIVOS.load(Ordering::Relaxed) {
+                    registrar_atajos(hwnd, false);
+                } else {
+                    activar_atajos_si_sumatra(hwnd, false);
+                }
+            } else if ATAJOS_ACTIVOS.load(Ordering::Relaxed) {
+                desregistrar_atajos(hwnd);
+            }
             if supervision_exige_relanzamiento(
                 TRABAJADOR_VIVO.load(Ordering::Relaxed),
                 &TAREA_DESDE,
@@ -708,6 +815,27 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
                 }
+            }
+            LRESULT(0)
+        }
+        x if x == WM_FOCO_CAMBIO => {
+            let es_sumatra = wparam.0 != 0;
+            if es_sumatra {
+                activar_atajos_si_sumatra(hwnd, false);
+            } else {
+                let nueva = crate::arbol_sumatra::hw(lparam.0 as usize);
+                let es_propia = !nueva.is_invalid() && pid_de_ventana(nueva) == std::process::id();
+                if !es_propia && !MENU_ABIERTO.load(Ordering::Relaxed) {
+                    desregistrar_atajos(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        x if x == WM_AUTOCIERRE => {
+            crate::registro::registrar("daemon: sin ventanas de Sumatra; salgo (modo bajo demanda)");
+            RELANZAR_AL_SALIR.store(false, Ordering::Relaxed);
+            unsafe {
+                let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
         }
@@ -759,11 +887,8 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             LRESULT(0)
         }
         WM_DESTROY => {
-            unsafe {
-                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_COPIAR);
-                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_INDICE);
-                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TEMA);
-            }
+            desregistrar_atajos(hwnd);
+            crate::win32_focus::quitar_notificacion_foco();
             crate::bandeja::quitar();
             desinstalar_hook();
             unsafe { PostQuitMessage(0) };
@@ -792,11 +917,12 @@ fn ventanas_sumatra() -> Vec<HWND> {
 
 /// Una pasada del vigía: lleva la cuenta de cuánto lleva colgada cada
 /// ventana y, a los 20 s, lanza `rescate` (proceso aparte: su diálogo no
-/// frena el bucle del daemon). Una vez por episodio: si vuelve a responder,
-/// la cuenta se borra y un cuelgue posterior vuelve a avisar.
-fn vigilar_colgadas() {
+/// frena el bucle del daemon). Devuelve `true` si hay al menos una ventana de
+/// Sumatra abierta.
+fn vigilar_colgadas() -> bool {
     let ahora = ahora_ms();
     let ventanas = ventanas_sumatra();
+    let hay_ventanas = !ventanas.is_empty();
     let mut lanzar: Vec<(usize, u64)> = Vec::new();
     let mut nuevas: Vec<usize> = Vec::new();
     {
@@ -833,6 +959,7 @@ fn vigilar_colgadas() {
             spawn_sin_consola(&exe, &["rescate", &hs, &ss]);
         }
     }
+    hay_ventanas
 }
 
 fn manejar_comando_bandeja(hwnd: HWND, comando: crate::bandeja::ComandoBandeja) {
@@ -1413,13 +1540,23 @@ fn bucle_trabajador(rx: Receiver<Tarea>) {
 
 // ------------------------------------------------------------------ bucle principal
 
-/// Ejecuta el daemon: devuelve el código de salida (0 = cerrado limpio,
-/// 1 = ya había otro daemon).
+/// Ejecuta el daemon en modo bajo demanda (se cierra solo al cerrar Sumatra).
 pub fn daemon() -> i32 {
+    daemon_con_modo(false)
+}
+
+/// Ejecuta el daemon: `residente = false` (por defecto) se cierra solo al no
+/// quedar ventanas de Sumatra; `residente = true` se queda abierto hasta «Salir».
+/// Devuelve 0 = cerrado limpio, 1 = ya había otro daemon.
+pub fn daemon_con_modo(residente: bool) -> i32 {
     let Some(mango_mutex) = mutex_daemon() else {
         crate::registro::registrar("daemon: ya hay otra instancia; salgo sin tocar nada");
         return 1;
     };
+    MODO_RESIDENTE.store(residente, Ordering::Relaxed);
+    DETENER_VIGIA.store(false, Ordering::Relaxed);
+    ATAJOS_ACTIVOS.store(false, Ordering::Relaxed);
+    RELANZAR_AL_SALIR.store(false, Ordering::Relaxed);
     // Todo pánico queda en el log: si el daemon muere, que se sepa por qué.
     let previo = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -1470,6 +1607,7 @@ pub fn daemon() -> i32 {
     };
 
     DAEMON_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
+    crate::win32_focus::registrar_notificacion_foco(hwnd, WM_FOCO_CAMBIO);
     let hook_foco = crate::win32_focus::instalar();
     if hook_foco.is_invalid() {
         crate::registro::registrar("aviso: gancho de foco no instalado; se reintenta cada minuto");
@@ -1484,22 +1622,53 @@ pub fn daemon() -> i32 {
         WM_TASKBAR_CREADA.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         let _ = SetTimer(Some(hwnd), TIMER_GANCHO, TIMER_GANCHO_MS, None);
     }
-    std::thread::spawn(|| loop {
-        std::thread::sleep(VIGIA_INTERVALO);
-        vigilar_colgadas();
+    std::thread::spawn(move || {
+        let mut autocierre = EstadoAutoCierre::nuevo(ahora_ms());
+        while !DETENER_VIGIA.load(Ordering::Relaxed) {
+            std::thread::sleep(VIGIA_INTERVALO);
+            if DETENER_VIGIA.load(Ordering::Relaxed) {
+                break;
+            }
+            let hay_ventanas = vigilar_colgadas();
+            if supervisar_autocierre_estado(
+                &mut autocierre,
+                MODO_RESIDENTE.load(Ordering::Relaxed),
+                hay_ventanas,
+                daemon_ocupado(),
+                ahora_ms(),
+                GRACIA_ARRANQUE_MS,
+                GRACIA_CIERRE_MS,
+            ) {
+                let destino = DAEMON_HWND.load(Ordering::Relaxed);
+                if destino != 0 {
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(crate::arbol_sumatra::hw(destino)),
+                            WM_AUTOCIERRE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    };
+                }
+                break;
+            }
+        }
     });
     let gancho_ok = instalar_hook();
     if !gancho_ok {
+        GANCHO_EN_ERROR.store(true, Ordering::Relaxed);
         crate::registro::registrar("daemon: no pude vigilar el clic derecho en el índice");
     }
     let _ = crate::bandeja::instalar(hwnd);
 
-    *ATAJOS_PENDIENTES.lock().unwrap_or_else(|e| e.into_inner()) = ATAJOS.to_vec();
     crate::registro::registrar(&format!(
-        "daemon en marcha (pid {}), gancho: {gancho_ok}",
-        std::process::id()
+        "daemon en marcha (pid {}, modo {}), gancho: {gancho_ok}",
+        std::process::id(),
+        if residente { "residente" } else { "bajo demanda" }
     ));
-    registrar_atajos(hwnd, true);
+    if sumatra_en_primer_plano() {
+        activar_atajos_si_sumatra(hwnd, true);
+    }
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
@@ -1518,6 +1687,7 @@ pub fn daemon() -> i32 {
             DispatchMessageW(&msg);
         }
     }
+    DETENER_VIGIA.store(true, Ordering::Relaxed);
     desinstalar_hook();
     desinstalar_teclado();
     unsafe {
@@ -1529,9 +1699,13 @@ pub fn daemon() -> i32 {
         }
         let _ = CloseHandle(mango_mutex);
     }
-    if RELANZAR_AL_SALIR.load(Ordering::Relaxed) {
+    if RELANZAR_AL_SALIR.load(Ordering::Relaxed) && (residente || hay_ventanas_sumatra()) {
         if let Ok(exe) = std::env::current_exe() {
-            let _ = crate::entorno::lanzar_suelto(&exe, &["daemon"]);
+            if residente {
+                let _ = crate::entorno::lanzar_suelto(&exe, &["daemon", "--residente"]);
+            } else {
+                let _ = crate::entorno::lanzar_suelto(&exe, &["daemon"]);
+            }
         }
     }
     0
@@ -1991,5 +2165,31 @@ mod pruebas {
         assert_eq!(parsear_rango("30-12"), None);
         assert_eq!(parsear_rango("abc"), None);
         assert_eq!(parsear_rango("12-"), None);
+    }
+
+    #[test]
+    fn autocierre_bajo_demanda_espera_gracia_y_respeta_modo_residente() {
+        // Sin ver ventana aún: respeta gracia de arranque (15 s).
+        let mut st = EstadoAutoCierre::nuevo(1_000);
+        assert!(!supervisar_autocierre_estado(&mut st, false, false, false, 15_999, 15_000, 5_000));
+        assert!(supervisar_autocierre_estado(&mut st, false, false, false, 16_000, 15_000, 5_000));
+
+        // Tras ver una ventana y cerrarse: espera gracia de cierre (5 s).
+        let mut st = EstadoAutoCierre::nuevo(1_000);
+        assert!(!supervisar_autocierre_estado(&mut st, false, true, false, 2_000, 15_000, 5_000));
+        assert!(!supervisar_autocierre_estado(&mut st, false, false, false, 10_000, 15_000, 5_000));
+        assert!(!supervisar_autocierre_estado(&mut st, false, false, false, 14_999, 15_000, 5_000));
+        assert!(supervisar_autocierre_estado(&mut st, false, false, false, 15_000, 15_000, 5_000));
+
+        // Si el daemon está ocupado (copiando / menú abierto), no se cierra y reinicia la gracia.
+        let mut st = EstadoAutoCierre::nuevo(1_000);
+        assert!(!supervisar_autocierre_estado(&mut st, false, true, false, 2_000, 15_000, 5_000));
+        assert!(!supervisar_autocierre_estado(&mut st, false, false, true, 10_000, 15_000, 5_000));
+        assert!(!supervisar_autocierre_estado(&mut st, false, false, false, 14_000, 15_000, 5_000));
+        assert!(supervisar_autocierre_estado(&mut st, false, false, false, 19_000, 15_000, 5_000));
+
+        // En modo residente nunca se autocierra.
+        let mut st = EstadoAutoCierre::nuevo(1_000);
+        assert!(!supervisar_autocierre_estado(&mut st, true, false, false, 999_999, 15_000, 5_000));
     }
 }

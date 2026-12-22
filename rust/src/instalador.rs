@@ -11,6 +11,10 @@ pub const APP_USER_MODEL_ID: &str = "SumatraLibra.Reader";
 /// retira: si quedara en la carpeta de arranque, al reiniciar Windows
 /// arrancarían los dos daemons (Python y Rust) a la vez.
 pub const ACCESO_LEGADO_ARRANQUE: &str = "Copiar capítulo (fondo).lnk";
+/// Acceso de arranque del antiguo daemon residente 24/7 en Rust. En modo bajo
+/// demanda se retira al instalar/reparar para que no quede un proceso en
+/// bandeja cuando no hay libros abiertos.
+pub const ACCESO_FONDO_LEGADO: &str = "Sumatra Libra (fondo).lnk";
 
 #[derive(Clone, Debug)]
 pub struct AccesoSpec {
@@ -132,13 +136,6 @@ pub fn accesos(exe: &Path, clon: Option<&Path>, carpetas: &CarpetasUsuario) -> V
             exe.to_path_buf(),
             "copiar-indice",
             "Sumatra Libra: copia solo los títulos del índice",
-        ),
-        spec(
-            carpetas.arranque.clone(),
-            "Sumatra Libra (fondo).lnk",
-            exe.to_path_buf(),
-            "daemon",
-            "Sumatra Libra en segundo plano (clic derecho en el índice y Ctrl+Alt+C/T/D)",
         ),
     ]
 }
@@ -331,6 +328,29 @@ pub fn eliminar_legado_arranque(carpetas: &CarpetasUsuario) -> Result<(), String
         Ok(_) => {
             std::fs::remove_file(&ruta)
                 .map_err(|e| format!("no pude retirar el acceso legado {}: {e}", ruta.display()))?;
+            if std::fs::symlink_metadata(&ruta).is_ok() {
+                return Err(format!("sigue existiendo {} tras retirarlo", ruta.display()));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Ruta exacta del acceso de arranque del antiguo daemon residente 24/7.
+pub fn ruta_arranque_fondo(carpetas: &CarpetasUsuario) -> PathBuf {
+    carpetas.arranque.join(ACCESO_FONDO_LEGADO)
+}
+
+/// Retira el acceso de arranque del antiguo daemon residente («Sumatra Libra
+/// (fondo).lnk») para dejar el lector en modo bajo demanda.
+pub fn eliminar_arranque_fondo(carpetas: &CarpetasUsuario) -> Result<(), String> {
+    let ruta = ruta_arranque_fondo(carpetas);
+    match std::fs::symlink_metadata(&ruta) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("no pude comprobar si existe {}: {e}", ruta.display())),
+        Ok(_) => {
+            std::fs::remove_file(&ruta)
+                .map_err(|e| format!("no pude retirar {}: {e}", ruta.display()))?;
             if std::fs::symlink_metadata(&ruta).is_ok() {
                 return Err(format!("sigue existiendo {} tras retirarlo", ruta.display()));
             }
@@ -761,10 +781,14 @@ pub fn instalar(exe: &Path, carpetas: &CarpetasUsuario) -> Vec<(String, Result<(
             None
         }
     };
-    // Fuera el arranque legado de Python: que no convivan dos daemons.
+    // Fuera los arranques automáticos legados (Python y daemon 24/7): modo bajo demanda.
     resultados.push((
         format!("Acceso legado de arranque retirado — {}", ruta_legado_arranque(carpetas).display()),
         eliminar_legado_arranque(carpetas),
+    ));
+    resultados.push((
+        format!("Acceso de arranque 24/7 retirado — {}", ruta_arranque_fondo(carpetas).display()),
+        eliminar_arranque_fondo(carpetas),
     ));
     for spec in accesos(exe, clon.as_deref(), carpetas) {
         let lnk = ruta_de(&spec);
@@ -828,16 +852,25 @@ pub fn verificar(exe: &Path, carpetas: &CarpetasUsuario) -> Vec<Chequeo> {
         };
         chequeos.push(Chequeo { nombre: format!("Acceso {}", spec.nombre), ok, detalle });
     }
-    // Sin arranque legado de Python: solo debe quedar el acceso Rust.
+    // Sin arranques automáticos legados (Python ni daemon 24/7): modo bajo demanda.
     let legado = ruta_legado_arranque(carpetas);
     let legado_presente = std::fs::symlink_metadata(&legado).is_ok();
+    let fondo = ruta_arranque_fondo(carpetas);
+    let fondo_presente = std::fs::symlink_metadata(&fondo).is_ok();
     chequeos.push(Chequeo {
-        nombre: "Arranque legado (Python)".into(),
-        ok: !legado_presente,
-        detalle: if legado_presente {
-            format!("sigue {}: ejecuta «sumatra-libra.exe reparar» para retirarlo", legado.display())
+        nombre: "Arranque automático (sin daemon 24/7)".into(),
+        ok: !legado_presente && !fondo_presente,
+        detalle: if legado_presente || fondo_presente {
+            let mut sobrantes = Vec::new();
+            if legado_presente {
+                sobrantes.push(legado.display().to_string());
+            }
+            if fondo_presente {
+                sobrantes.push(fondo.display().to_string());
+            }
+            format!("sigue {}: ejecuta «sumatra-libra.exe reparar» para retirarlo", sobrantes.join(", "))
         } else {
-            format!("sin acceso legado en {}", legado.display())
+            format!("limpio en {} (modo bajo demanda)", carpetas.arranque.display())
         },
     });
     // Sumatra instalado + versión.
@@ -967,12 +1000,12 @@ pub fn verificar(exe: &Path, carpetas: &CarpetasUsuario) -> Vec<Chequeo> {
         }
     };
     chequeos.push(Chequeo {
-        nombre: "Daemon en segundo plano".into(),
-        ok: vivo,
+        nombre: "Daemon bajo demanda".into(),
+        ok: true,
         detalle: if vivo {
-            "mutex Local\\SumatraLibraDaemonMutex presente".into()
+            "activo (se cierra solo al cerrar Sumatra)".into()
         } else {
-            "sin daemon vivo: ejecuta «sumatra-libra.exe daemon» o abre Sumatra Libra".into()
+            "inactivo (normal sin libros abiertos; arranca solo al abrir Sumatra Libra)".into()
         },
     });
     // Este mismo ejecutable tiene el recurso con el icono (warn-only).
@@ -1019,14 +1052,14 @@ pub fn verificar_real(exe: &Path) -> Vec<Chequeo> {
             "sin registrar: ejecuta «sumatra-libra.exe registrar»".into()
         },
     });
-    let vigia = vigia_registrada(exe);
+    let vigia_existe = schtasks(&["/Query", "/TN", TAREA_VIGIA]).is_ok();
     chequeos.push(Chequeo {
-        nombre: "Vigía del daemon (tarea cada 10 min)".into(),
-        ok: vigia,
-        detalle: if vigia {
-            format!("tarea «{TAREA_VIGIA}» → {} asegurar", exe.display())
+        nombre: "Tarea vigía 24/7 retirada".into(),
+        ok: !vigia_existe,
+        detalle: if vigia_existe {
+            format!("sigue la tarea «{TAREA_VIGIA}» (resucita el daemon cada 10 min): ejecuta «sumatra-libra.exe reparar»")
         } else {
-            "sin tarea: ejecuta «sumatra-libra.exe instalar» o «reparar»".into()
+            "sin tarea resurrectora (modo bajo demanda)".into()
         },
     });
     chequeos.push(chequeo_pesados());
@@ -1100,11 +1133,19 @@ fn schtasks(args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Tarea programada del usuario: cada 10 minutos `sumatra-libra.exe asegurar`
-/// relanza el daemon si murió (si está vivo no hace nada ni escribe).
+/// Tarea programada del usuario (solo si alguien pide modo residente):
+/// cada 10 minutos `sumatra-libra.exe asegurar`.
 pub fn registrar_vigia(exe: &Path) -> Result<(), String> {
     let accion = format!("\"{}\" asegurar", exe.display());
     schtasks(&["/Create", "/TN", TAREA_VIGIA, "/SC", "MINUTE", "/MO", "10", "/TR", &accion, "/F"]).map(|_| ())
+}
+
+/// Retira la tarea programada «Sumatra Libra vigia» si existe (modo bajo demanda).
+pub fn quitar_vigia() -> Result<(), String> {
+    if schtasks(&["/Query", "/TN", TAREA_VIGIA]).is_err() {
+        return Ok(());
+    }
+    schtasks(&["/Delete", "/TN", TAREA_VIGIA, "/F"]).map(|_| ())
 }
 
 fn buscar_subslice(aguja: &[u8], desde: usize, en: &[u8]) -> Option<usize> {
@@ -1226,17 +1267,25 @@ mod pruebas {
         let accesos_antes: Vec<&Chequeo> = antes.iter().filter(|c| c.nombre.starts_with("Acceso")).collect();
         assert!(accesos_antes.iter().all(|c| !c.ok), "sin accesos deben faltar: {:?}", accesos_antes.iter().map(|c| &c.nombre).collect::<Vec<_>>());
 
-        // El acceso de arranque del daemon legado (Python) debe retirarse al reparar.
+        // Los accesos de arranque legados (Python y antiguo daemon 24/7) deben retirarse al reparar.
         let legado = carpetas.arranque.join("Copiar capítulo (fondo).lnk");
+        let fondo = carpetas.arranque.join("Sumatra Libra (fondo).lnk");
         std::fs::create_dir_all(&carpetas.arranque).unwrap();
         std::fs::write(&legado, b"acceso legado simulado").unwrap();
+        std::fs::write(&fondo, b"acceso fondo 24/7 simulado").unwrap();
         assert!(legado.is_file());
+        assert!(fondo.is_file());
 
         let resultados = reparar(&exe, &carpetas);
         assert!(
             !std::fs::symlink_metadata(&legado).is_ok(),
             "reparar debe retirar el acceso legado {}",
             legado.display()
+        );
+        assert!(
+            !std::fs::symlink_metadata(&fondo).is_ok(),
+            "reparar debe retirar el acceso 24/7 {}",
+            fondo.display()
         );
         // El clon puede faltar en máquinas sin Sumatra instalado: el resto debe ir bien.
         assert!(

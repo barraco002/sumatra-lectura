@@ -14,8 +14,10 @@ use sumatra_libra::{
 
 const USO: &str = "Sumatra Libra (sumatra-libra.exe)\n\
 \n\
-  (sin argumentos)   abre SumatraPDF instalado y asegura el daemon\n\
-  daemon             demonio residente (bandeja, clic derecho, Ctrl+Alt+C/T/D)\n\
+  (sin argumentos)   abre SumatraPDF instalado y activa el asistente bajo demanda\n\
+  daemon [--residente]
+                     asistente en segundo plano (por defecto se cierra solo al cerrar\n\
+                     Sumatra; --residente lo mantiene fijo hasta «Salir»)\n\
   lanzar [archivo]   abre Sumatra con el perfil verificado\n\
   copiar-capitulo [libro] [capitulo]
                      elige un capítulo y lo copia (selector); con el número
@@ -32,9 +34,9 @@ const USO: &str = "Sumatra Libra (sumatra-libra.exe)\n\
   peso <libro>       cuánto texto tiene y si Sumatra lo aguantaría\n\
   libro-de-proceso <pid>  qué libro tiene abierto ese Sumatra\n\
   rescate <hwnd> [s] ofrece cerrar una ventana de Sumatra colgada (la usa el vigía)\n\
-  instalar           clon verde + accesos directos + programa aparte en Windows\n\
+  instalar           clon verde + accesos directos + programa aparte (sin daemon 24/7)\n\
   registrar          solo registra «Sumatra Libra» en «Abrir con» (HKCU)\n\
-  asegurar           relanza el daemon si no está vivo (lo usa la tarea vigía)\n\
+  asegurar           asegura el asistente solo si hay alguna ventana de Sumatra abierta\n\
   clon               crea SumatraLibra.exe (copia del instalado con icono verde)\n\
   verificar          diagnostica la máquina real (OK/FALLO por ítem)\n\
   reparar            corrige lo que verificar encuentre mal\n";
@@ -604,10 +606,10 @@ fn cmd_instalar() -> u8 {
             todo_ok = false;
         }
     }
-    match instalador::registrar_vigia(&exe) {
-        Ok(()) => println!("OK   Tarea «{}» (relanza el daemon si muere)", instalador::TAREA_VIGIA),
+    match instalador::quitar_vigia() {
+        Ok(()) => println!("OK   Tarea «{}» retirada (modo bajo demanda)", instalador::TAREA_VIGIA),
         Err(e) => {
-            println!("FALLO Tarea vigía — {e}");
+            println!("FALLO Retirar tarea vigía — {e}");
             todo_ok = false;
         }
     }
@@ -660,9 +662,9 @@ fn cmd_reparar() -> u8 {
         Ok(()) => println!("OK   Programa aparte «Sumatra Libra» en «Abrir con»"),
         Err(e) => println!("FALLO Programa aparte — {e}"),
     }
-    match instalador::registrar_vigia(&exe) {
-        Ok(()) => println!("OK   Tarea «{}»", instalador::TAREA_VIGIA),
-        Err(e) => println!("FALLO Tarea vigía — {e}"),
+    match instalador::quitar_vigia() {
+        Ok(()) => println!("OK   Tarea «{}» retirada (modo bajo demanda)", instalador::TAREA_VIGIA),
+        Err(e) => println!("FALLO Retirar tarea vigía — {e}"),
     }
     println!("--- verificar (tras reparar) ---");
     let chequeos = instalador::verificar_real(&exe);
@@ -692,7 +694,10 @@ fn main() -> ExitCode {
         adjuntar_consola();
     }
     let codigo: u8 = match primero {
-        "daemon" => win32_hooks::daemon() as u8,
+        "daemon" => {
+            let residente = args.iter().skip(1).any(|a| a == "--residente");
+            win32_hooks::daemon_con_modo(residente) as u8
+        }
         "lanzar" => cmd_lanzar(&args),
         "copiar-capitulo" => cmd_copiar_capitulo(&args),
         "copiar-indice" => cmd_copiar_indice(&args),
@@ -710,11 +715,14 @@ fn main() -> ExitCode {
         "clon" => cmd_clon(),
         "registrar" => cmd_registrar(),
         "asegurar" => {
+            if !win32_hooks::hay_ventanas_sumatra() {
+                return ExitCode::from(0);
+            }
             if win32_hooks::daemon_vivo() && win32_hooks::terminar_si_colgado() {
                 registro::registrar("vigía: el daemon no respondía; lo cerré");
             }
             if !win32_hooks::daemon_vivo() {
-                registro::registrar("vigía: no había daemon; lo relanzo");
+                registro::registrar("vigía: había Sumatra abierto sin asistente; lo relanzo");
                 win32_hooks::asegurar_daemon();
             }
             0
