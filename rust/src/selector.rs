@@ -388,7 +388,7 @@ unsafe extern "system" fn sub_edit_selector(
                 let total = SendMessageW(estado.lista, LB_GETCOUNT, Some(WPARAM(0)), Some(LPARAM(0))).0;
                 if total > 0 {
                     let nuevo = if wparam.0 as u32 == VK_UP {
-                        actual.saturating_sub(1)
+                        (actual - 1).max(0)
                     } else {
                         (actual + 1).min(total - 1)
                     };
@@ -614,12 +614,14 @@ pub fn elegir(titulo: &str, items: &[String]) -> Result<Option<usize>, String> {
     }
     // Más alto si el índice es largo; siempre dentro de la pantalla.
     let (ancho, alto) = (620, if items.len() > 30 { 600 } else { 460 });
-    let (pantalla_x, pantalla_y) = unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-        (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    let zona = unsafe {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromPoint(punto, MONITOR_DEFAULTTONEAREST), &mut info);
+        info.rcWork // el monitor del cursor, sin la barra de tareas
     };
-    let x = (punto.x - ancho / 2).clamp(0, (pantalla_x - ancho).max(0));
-    let y = (punto.y - 40).clamp(0, (pantalla_y - alto - 48).max(0));
+    let x = (punto.x - ancho / 2).clamp(zona.left, (zona.right - ancho).max(zona.left));
+    let y = (punto.y - 40).clamp(zona.top, (zona.bottom - alto).max(zona.top));
     let hwnd = crear_ventana_principal(
         CLASE_SELECTOR,
         titulo,

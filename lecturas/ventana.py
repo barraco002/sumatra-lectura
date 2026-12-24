@@ -714,16 +714,18 @@ class Ventana(QWidget):
             return  # segundo clic de un doble clic
         self.ultima_apertura = (rec['ruta'], time.monotonic())
         # Un EPUB enorme cuelga Sumatra: Sumatra Libra pregunta antes (PDF hermano, calibre o abrir igual).
-        ruta = indice.entorno.revisar_libro(rec['ruta'])
+        # Su lanzador ya lo pregunta; preguntarlo también aquí sacaría el aviso dos veces.
+        con_libra = indice.SUMATRA_EXE == indice.entorno.sumatra_libra()
+        ruta = rec['ruta'] if con_libra else indice.entorno.revisar_libro(rec['ruta'])
         if not ruta:
             return
         if ruta != rec['ruta']:
             rec = {'ruta': ruta, 'fuentes': ['sumatra']}  # el PDF elegido no hereda la página de calibre
-        args = [indice.SUMATRA_EXE, '-reuse-instance', ruta]
+        pagina = None
         if 'sumatra' not in rec.get('fuentes', []) and rec.get('progreso') and rec.get('paginas'):
-            args[1:1] = ['-page', str(max(1, round(rec['progreso'] * rec['paginas'])))]  # cerca de donde quedó en calibre
+            pagina = max(1, round(rec['progreso'] * rec['paginas']))  # cerca de donde quedó en calibre
         try:
-            subprocess.Popen(args)
+            subprocess.Popen(indice.entorno.orden_de_abrir(indice.SUMATRA_EXE, ruta, pagina))
         except OSError:
             self.aviso.mostrar('No encuentro SumatraPDF. Vuelve a ejecutar tema_sumatra.py para repararlo.')
 

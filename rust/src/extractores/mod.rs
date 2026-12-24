@@ -78,19 +78,23 @@ pub fn cierre(
     incluir_hijos: bool,
     valida: impl Fn(&Entrada) -> bool,
 ) -> Option<&Entrada> {
-    entradas[i + 1..]
-        .iter()
-        .find(|e| (!incluir_hijos || e.nivel <= entradas[i].nivel) && valida(e))
+    if incluir_hijos {
+        siguiente_tras_valida(entradas, i, valida)
+    } else {
+        entradas[i + 1..].iter().find(|e| valida(e))
+    }
 }
 
-/// Igual, pero saltando las entradas que `valida` rechaza (p. ej. sin sitio:
-/// no deben cortar el capítulo).
+/// Dónde acaba la entrada `i` con todos sus hijos. Si la hermana siguiente no
+/// tiene sitio propio (una «Parte II» que solo agrupa), el corte es la primera
+/// entrada con sitio desde ella: saltarla entera copiaba también la parte II.
 pub fn siguiente_tras_valida(
     entradas: &[Entrada],
     i: usize,
     valida: impl Fn(&Entrada) -> bool,
 ) -> Option<&Entrada> {
-    entradas[i + 1..].iter().find(|e| e.nivel <= entradas[i].nivel && valida(e))
+    let hermana = (i + 1..entradas.len()).find(|&j| entradas[j].nivel <= entradas[i].nivel)?;
+    entradas[hermana..].iter().find(|e| valida(e))
 }
 
 /// Antepone el título salvo que el texto ya empiece por él (sin duplicar el
@@ -184,3 +188,17 @@ pub fn nombre_sin_extension(ruta: &Path) -> String {
         .unwrap_or_else(|| "Documento".to_string())
 }
 
+#[cfg(test)]
+mod pruebas_cierre {
+    use super::*;
+
+    #[test]
+    fn una_parte_sin_sitio_tambien_cierra_la_anterior() {
+        let e = |nivel, titulo: &str, indice| Entrada::new(nivel, titulo, Destino::Spine { indice, fragmento: String::new() });
+        let indice = vec![e(0, "Parte I", -1), e(1, "Uno", 0), e(0, "Parte II", -1), e(1, "Dos", 1)];
+        let sitio = |x: &Entrada| matches!(x.destino, Destino::Spine { indice, .. } if indice >= 0);
+        assert_eq!(cierre(&indice, 0, true, sitio).map(|x| x.titulo.as_str()), Some("Dos"));
+        assert_eq!(cierre(&indice, 1, true, sitio).map(|x| x.titulo.as_str()), Some("Dos"));
+        assert!(cierre(&indice, 2, true, sitio).is_none());
+    }
+}

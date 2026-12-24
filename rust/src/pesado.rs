@@ -244,7 +244,8 @@ pub fn visor_calibre() -> Option<PathBuf> {
 
 pub fn alternativas(ruta: &Path) -> Vec<Alternativa> {
     let mut v: Vec<Alternativa> = pdf_hermanos(ruta).into_iter().take(1).map(Alternativa::Pdf).collect();
-    if extension(ruta) == "epub" {
+    // El visor de calibre abre los mismos libros de texto que aquí se miden.
+    if matches!(extension(ruta).as_str(), "epub" | "mobi" | "azw" | "azw3" | "prc" | "fb2" | "fbz") {
         if let Some(c) = visor_calibre() {
             v.push(Alternativa::Calibre(c));
         }

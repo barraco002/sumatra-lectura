@@ -245,15 +245,20 @@ pub fn rutas_en_ajustes(texto: &str) -> Vec<String> {
 /// El nombre de archivo tal como lo muestra Sumatra al principio del título
 /// de su ventana («nombre.ext - [Título] - SumatraPDF»).
 pub fn nombre_en_titulo(titulo: &str) -> Option<String> {
-    let mut nombre = titulo;
-    for corte in [" - [", " - SumatraPDF"] {
-        if let Some(i) = nombre.find(corte) {
-            if i > 0 {
-                nombre = &nombre[..i];
-                break;
-            }
-        }
-    }
+    let sin_programa = titulo.strip_suffix(" - SumatraPDF").unwrap_or(titulo);
+    // El propio nombre puede llevar « - [»: vale el corte que deja delante un
+    // archivo con extensión; si ninguno, el primero.
+    let cortes: Vec<&str> =
+        sin_programa.match_indices(" - [").filter(|(i, _)| *i > 0).map(|(i, _)| &sin_programa[..i]).collect();
+    let nombre = cortes
+        .iter()
+        .find(|n| {
+            let ext = Path::new(n.trim()).extension().and_then(|e| e.to_str()).unwrap_or("");
+            (2..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+        .or(cortes.first())
+        .copied()
+        .unwrap_or(sin_programa);
     let nombre = nombre.trim();
     if nombre.is_empty() { None } else { Some(nombre.to_string()) }
 }
@@ -428,6 +433,10 @@ mod pruebas {
             PathBuf::from(r"D:\libros\raro - [1].epub"),
             PathBuf::from(r"D:\libros\Autora - Libro.epub"),
         ];
+        assert_eq!(
+            nombre_en_titulo("Historia - [Tomo 1].epub - [Título - [2]] - SumatraPDF").as_deref(),
+            Some("Historia - [Tomo 1].epub")
+        );
         assert_eq!(
             nombre_en_titulo("Autora - Libro.epub - [Título] - SumatraPDF").as_deref(),
             Some("Autora - Libro.epub")

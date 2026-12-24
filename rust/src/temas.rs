@@ -7,7 +7,10 @@
 //!   jamás revierte `FileStates`, historial ni favoritos.
 //! - `papel`: `Theme = Light Warm` (tema nativo de la build 3.7.0.24414,
 //!   validado en sandbox: se retiene sin entrada en `Themes`).
-//! - `noche`: `Theme = Dark` (nativo, validado igual).
+//! - `noche`: el tema oscuro del usuario (`LastDarkTheme`, si está en
+//!   `Themes`) o, si no tiene, `Theme = Dark` (nativo, validado igual).
+//! Si el usuario cambia de tema por su cuenta, el snapshot se recaptura
+//! antes del siguiente cambio: `default` es siempre su tema de ahora.
 //!   Ambos solo añaden `DocumentColorsFollowTheme = smart`.
 //!
 //! Claves gestionadas (ninguna más): top-level `Theme`,
@@ -77,7 +80,7 @@ impl TemaKind {
         match self {
             TemaKind::Default => "default (tu perfil)",
             TemaKind::Papel => "papel (Light Warm)",
-            TemaKind::Noche => "noche (Dark)",
+            TemaKind::Noche => "noche",
         }
     }
 
@@ -274,8 +277,33 @@ pub fn clasificar(actual: &str, snapshot: &str) -> TemaKind {
     }
     match tema_actual.as_deref() {
         Some(NOMBRE_PAPEL) => TemaKind::Papel,
-        Some(NOMBRE_NOCHE) => TemaKind::Noche,
+        Some(t) if t == NOMBRE_NOCHE || t == nombre_noche(actual) => TemaKind::Noche,
         _ => TemaKind::Default,
+    }
+}
+
+/// El tema oscuro que aplica `noche`: el que el usuario tiene como
+/// `LastDarkTheme` si existe en `Themes`; si no, el `Dark` de fábrica.
+pub fn nombre_noche(texto: &str) -> String {
+    valor_top(texto, "LastDarkTheme")
+        .filter(|n| {
+            leer_lista(texto, "Themes").iter().any(|e| e.iter().any(|(k, v)| k == "Name" && v.trim() == n))
+        })
+        .unwrap_or_else(|| NOMBRE_NOCHE.to_string())
+}
+
+/// ¿El tema actual es del usuario (no lo puso ningún preset) y no es el del
+/// snapshot? Entonces el snapshot quedó viejo: volver a `default` desde ahí
+/// le cambiaría el tema por uno que ya había abandonado.
+fn snapshot_viejo(actual: &str, snapshot: &str) -> bool {
+    match valor_top(actual, "Theme") {
+        Some(a) => {
+            a != NOMBRE_PAPEL
+                && a != NOMBRE_NOCHE
+                && a != nombre_noche(actual)
+                && valor_top(snapshot, "Theme").as_deref() != Some(a.as_str())
+        }
+        None => false,
     }
 }
 
@@ -303,7 +331,7 @@ pub fn aplicar_preset(actual: &str, snapshot: &str, kind: TemaKind, opts: &Opcio
             poner_top(&mut lineas, "DocumentColorsFollowTheme", "smart");
         }
         TemaKind::Noche => {
-            poner_top(&mut lineas, "Theme", NOMBRE_NOCHE);
+            poner_top(&mut lineas, "Theme", &nombre_noche(actual));
             poner_top(&mut lineas, "DocumentColorsFollowTheme", "smart");
         }
         TemaKind::Default => {
@@ -477,12 +505,19 @@ pub fn ciclar_en(ruta: &Path, opts: &OpcionesTema) -> Result<TemaKind, String> {
     aplicar_o_ciclar_bloqueado(ruta, &ruta_snapshot(), ModoTema::Ciclar(opts), &mut |_| {})
 }
 
+/// Alterna entre el tema del usuario y noche (botón «Noche»).
+pub fn alternar_en(ruta: &Path, opts: &OpcionesTema) -> Result<TemaKind, String> {
+    aplicar_o_ciclar_bloqueado(ruta, &ruta_snapshot(), ModoTema::Alternar(opts), &mut |_| {})
+}
+
 /// Qué hacer en `aplicar_o_ciclar_*`: un preset fijo o avanzar el ciclo
 /// según el estado leído (en cada intento, sobre el contenido fresco).
 #[derive(Clone, Copy)]
 enum ModoTema<'a> {
     Fijo(TemaKind, &'a OpcionesTema),
     Ciclar(&'a OpcionesTema),
+    /// Entre el tema del usuario y noche, sin pasar por papel (botón «Noche»).
+    Alternar(&'a OpcionesTema),
 }
 
 /// Aplica/cicla tomando el mutex de ajustes durante toda la operación.
@@ -515,12 +550,21 @@ fn aplicar_o_ciclar_bajo_mutex(
         let actual = crate::entorno::decode_text_like_python(&bytes_actuales)
             .replace("\r\n", "\n")
             .replace('\r', "\n");
-        let snapshot = leer_snapshot_en(destino_snapshot)?;
+        let guardado = leer_snapshot_en(destino_snapshot)?;
+        let recapturar = snapshot_viejo(&actual, &guardado);
+        let snapshot = if recapturar { actual.clone() } else { guardado };
         let (kind, nuevo) = match modo {
             ModoTema::Fijo(kind, opts) => (kind, aplicar_preset(&actual, &snapshot, kind, opts)),
             ModoTema::Ciclar(opts) => {
                 let siguiente = clasificar(&actual, &snapshot).siguiente();
                 (siguiente, aplicar_preset(&actual, &snapshot, siguiente, opts))
+            }
+            ModoTema::Alternar(opts) => {
+                let otro = match clasificar(&actual, &snapshot) {
+                    TemaKind::Noche => TemaKind::Default,
+                    _ => TemaKind::Noche,
+                };
+                (otro, aplicar_preset(&actual, &snapshot, otro, opts))
             }
         };
         gancho(intento);
@@ -533,6 +577,9 @@ fn aplicar_o_ciclar_bajo_mutex(
                 ));
             }
             continue;
+        }
+        if recapturar {
+            escribir_bytes_atomico(destino_snapshot, &bytes_actuales)?;
         }
         // Sin cambio: el texto transformado es idéntico al actual
         // decodificado; no escribir (ni tocar el mtime).
@@ -689,5 +736,36 @@ mod pruebas {
         assert_eq!(std::fs::read(&snapshot).unwrap(), nuevo, "guardar-default recaptura byte a byte");
         sin_temporales(&dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const CON_NOCHE_PROPIA: &str = "Theme = Sumatra Libra\nLastDarkTheme = Sumatra Libra noche\nDocumentColorsFollowTheme = smart\nThemes [\n\t[\n\t\tName = Sumatra Libra\n\t]\n\t[\n\t\tName = Sumatra Libra noche\n\t]\n]\nUiLanguage = es\n";
+
+    /// El usuario cambió de tema después de la primera captura (snapshot con
+    /// «Word»): ir a noche y volver debe devolver SU tema de ahora, y noche
+    /// es su tema oscuro, no el `Dark` de fábrica.
+    #[test]
+    fn noche_y_vuelta_respeta_el_tema_actual_y_el_oscuro_propio() {
+        let dir = dir_unico("noche-propia");
+        let ruta = dir.join("SumatraPDF-settings.txt");
+        let snapshot = dir.join("tema-default.txt");
+        std::fs::write(&ruta, CON_NOCHE_PROPIA).unwrap();
+        std::fs::write(&snapshot, "Theme = Word\nDocumentColorsFollowTheme = off\n").unwrap();
+        let opts = OpcionesTema::default();
+        let alternar = || aplicar_o_ciclar_bloqueado(&ruta, &snapshot, ModoTema::Alternar(&opts), &mut |_| {}).unwrap();
+        let tema = || valor_top(&crate::entorno::leer_ajustes(&ruta).unwrap(), "Theme").unwrap();
+        assert_eq!(alternar(), TemaKind::Noche);
+        assert_eq!(tema(), "Sumatra Libra noche");
+        assert_eq!(alternar(), TemaKind::Default);
+        assert_eq!(tema(), "Sumatra Libra");
+        let leido = crate::entorno::leer_ajustes(&ruta).unwrap();
+        assert_eq!(valor_top(&leido, "DocumentColorsFollowTheme").as_deref(), Some("smart"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sin_tema_oscuro_propio_noche_es_dark() {
+        assert_eq!(nombre_noche(AJUSTES), NOMBRE_NOCHE);
+        assert_eq!(nombre_noche("LastDarkTheme = Borrado\nThemes [\n]\n"), NOMBRE_NOCHE);
+        assert_eq!(nombre_noche(CON_NOCHE_PROPIA), "Sumatra Libra noche");
     }
 }

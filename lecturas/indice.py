@@ -6,8 +6,9 @@ Guarda el resultado en lecturas.json, junto a este archivo.
 Se ejecuta dentro de calibre-debug para aprovechar sus lectores de metadatos.
 Lo costoso (metadatos, portada, estructura del EPUB) se calcula una sola vez por versión de cada archivo.
 """
-import ctypes, hashlib, html, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, unicodedata, zipfile
+import ctypes, hashlib, html, json, os, posixpath, re, shutil, sqlite3, subprocess, sys, tempfile, unicodedata, zipfile
 from datetime import datetime, timezone
+from urllib.parse import unquote
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(AQUI))
@@ -36,6 +37,15 @@ def ahora():
 
 def fecha_de_archivo(ruta):
     return datetime.fromtimestamp(os.path.getmtime(ruta), timezone.utc).isoformat(timespec='seconds')
+
+
+def fecha_de_miniatura(ruta):
+    """Cuándo guardó Sumatra la tapa del libro: lo más cercano a cuándo se abrió, si el índice no lo vio leerse."""
+    nombre = hashlib.md5(ruta.encode('utf-8')).hexdigest() + '.png'
+    try:
+        return fecha_de_archivo(os.path.join(os.path.dirname(SUMATRA_AJUSTES), 'sumatrapdfcache', nombre))
+    except OSError:
+        return None
 
 
 def normalizar_fecha(texto):
@@ -217,7 +227,8 @@ def paginas_pdf(ruta):
 def _portada_pdf(origen):
     """Primera página en JPEG de pdftoppm sobre una ruta ya resuelta para poppler."""
     # Carpeta propia por llamada: la ventana e inicio.py pueden indexar a la vez y no deben cruzarse portadas.
-    carpeta = tempfile.mkdtemp(prefix='lecturas-portada-')
+    base = tempfile.gettempdir()  # poppler tampoco escribe en rutas con tildes
+    carpeta = tempfile.mkdtemp(prefix='lecturas-portada-', dir=base if base.isascii() else DATOS_DIR)
     salida = os.path.join(carpeta, 'portada')
     try:
         r = _poppler('pdftoppm.exe', '-f', '1', '-l', '1', '-singlefile', '-scale-to', '560', '-jpeg', origen, salida)
@@ -237,6 +248,15 @@ def portada_pdf(ruta):
         _limpiar(temporal)
 
 
+def _en_zip(z, base, href):
+    """Nombre dentro del zip de un href del OPF: puede venir con %C3%AD, con ../ o tal cual."""
+    href = html.unescape(href)
+    tal_cual = (base + '/' if base else '') + href
+    if tal_cual in z.NameToInfo:
+        return tal_cual
+    return posixpath.normpath(posixpath.join(base, unquote(href)))
+
+
 def estructura_epub(ruta):
     """Peso de cada documento del EPUB en orden de lectura y caracteres de texto por byte.
 
@@ -252,9 +272,8 @@ def estructura_epub(ruta):
         items.update({i: h for h, i in re.findall(r'<item\b[^>]*?\bhref="([^"]+)"[^>]*?\bid="([^"]+)"', opf)})
         pesos, presentes = [], []
         for idref in re.findall(r'<itemref\b[^>]*?\bidref="([^"]+)"', opf):
-            nombre = (base + '/' if base else '') + html.unescape(items.get(idref, ''))
             try:
-                info = z.getinfo(nombre)
+                info = z.getinfo(_en_zip(z, base, items.get(idref, '')))
             except KeyError:
                 pesos.append(0)
                 continue
@@ -305,7 +324,7 @@ def metadatos_epub(ruta):
         datos = None
         if portada and portada.get('media-type', '').startswith('image/'):
             try:
-                datos = z.read((base + '/' if base else '') + html.unescape(portada['href']))
+                datos = z.read(_en_zip(z, base, portada['href']))
             except KeyError:
                 pass
     return (html.unescape(re.sub(r'<[^>]+>', '', titulo.group(1))).strip() if titulo else None), [a for a in autores if a], datos
@@ -575,6 +594,7 @@ def _actualizar(cancelar=None):
     previas = {k: rec.get('ultima') for k, rec in libros.items()}
     sumatra, fecha_ajustes = leer_sumatra()
 
+    tope = fecha_ajustes  # el historial va del más reciente al más antiguo: ninguno se leyó después del anterior
     for i, s in enumerate(sumatra):
         if _debe_cancelar(cancelar):
             raise ActualizacionCancelada('indexación cancelada durante el historial de Sumatra')
@@ -584,10 +604,11 @@ def _actualizar(cancelar=None):
         if anterior is None or s['posicion'] != anterior:
             # Sumatra escribe sus ajustes al cerrar un libro: esa fecha es la de la última lectura.
             if anterior is None and i > 0:
-                rec['ultima'] = rec.get('ultima') or fecha_ajustes
+                rec['ultima'] = rec.get('ultima') or min(fecha_de_miniatura(s['ruta']) or tope, tope)
             else:
                 rec['ultima'] = _ultima(rec.get('ultima'), fecha_ajustes)
             rec['inicio'] = _primera(rec.get('inicio'), rec['ultima'])
+        tope = min(tope, rec.get('ultima') or tope)
         rec['pos_sumatra'] = s['posicion']
         rec.pop('pagina_sumatra', None)
         rec['pagina'] = s['pagina']

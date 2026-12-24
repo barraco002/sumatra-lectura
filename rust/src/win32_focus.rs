@@ -33,7 +33,7 @@ pub fn quitar_notificacion_foco() {
 /// (HWNDs como usize de HICON grande 32, HICON pequeño 16) creados una sola
 /// vez y mantenidos vivos durante toda la vida del daemon.
 static ICONOS_VERDES: OnceLock<Option<(usize, usize)>> = OnceLock::new();
-static APLICADOS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static APLICADOS: Mutex<Option<HashSet<(usize, u32)>>> = Mutex::new(None);
 /// HWNDs con un intento de icono en marcha (en su propio hilo).
 static EN_CURSO: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 
@@ -81,8 +81,12 @@ pub fn aplicar_icono(hwnd: HWND) {
         if let Some(s) = set.as_mut() {
             // Las ventanas cerradas salen del conjunto: Windows reutiliza los
             // HWND y una ventana nueva con un número viejo se quedaba sin verde.
-            s.retain(|&h| es_sumatra(crate::arbol_sumatra::hw(h)));
-            if s.contains(&(hwnd.0 as usize)) {
+            // El pid distingue la ventana de otro Sumatra con el mismo número.
+            s.retain(|&(h, pid)| {
+                let h = crate::arbol_sumatra::hw(h);
+                es_sumatra(h) && pid_de(h) == pid
+            });
+            if s.contains(&(hwnd.0 as usize, pid_de(hwnd))) {
                 return;
             }
         }
@@ -110,7 +114,7 @@ pub fn aplicar_icono(hwnd: HWND) {
         ultimo = (ok1.0, ok2.0);
         // Éxito de la API: respondió (o devolvió el icono previo) sin error.
         if (ok1.0 != 0 || err1 == 0) && (ok2.0 != 0 || err2 == 0) {
-            APLICADOS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(hwnd.0 as usize);
+            APLICADOS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert((hwnd.0 as usize, pid_de(hwnd)));
             crate::registro::registrar(&format!("icono verde aplicado (WM_SETICON) a {:p} big={} err={err1} small={} err={err2}", hwnd.0, ok1.0, ok2.0));
             return;
         }
@@ -144,6 +148,14 @@ pub fn aplicar_a_todas() {
     for h in hwnds {
         aplicar_icono(h);
     }
+}
+
+fn pid_de(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
 }
 
 pub fn clase_de(hwnd: HWND) -> String {
@@ -236,6 +248,15 @@ pub fn libro_actual() -> Option<std::path::PathBuf> {
     crate::guardia::libro_de_ventana(hwnd_actual()?)
 }
 
+/// ¿El aviso es «otra ventana pasó al frente»? EVENT_SYSTEM_FOREGROUND llega
+/// siempre con OBJID_WINDOW (0). Antes se comparaba con -4, que es
+/// OBJID_CLIENT: ningún aviso pasaba y los atajos dependían del temporizador
+/// de un minuto.
+fn es_cambio_de_foco(evento: u32, id_objeto: i32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{EVENT_SYSTEM_FOREGROUND, OBJID_WINDOW};
+    evento == EVENT_SYSTEM_FOREGROUND && id_objeto == OBJID_WINDOW.0
+}
+
 unsafe extern "system" fn proc_foreground(
     _hook: HWINEVENTHOOK,
     evento: u32,
@@ -245,8 +266,7 @@ unsafe extern "system" fn proc_foreground(
     _pid: u32,
     _hilo: u32,
 ) {
-    // EVENT_SYSTEM_FOREGROUND = 3; OBJID_WINDOW = -4.
-    if evento == 3 && id_objeto == -4 && !hwnd.is_invalid() {
+    if es_cambio_de_foco(evento, id_objeto) && !hwnd.is_invalid() {
         let sumatra = es_sumatra(hwnd);
         if sumatra {
             recordar(hwnd);
@@ -280,5 +300,17 @@ pub fn instalar() -> HWINEVENTHOOK {
             0,
             2,
         )
+    }
+}
+
+#[cfg(test)]
+mod pruebas_foco {
+    use super::es_cambio_de_foco;
+
+    #[test]
+    fn el_aviso_de_ventana_al_frente_se_atiende() {
+        assert!(es_cambio_de_foco(3, 0));
+        assert!(!es_cambio_de_foco(3, -4)); // OBJID_CLIENT
+        assert!(!es_cambio_de_foco(8, 0));
     }
 }

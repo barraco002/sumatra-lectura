@@ -23,7 +23,7 @@ const USO: &str = "Sumatra Libra (sumatra-libra.exe)\n\
                      elige un capítulo y lo copia (selector); con el número
                      1-based copia ese capítulo sin ventana\n\
   copiar-indice      copia solo los títulos del índice\n\
-  tema default|papel|noche|ciclar [--scrollbars=overlay] [--seleccion]\n\
+  tema default|papel|noche|alternar|ciclar [--scrollbars=overlay] [--seleccion]\n\
                      default = tu perfil capturado tal cual; papel (Light Warm)\n\
                      y noche (Dark) son opcionales; Ctrl+Alt+D cicla en caliente\n\
   tema guardar-default  recaptura tu perfil actual como default (manual)\n\
@@ -230,6 +230,18 @@ fn texto_capitulo_n(ruta: &Path, n: usize) -> Result<String, String> {
         .map_err(|e| format!("No se pudo leer el capítulo {n} de «{}»:\n{e}", ruta.display()))
 }
 
+/// `-page N` tras el libro (lo usa «Lecturas recientes» con lo leído en
+/// calibre): se pasa a Sumatra solo si N es un número de página válido.
+fn pagina_pedida(args: &[String]) -> Vec<std::ffi::OsString> {
+    let n = args
+        .iter()
+        .position(|a| a == "-page")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&n| n >= 1);
+    n.map(|n| vec!["-page".into(), n.to_string().into()]).unwrap_or_default()
+}
+
 fn cmd_lanzar(args: &[String]) -> u8 {
     // AppUserModelID dedicado: el proceso y, sobre todo, los accesos directos.
     let app_id = anchos(instalador::APP_USER_MODEL_ID);
@@ -240,7 +252,6 @@ fn cmd_lanzar(args: &[String]) -> u8 {
         }
         SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());
     }
-    win32_hooks::asegurar_daemon();
     // Prefiere el clon SumatraLibra.exe (icono verde embebido, mismo perfil);
     // sin clon, el instalado de Program Files (el daemon lo pinta con WM_SETICON).
     let Some(exe) = entorno::sumatra_para_leer() else {
@@ -258,6 +269,7 @@ fn cmd_lanzar(args: &[String]) -> u8 {
         Some(archivo) => match guardia::revisar(&archivo) {
             guardia::Decision::Abrir(elegido) => {
                 pesado::anotar_lanzado(&elegido);
+                argumentos.extend(pagina_pedida(args));
                 argumentos.push(elegido.into_os_string());
             }
             guardia::Decision::Nada => return 0,
@@ -269,6 +281,9 @@ fn cmd_lanzar(args: &[String]) -> u8 {
             }
         }
     }
+    // Después de la guardia: si el aviso de libro pesado espera respuesta, el
+    // daemon se cansaría de no ver ninguna ventana y saldría antes de tiempo.
+    win32_hooks::asegurar_daemon();
     match entorno::lanzar_suelto(&exe, &argumentos) {
         Ok(_) => 0,
         Err(e) => {
@@ -428,7 +443,7 @@ fn cmd_tema(args: &[String]) -> u8 {
         } else if pedido.is_none() && !a.starts_with('-') {
             pedido = Some(a);
         } else {
-            println!("Argumento no reconocido: «{a}» (uso: tema [default|papel|noche|ciclar] [--scrollbars=overlay] [--seleccion])");
+            println!("Argumento no reconocido: «{a}» (uso: tema [default|papel|noche|alternar|ciclar] [--scrollbars=overlay] [--seleccion])");
             return 2;
         }
         i += 1;
@@ -449,9 +464,10 @@ fn cmd_tema(args: &[String]) -> u8 {
         Some("default") => temas::aplicar_en(&ruta, temas::TemaKind::Default, &opts),
         Some("papel") => temas::aplicar_en(&ruta, temas::TemaKind::Papel, &opts),
         Some("noche") => temas::aplicar_en(&ruta, temas::TemaKind::Noche, &opts),
+        Some("alternar") => temas::alternar_en(&ruta, &opts),
         Some("ciclar") | None => temas::ciclar_en(&ruta, &opts),
         Some(otro) => {
-            println!("Tema no reconocido: «{otro}» (default|papel|noche|ciclar|guardar-default)");
+            println!("Tema no reconocido: «{otro}» (default|papel|noche|alternar|ciclar|guardar-default)");
             return 2;
         }
     };
@@ -486,7 +502,6 @@ fn cmd_recientes() -> u8 {
         avisar("No encuentro SumatraPDF instalado.", "Sumatra Libra");
         return 1;
     };
-    win32_hooks::asegurar_daemon();
     let mut argumentos: Vec<std::ffi::OsString> = Vec::new();
     if exe.file_name().map(|n| n == "SumatraLibra.exe").unwrap_or(false) {
         argumentos.push("-appdata".into());
@@ -499,6 +514,9 @@ fn cmd_recientes() -> u8 {
         }
         guardia::Decision::Nada => return 0,
     }
+    // Después de la guardia: si el aviso de libro pesado espera respuesta, el
+    // daemon se cansaría de no ver ninguna ventana y saldría antes de tiempo.
+    win32_hooks::asegurar_daemon();
     match entorno::lanzar_suelto(&exe, &argumentos) {
         Ok(_) => 0,
         Err(e) => {
@@ -877,5 +895,15 @@ mod pruebas {
         assert_eq!(pedida.as_deref(), Some(ruta.to_string_lossy().as_ref()));
         assert_eq!(texto_capitulo_n(&PathBuf::from(pedida.unwrap()), n.unwrap()).unwrap(), "Dos\n\nTexto dos.");
         let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn la_pagina_solo_se_pasa_si_es_un_numero() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(pagina_pedida(&args(&["lanzar", "a.epub", "-page", "12"])), vec!["-page", "12"]);
+        assert!(pagina_pedida(&args(&["lanzar", "a.epub"])).is_empty());
+        assert!(pagina_pedida(&args(&["lanzar", "a.epub", "-page"])).is_empty());
+        assert!(pagina_pedida(&args(&["lanzar", "a.epub", "-page", "0"])).is_empty());
+        assert!(pagina_pedida(&args(&["lanzar", "a.epub", "-page", "x"])).is_empty());
     }
 }

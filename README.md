@@ -14,8 +14,8 @@ Los colores salen del color de acento de Windows con el sistema de color de Mate
 
 - Dos temas, *Material claro* y *Material oscuro*. El botón **Noche** de la barra (o **Shift+I**) cambia de uno a otro y recolorea también las páginas.
 - La página y el fondo son una sola superficie: no queda una hoja blanca flotando sobre gris.
-- Los EPUB se leen en Sitka Text. El botón **Letra** (**Ctrl+Shift+L**) abre la configuración de eBook de Sumatra para cambiar la fuente, el tamaño y el interlineado, de ese libro o de todos. El kit ya no pone CSS propio, porque Sumatra 3.7 desactiva la lista de fuentes mientras haya CSS personalizado.
-- Botón **Página** (**Ctrl+Shift+P**): un panel con vista previa para elegir el formato de la hoja (A4, A5, Carta, Libro, Bolsillo…), su ancho, su alto y los márgenes, de ese libro o de todos. Cada cambio se ve al momento y Sumatra conserva la página en la que ibas (`pagina.py`, con el Python de calibre).
+- Los EPUB se leen en Sitka Text. El botón **Letra** (**Ctrl+Shift+L**) abre un panel con un párrafo del libro que estás leyendo: el tamaño se elige en una escala de letras A (o con **Ctrl +** y **Ctrl −**), cada fuente aparece escrita en su propia letra, y el interlineado va de «Del libro» a 1,8. Vale para ese libro o para todos.
+- Botón **Página** (**Ctrl+Shift+P**): la otra pestaña del mismo panel, con vista previa, para elegir el formato de la hoja (A4, A5, Carta, Libro, Bolsillo…), su ancho, su alto y los márgenes, de ese libro o de todos. Cada cambio se ve al momento y Sumatra conserva la página en la que ibas (`pagina.py`, con el Python de calibre).
 - Botón **Índice** (F12), historial con **Alt+H**, Lecturas recientes con **Alt+R**, y búsqueda de la palabra seleccionada en la RAE o en Wikipedia desde el menú contextual.
 - Deja **Lecturas recientes** en el menú Inicio de Windows, con su propio ícono.
 - Antes de cambiar nada guarda un respaldo de tu configuración; `--deshacer` lo restaura.
@@ -36,7 +36,7 @@ Los colores salen del color de acento de Windows con el sistema de color de Mate
 
 - Una copia del Sumatra instalado, dentro de la carpeta del kit, con el tema en su propia configuración. Tu SumatraPDF de siempre queda como está.
 - Tiene su acceso en el menú Inicio con un ícono propio, un libro abierto en el color del tema, para no confundirla con SumatraPDF. El de Lecturas recientes es su pareja: una lista con tapas y avance.
-- Empieza con el historial y las tapas del Sumatra instalado; desde ahí cada uno guarda lo suyo. Lecturas recientes y Alt+R abren los libros en Sumatra Lectura.
+- Empieza con el historial y las tapas del Sumatra instalado; desde ahí cada uno guarda lo suyo. Lecturas recientes y Alt+R abren los libros en Sumatra Lectura, salvo que uses Sumatra Libra: entonces se abren ahí, con su historial.
 - Cuando actualizas Sumatra, el acceso pone al día la copia la próxima vez que la abres.
 
 **Copiar capítulo al portapapeles** (`sumatra-libra.exe`)

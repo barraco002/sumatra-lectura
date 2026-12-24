@@ -130,11 +130,20 @@ pub fn rutas_sumatra(kit_dir: Option<&Path>) -> Vec<PathBuf> {
     rutas
 }
 
+/// Las rutas de Sumatra precedidas por las recién abiertas que aún no están en
+/// su historial (Sumatra lo guarda al cerrar el libro).
+fn con_lanzados(lanzados: Vec<PathBuf>, sumatra: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut rutas: Vec<PathBuf> =
+        lanzados.into_iter().filter(|l| !sumatra.iter().any(|s| crate::entorno::misma_ruta(l, s))).collect();
+    rutas.extend(sumatra);
+    rutas
+}
+
 /// La lista visible: primero lo de Sumatra, luego lo que solo tenga calibre.
 pub fn recientes(kit_dir: Option<&Path>) -> Vec<Reciente> {
     let mut salida: Vec<Reciente> = Vec::new();
     let mut vistas = std::collections::HashSet::new();
-    for ruta in rutas_sumatra(kit_dir) {
+    for ruta in con_lanzados(crate::pesado::lanzados(), rutas_sumatra(kit_dir)) {
         let clave = ruta.to_string_lossy().to_lowercase();
         if vistas.insert(clave) {
             let (titulo, autores) = titulo_desde_nombre(&ruta);
@@ -245,5 +254,12 @@ mod pruebas {
         // solo exige que no falle y devuelva rutas existentes.)
         let lista = recientes(None);
         assert!(lista.iter().all(|r| r.ruta.is_file()));
+    }
+
+    #[test]
+    fn el_libro_recien_abierto_va_primero_y_sin_repetir() {
+        let p = |s: &str| PathBuf::from(s);
+        let rutas = con_lanzados(vec![p(r"D:\Nuevo.epub"), p(r"d:\viejo.EPUB")], vec![p(r"D:\otro.epub"), p(r"D:\Viejo.epub")]);
+        assert_eq!(rutas, vec![p(r"D:\Nuevo.epub"), p(r"D:\otro.epub"), p(r"D:\Viejo.epub")]);
     }
 }

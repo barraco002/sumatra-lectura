@@ -172,10 +172,18 @@ def _bloque(t, nombre):
     return m
 
 
+def _valor_top(t, clave):
+    m = re.search(r'^' + re.escape(clave) + r' = (.*)$', t, re.M)
+    return m.group(1).strip() if m else ''
+
+
 def poner(t, clave, valor):
     patron = re.compile(r'^' + re.escape(clave) + r' = .*$', re.M)
     if patron.search(t):
         return patron.sub(lambda _: f'{clave} = {valor}', t, count=1)
+    marca = re.search(r'^# Settings below are not recognized', t, re.M)  # Sumatra ignora lo que va detrás
+    if marca:
+        return t[:marca.start()] + f'{clave} = {valor}\n' + t[marca.start():]
     return t.rstrip('\n') + f'\n{clave} = {valor}\n'
 
 
@@ -223,8 +231,9 @@ def tema(nombre, e):
         'DisabledTextColor': e['disabledOnSurface'], 'DarkerTextColor': e['onSurfaceVariant'],
         'HotBackgroundColor': e['hoverOnSurface'], 'EdgeColor': e['outlineVariant'], 'HotEdgeColor': e['outline'],
         'DisabledEdgeColor': e['outlineVariant'], 'ErrorBackgroundColor': e['errorContainer'],
-        'NotificationBackgroundColor': e['inverseSurface'], 'NotificationHighlightColor': e['inversePrimary'],
-        'NotificationHighlightTextColor': e['inverseOnSurface'],
+        # Sumatra escribe los avisos con TextColor y LinkColor, sin color propio: el fondo tiene que contrastar con ellos.
+        'NotificationBackgroundColor': e['surfaceContainerHighest'], 'NotificationHighlightColor': e['tertiaryContainer'],
+        'NotificationHighlightTextColor': e['onTertiaryContainer'],
     }
 
 
@@ -238,6 +247,10 @@ def quitar_en(t, bloque, clave, si=lambda valor: True):
     patron = re.compile(r'^\t' + re.escape(clave) + r' = (.*)\n', re.M)
     cuerpo = patron.sub(lambda c: '' if si(c.group(1)) else c.group(0), m.group(1), count=1)
     return t[:m.start(1)] + cuerpo + t[m.end(1):]
+
+
+def _abrir_panel(pestana):
+    return rf'CmdExec "C:\Windows\System32\wscript.exe" "{os.path.join(AQUI, "pagina.vbs")}" {pestana}'
 
 
 def aplicar(t, tok, abrir_vbs, oscuro=False):
@@ -270,9 +283,11 @@ def aplicar(t, tok, abrir_vbs, oscuro=False):
         {'Cmd': 'CmdToggleBookmarks', 'Key': 'F12', 'Name': 'Mostrar u ocultar el índice', 'ToolbarText': 'Índice'},
         {'Cmd': 'CmdToggleLightDarkTheme', 'Key': 'Shift + I', 'Name': 'Cambiar entre claro y noche', 'ToolbarText': 'Noche'},
         {'Cmd': 'CmdCommandPalette #', 'Key': 'Alt + H', 'Name': 'Historial de documentos'},
-        {'Cmd': 'CmdChangeEbookSettings', 'Key': 'Ctrl + Shift + L', 'Name': 'Letra y tamaño del libro',
-         'ToolbarText': 'Letra'}]
-    t = fusionar_lista(t, 'Shortcuts', atajos, lambda e: e.get('Cmd') in {a['Cmd'] for a in atajos})
+        {'Cmd': _abrir_panel('letra'), 'Key': 'Ctrl + Shift + L', 'Name': 'Letra y tamaño del libro', 'ToolbarText': 'Letra'},
+        {'Cmd': _abrir_panel('pagina'), 'Key': 'Ctrl + Shift + P', 'Name': 'Ancho, alto y márgenes de la página',
+         'ToolbarText': 'Página'}]
+    t = fusionar_lista(t, 'Shortcuts', atajos, lambda e: e.get('Cmd') in {a['Cmd'] for a in atajos}
+                       or 'pagina.vbs' in e.get('Cmd', '').lower() or e.get('Cmd') == 'CmdChangeEbookSettings')
     t = fusionar_lista(t, 'ExternalViewers', [{'CommandLine': rf'C:\Windows\System32\wscript.exe "{abrir_vbs}"',
                                                'Name': '&Lecturas recientes', 'Filter': '*', 'Key': 'Alt + R'}],
                        lambda e: 'abrir.vbs' in e.get('CommandLine', '').lower()
@@ -294,6 +309,11 @@ def empezar_en_oscuro(t, forzar=False):
         return True
     if actual in ('Material claro', 'Material oscuro'):
         return actual == 'Material oscuro'
+    # Con otro tema puesto, lo dice el par claro/oscuro que recuerda Sumatra.
+    if actual and actual == _valor_top(t, 'LastDarkTheme'):
+        return True
+    if actual and actual == _valor_top(t, 'LastLightTheme'):
+        return False
     return windows_en_oscuro()
 
 

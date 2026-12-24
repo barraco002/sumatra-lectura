@@ -321,6 +321,16 @@ fn daemon_ocupado() -> bool {
     menu_ocupado() || TAREA_DESDE.load(Ordering::Relaxed) != 0
 }
 
+/// La bandeja se instala siempre en verde: aquí se corrige si está en pausa o
+/// si el gancho falló, para no anunciar un estado sano que no lo es.
+fn pintar_estado() {
+    if PAUSADO.load(Ordering::Relaxed) {
+        crate::bandeja::cambiar_paleta(crate::icono::Paleta::Atenuado);
+    } else if GANCHO_EN_ERROR.load(Ordering::Relaxed) {
+        crate::bandeja::cambiar_paleta(crate::icono::Paleta::Error);
+    }
+}
+
 fn pid_de_ventana(hwnd: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe {
@@ -771,9 +781,7 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         WM_TIMER if wparam.0 == TIMER_GANCHO => {
             if !crate::bandeja::instalada() && crate::bandeja::instalar(hwnd).is_ok() {
                 crate::registro::registrar("bandeja: icono repuesto (mantenimiento)");
-                if PAUSADO.load(Ordering::Relaxed) {
-                    crate::bandeja::cambiar_paleta(crate::icono::Paleta::Atenuado);
-                }
+                pintar_estado();
             }
             // Solo intenta recuperar el gancho si previamente falló; sin rotarlo cada minuto.
             if !PAUSADO.load(Ordering::Relaxed) && GANCHO_EN_ERROR.load(Ordering::Relaxed) {
@@ -843,9 +851,7 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             // Explorer se reinició: la bandeja perdió nuestro icono.
             crate::bandeja::quitar();
             let _ = crate::bandeja::instalar(hwnd);
-            if PAUSADO.load(Ordering::Relaxed) {
-                crate::bandeja::cambiar_paleta(crate::icono::Paleta::Atenuado);
-            }
+            pintar_estado();
             crate::registro::registrar("bandeja: icono repuesto tras reiniciarse Explorer");
             LRESULT(0)
         }
@@ -1009,6 +1015,7 @@ fn manejar_comando_bandeja(hwnd: HWND, comando: crate::bandeja::ComandoBandeja) 
                 avisar_ok("Gancho del índice reinstalado".to_string());
             } else {
                 GANCHO_EN_ERROR.store(true, Ordering::Relaxed);
+                pintar_estado();
                 avisar_error("No pude reinstalar el gancho del índice".to_string());
             }
         }
@@ -1660,6 +1667,7 @@ pub fn daemon_con_modo(residente: bool) -> i32 {
         crate::registro::registrar("daemon: no pude vigilar el clic derecho en el índice");
     }
     let _ = crate::bandeja::instalar(hwnd);
+    pintar_estado();
 
     crate::registro::registrar(&format!(
         "daemon en marcha (pid {}, modo {}), gancho: {gancho_ok}",

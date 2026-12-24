@@ -153,7 +153,8 @@ def tema_aplica_lo_esencial_y_respeta_lo_demas():
     comprobar('\t\tFilePath = C:\\libros\\uno.epub\n\t\tPageNo = bm:2:3:4' in t, 'el historial no se toca')
     comprobar('ToolbarText = Noche' in t and 'CmdToggleLightDarkTheme' in t)
     comprobar('wscript.exe "C:\\kit\\lecturas\\abrir.vbs"' in t)
-    comprobar('CmdChangeEbookSettings' in t and 'ToolbarText = Letra' in t, 'falta el botón Letra')
+    comprobar('CmdChangeEbookSettings' not in t and 'pagina.vbs" letra\n' in t and 'pagina.vbs" pagina\n' in t,
+              'los botones Letra y Página abren el panel del kit')
     comprobar('CustomCSS = body { color: red }' in t, 'el CSS propio del usuario se queda')
     # El CSS de versiones anteriores del kit se quita: con él Sumatra apaga la lista «Fuente».
     viejo = tema_sumatra.poner_en(_ajustes(), 'EBookUI', 'CustomCSS',
@@ -290,6 +291,7 @@ def pagina_para_todos_para_un_libro_y_deshacer():
               'sin ajustes: A4 con márgenes de 2,54 cm')
     comprobar(pagina.archivo_del_titulo('Libro.epub - [Un título] - SumatraPDF') == 'Libro.epub')
     comprobar(pagina.archivo_del_titulo('Libro.epub - SumatraPDF') == 'Libro.epub')
+    comprobar(pagina.archivo_del_titulo('Historia - [Tomo 1].epub - [Título] - SumatraPDF') == 'Historia - [Tomo 1].epub')
     comprobar(pagina.archivo_del_titulo('SumatraPDF') is None, 'la pestaña de inicio no tiene libro')
     # Para todos: el bloque general; el historial no se toca.
     una = pagina.escribir_pagina(t, pagina.pt(11), pagina.pt(17.8), pagina.pt(1.5), 'uno.epub')
@@ -313,6 +315,107 @@ def pagina_para_todos_para_un_libro_y_deshacer():
         comprobar(False, 'un libro que no está en el historial tiene que avisar')
     except KeyError:
         pass
+
+
+@prueba
+def letra_solo_cambia_lo_tocado_y_hereda_bien():
+    import pagina
+    t = _ajustes('C:\\libros\\uno.epub', 'C:\\libros\\dos.epub')
+    t = pagina.escribir_valores(t, {'tamano': 12, 'fuente': 'Georgia', 'margen': 80}, 'uno.epub')
+    uno = pagina.escribir_valores(t, {'tamano': 15.0}, 'uno.epub', solo_libro=True)
+    v = pagina.leer_letra(uno, 'uno.epub')
+    comprobar((v['tamano'], v['fuente'], v['propio']) == (15, 'Georgia', True), v)
+    comprobar(pagina.valores_propios(uno, 'uno.epub') == {'tamano'}, pagina.valores_propios(uno, 'uno.epub'))
+    comprobar(pagina.leer_letra(uno, 'dos.epub')['tamano'] == 12, 'el otro libro sigue con el general')
+    # Margin = 0 en un libro es «sin margen», no «heredar»: al pasar a todos, la línea se quita.
+    con = pagina.escribir_valores(uno, {'margen': 30}, 'uno.epub', solo_libro=True)
+    todos = pagina.escribir_valores(con, {'margen': 50}, 'uno.epub')
+    comprobar('\t\t\tMargin' not in todos, todos)
+    comprobar(pagina.leer_pagina(todos, 'uno.epub')['margen'] == 50)
+    comprobar(pagina.leer_letra(todos, 'uno.epub')['tamano'] == 15, 'cambiar el margen no toca el tamaño propio')
+    # Margin con varios valores no se confunde con «sin margen».
+    comprobar(pagina.leer_pagina(todos.replace('\tMargin = 50\n', '\tMargin = 10 72\n'), None)['margen'] == 72)
+
+
+@prueba
+def letra_quita_el_css_del_dialogo_y_respeta_el_del_usuario():
+    import pagina
+    t = _ajustes('C:\\libros\\uno.epub')
+    css = pagina.CSS_DEL_DIALOGO + ' font { font-family: "Palatino Linotype" !important; }$n@page { margin: 80pt !important; }$n'
+    con = pagina.escribir_valores(t, {'tamano': 15}, 'uno.epub', solo_libro=True).replace(
+        '\t\t\tFontSize = 15\n', '\t\t\tFontSize = 15\n\t\t\tCustomCSS = ' + css + '\n')
+    comprobar(pagina.leer_letra(con, 'uno.epub')['fuente'] == 'Palatino Linotype')
+    comprobar(pagina.leer_pagina(con, 'uno.epub')['margen'] == 80)
+    nuevo = pagina.escribir_valores(con, {'fuente': 'Georgia'}, 'uno.epub', solo_libro=True)
+    comprobar(css not in nuevo and pagina.leer_letra(nuevo, 'uno.epub')['fuente'] == 'Georgia', nuevo)
+    comprobar(pagina.leer_pagina(nuevo, 'uno.epub')['margen'] == 80, 'el margen que fijaba el CSS se conserva')
+    suyo = con.replace(css, 'p { color: red }')
+    comprobar(pagina.leer_letra(suyo, 'uno.epub')['css_propio'])
+    comprobar('p { color: red }' in pagina.escribir_valores(suyo, {'tamano': 18}, 'uno.epub', solo_libro=True))
+
+
+@prueba
+def letra_panel_escala_pasos_y_deshacer():
+    import pagina
+    ruta = os.path.join(TMP, 'letra-ajustes.txt')
+    tema_sumatra.escribir(ruta, pagina.escribir_valores(_ajustes('C:\\libros\\uno.epub'), {'tamano': 12}))
+    original = tema_sumatra.leer(ruta)
+    os.environ['PAGINA_LIBRO'] = 'uno.epub'
+    try:
+        panel = pagina.construir(0, ruta, 'letra')
+    finally:
+        os.environ.pop('PAGINA_LIBRO')
+    comprobar(panel.escala.checkedId() == 12 and panel.hojas.currentIndex() == 0)
+    panel.escala.button(18).click()
+    panel.reloj.stop()
+    panel.aplicar()
+    comprobar(pagina.leer_letra(tema_sumatra.leer(ruta), 'uno.epub')['tamano'] == 18)
+    panel.paso(1)
+    comprobar(panel.tamano == 19 and panel.escala.checkedButton() is None, 'un tamaño fuera de la escala no marca otra A')
+    panel.solo.setChecked(True)
+    panel.tramos.button(4).click()
+    panel.reloj.stop()
+    panel.aplicar()
+    v = pagina.leer_letra(tema_sumatra.leer(ruta), 'uno.epub')
+    comprobar((v['tamano'], v['interlineado'], v['propio']) == (19, 1.6, True), v)
+    panel.volver()
+    comprobar(tema_sumatra.leer(ruta) == original, 'deshacer deja la configuración como estaba')
+    comprobar(panel.escala.checkedId() == 12)
+    panel.hide()
+
+
+@prueba
+def lecturas_usa_sumatra_libra_si_esta():
+    import entorno
+    kit = os.path.join(TMP, 'kit-libra')
+    os.makedirs(os.path.join(kit, 'sumatra'))
+    for nombre in ('SumatraLibra.exe', os.path.join('sumatra', 'SumatraPDF.exe'), os.path.join('sumatra', 'SumatraPDF-settings.txt')):
+        open(os.path.join(kit, nombre), 'wb').close()
+    libra, aparte = os.path.join(kit, 'SumatraLibra.exe'), os.path.join(kit, 'sumatra', 'SumatraPDF.exe')
+    antes, entorno.APARTE = entorno.APARTE, os.path.join(kit, 'sumatra')
+    forzado = os.environ.pop('SUMATRA_AJUSTES')
+    try:
+        comprobar(entorno.sumatra_exe() == aparte, 'sin su lanzador, Sumatra Libra no está completa')
+        lanzador = os.path.join(kit, 'sumatra-libra.exe')
+        open(lanzador, 'wb').close()
+        comprobar(entorno.sumatra_exe() == libra, entorno.sumatra_exe())
+        comprobar(entorno.sumatra_ajustes(libra) == os.path.join(os.environ['LOCALAPPDATA'], 'SumatraPDF', 'SumatraPDF-settings.txt'),
+                  'el historial es el del perfil que usa Sumatra Libra')
+        comprobar(entorno.orden_de_abrir(libra, 'a b.epub', 7) == [lanzador, 'lanzar', 'a b.epub', '-page', '7'])
+        comprobar(entorno.orden_de_abrir(aparte, 'a b.epub') == [aparte, '-reuse-instance', 'a b.epub'])
+    finally:
+        entorno.APARTE = antes
+        os.environ['SUMATRA_AJUSTES'] = forzado
+
+
+@prueba
+def avisos_de_sumatra_legibles():
+    tok = tk.generar('#0078d7')
+    for e in (tok['claro'], tok['oscuro']):
+        t = tema_sumatra.tema('x', e)
+        for color in ('TextColor', 'LinkColor'):  # Sumatra no deja elegir otro color para el texto del aviso
+            r = tk.contraste(t[color], t['NotificationBackgroundColor'])
+            comprobar(r >= 4.5, f'{color} sobre el aviso: {r:.2f}')
 
 
 @prueba
@@ -758,6 +861,27 @@ def estructura_de_un_epub():
     pesos, por_byte = indice.estructura_epub(ruta)
     comprobar(len(pesos) == 3 and pesos[1] > pesos[2] > pesos[0], pesos)
     comprobar(0.5 < por_byte <= 1.0, por_byte)
+
+
+@prueba
+def epub_con_href_codificado():
+    ruta = os.path.join(TMP, 'codificado.epub')
+    with zipfile.ZipFile(ruta, 'w') as z:
+        z.writestr('OEBPS/Text/Capítulo 1.xhtml', 'x')
+        z.writestr('OEBPS/a%20b.xhtml', 'x')
+        z.writestr('portada.jpg', 'x')
+        comprobar(indice._en_zip(z, 'OEBPS', 'Text/Cap%C3%ADtulo%201.xhtml') == 'OEBPS/Text/Capítulo 1.xhtml')
+        comprobar(indice._en_zip(z, 'OEBPS', 'a%20b.xhtml') == 'OEBPS/a%20b.xhtml', 'si existe tal cual, manda')
+        comprobar(indice._en_zip(z, 'OEBPS', '../portada.jpg') == 'portada.jpg')
+
+
+@prueba
+def ajustes_antes_de_la_marca_y_esquema_propio():
+    t = 'Theme = Mi noche\nLastDarkTheme = Mi noche\nLastLightTheme = Mi día\n\n# Settings below are not recognized by the current version\nVieja = 1\n'
+    n = tema_sumatra.poner(t, 'NoHomeTab', 'false')
+    comprobar(n.index('NoHomeTab') < n.index('# Settings below'), n)
+    comprobar(tema_sumatra.empezar_en_oscuro(t) is True)
+    comprobar(tema_sumatra.empezar_en_oscuro(t.replace('Theme = Mi noche', 'Theme = Mi día', 1)) is False)
 
 
 @prueba
