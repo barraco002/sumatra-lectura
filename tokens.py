@@ -159,6 +159,9 @@ PARES = [
     ('onPrimary', 'primary', 4.5), ('onPrimaryContainer', 'primaryContainer', 4.5),
     ('onSecondaryContainer', 'secondaryContainer', 4.5), ('inverseOnSurface', 'inverseSurface', 4.5),
     ('inversePrimary', 'inverseSurface', 4.5), ('onErrorContainer', 'errorContainer', 4.5),
+    # Avisos de Sumatra: texto y enlaces del tema sobre su fondo
+    ('onSurface', 'surfaceContainerHighest', 4.5), ('primary', 'surfaceContainerHighest', 4.5),
+    ('onTertiaryContainer', 'tertiaryContainer', 4.5),
     ('outline', 'surface', 3.0), ('outline', 'surfaceContainerLow', 3.0), ('primary', 'secondaryContainer', 3.0),
     ('onSurface', 'hoverOnSurface', 4.5), ('onSurfaceVariant', 'hoverOnSurface', 4.5),
 ]

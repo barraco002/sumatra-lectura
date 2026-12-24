@@ -14,8 +14,8 @@ The colors come from your Windows accent color through the Material 3 color syst
 
 - Two themes, *Material claro* (light) and *Material oscuro* (dark). The **Noche** toolbar button (or **Shift+I**) switches between them and recolors the pages too.
 - Page and background are one surface, so there's no white sheet floating on gray.
-- EPUBs render in Sitka Text. The **Letra** button (**Ctrl+Shift+L**) opens Sumatra's eBook settings to change font, size and line spacing for that book or for all of them. The kit no longer sets custom CSS, because Sumatra 3.7 disables the font list while custom CSS is set.
-- A **Página** (page) button (**Ctrl+Shift+P**): a panel with a preview to pick the page format (A4, A5, Letter, book, pocket…), its width, height and margins, for that book or for all of them. Each change shows at once and Sumatra keeps your reading position (`pagina.py`, run with calibre's Python).
+- EPUBs render in Sitka Text. The **Letra** (type) button (**Ctrl+Shift+L**) opens a panel showing a paragraph from the book you're reading: pick the size on a scale of letter As (or with **Ctrl +** and **Ctrl −**), choose from fonts drawn in their own typeface, and set line spacing from the book's own up to 1.8. It applies to that book or to all of them.
+- A **Página** (page) button (**Ctrl+Shift+P**): the other tab of the same panel, with a preview, to pick the page format (A4, A5, Letter, book, pocket…), its width, height and margins, for that book or for all of them. Each change shows at once and Sumatra keeps your reading position (`pagina.py`, run with calibre's Python).
 - An **Índice** (contents) toolbar button (F12), history on **Alt+H**, Recent reads on **Alt+R**, and look-ups of the selected word in the RAE dictionary or Wikipedia from the context menu.
 - Adds **Lecturas recientes** to the Windows Start menu, with its own icon.
 - It backs up your settings before changing anything; `--deshacer` restores the backup.
@@ -36,8 +36,15 @@ The colors come from your Windows accent color through the Material 3 color syst
 
 - A copy of your installed Sumatra, inside the kit's folder, with the theme in its own settings. Your usual SumatraPDF stays as it is.
 - It has its own Start menu entry with its own icon, an open book in the theme color, so it can't be mistaken for SumatraPDF. The Recent reads icon is its companion: a list of covers with progress bars.
-- It starts with the installed Sumatra's history and Home covers; from then on each keeps its own. Recent reads and Alt+R open books in Sumatra Lectura.
+- It starts with the installed Sumatra's history and Home covers; from then on each keeps its own. Recent reads and Alt+R open books in Sumatra Lectura, unless you use Sumatra Libra: then they open there, with its history.
 - When you update Sumatra, the Start menu entry brings the copy up to date the next time you open it.
+
+**Books too big for Sumatra** (`sumatra-libra.exe`)
+
+- Sumatra lays out a whole EPUB (or FB2, MOBI/AZW3) in memory before you can read it, so one with hundreds of MB of text leaves it "Not responding" and can run out of memory. No Sumatra setting avoids this.
+- Before a book opens (Open with → Sumatra Libra, its shortcuts, Recent reads), its text is measured in milliseconds. If it's too big, a dialog offers a PDF of the same book from its folder (one with "indice" in the name first), the calibre viewer, or opening it anyway, with an option to stop asking for that book.
+- If Sumatra hangs anyway (say, you opened the book from its own Home tab), after 20 seconds the background process offers to close it and open the alternative. The dialog counts the seconds and closes by itself if Sumatra responds again.
+- `sumatra-libra.exe peso <book>` tells how much text a book has and whether Sumatra can take it; `verificar` lists the heavy books in your history.
 
 Screenshots of every state are in the [Spanish README](README.md#qué-trae) and in [`docs/capturas`](docs/capturas).
 
@@ -131,7 +138,7 @@ calibre-debug -e pruebas\pruebas.py
 calibre-debug -e pruebas\demo.py
 ```
 
-`pruebas.py` runs 18 tests in a temporary folder without touching your settings. calibre runs Python with `-OO`, which strips `assert` statements, so the tests check with `comprobar()`. `demo.py` regenerates the window screenshots using public-domain books.
+`pruebas.py` runs 31 tests in a temporary folder without touching your settings. calibre runs Python with `-OO`, which strips `assert` statements, so the tests check with `comprobar()`. `demo.py` regenerates the window screenshots using public-domain books. The chapter-copier tests (EPUB, PDF, HTML, text, selector and page ranges) live in Rust: `cargo test` in the `rust\` folder runs 123 tests.
 
 ## Environment variables
 

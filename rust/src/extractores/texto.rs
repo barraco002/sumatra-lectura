@@ -125,7 +125,7 @@ pub fn texto_capitulo_texto(ruta: &Path, entradas: &[Entrada], i: usize, incluir
             None => cuerpo.push(linea.clone()),
         }
     }
-    Ok(con_titulo(&entradas[i].titulo, &cuerpo.join("\n").trim().to_string()))
+    Ok(con_titulo(&entradas[i].titulo, cuerpo.join("\n").trim()))
 }
 
 #[cfg(test)]

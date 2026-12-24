@@ -3,11 +3,14 @@
 
 pub mod arbol_sumatra;
 pub mod bandeja;
+pub mod dialogo;
 pub mod entorno;
 pub mod extractores;
+pub mod guardia;
 pub mod icono;
 pub mod instalador;
 pub mod limpieza;
+pub mod pesado;
 pub mod portapapeles;
 pub mod programa;
 pub mod recientes;

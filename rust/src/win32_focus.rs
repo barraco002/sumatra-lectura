@@ -16,11 +16,24 @@ use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
 static ULTIMO_SUMATRA: AtomicUsize = AtomicUsize::new(0);
+static NOTIFICAR_FOCO_HWND: AtomicUsize = AtomicUsize::new(0);
+static NOTIFICAR_FOCO_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Registra una ventana y mensaje para enterarse de cambios de primer plano
+/// (`wparam = 1` si Sumatra ganó el foco, `0` si pasó a otra ventana).
+pub fn registrar_notificacion_foco(hwnd: HWND, msg: u32) {
+    NOTIFICAR_FOCO_MSG.store(msg, Ordering::Relaxed);
+    NOTIFICAR_FOCO_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
+}
+
+pub fn quitar_notificacion_foco() {
+    NOTIFICAR_FOCO_HWND.store(0, Ordering::Relaxed);
+}
 
 /// (HWNDs como usize de HICON grande 32, HICON pequeño 16) creados una sola
 /// vez y mantenidos vivos durante toda la vida del daemon.
 static ICONOS_VERDES: OnceLock<Option<(usize, usize)>> = OnceLock::new();
-static APLICADOS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static APLICADOS: Mutex<Option<HashSet<(usize, u32)>>> = Mutex::new(None);
 /// HWNDs con un intento de icono en marcha (en su propio hilo).
 static EN_CURSO: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 
@@ -33,7 +46,7 @@ fn iconos_verdes() -> Option<(HICON, HICON)> {
             use windows::Win32::UI::WindowsAndMessaging::{IMAGE_ICON, LoadImageW};
             let modulo = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok()?;
             let inst = windows::Win32::Foundation::HINSTANCE(modulo.0);
-            let nombre = windows::core::PCWSTR(1usize as *const u16);
+            let nombre = windows::core::PCWSTR(std::ptr::without_provenance::<u16>(1));
             let grande = unsafe { LoadImageW(Some(inst), nombre, IMAGE_ICON, 32, 32, Default::default()) }.ok()?;
             let pequeno = unsafe { LoadImageW(Some(inst), nombre, IMAGE_ICON, 16, 16, Default::default()) }.ok()?;
             Some((grande.0 as usize, pequeno.0 as usize))
@@ -68,8 +81,12 @@ pub fn aplicar_icono(hwnd: HWND) {
         if let Some(s) = set.as_mut() {
             // Las ventanas cerradas salen del conjunto: Windows reutiliza los
             // HWND y una ventana nueva con un número viejo se quedaba sin verde.
-            s.retain(|&h| es_sumatra(crate::arbol_sumatra::hw(h)));
-            if s.contains(&(hwnd.0 as usize)) {
+            // El pid distingue la ventana de otro Sumatra con el mismo número.
+            s.retain(|&(h, pid)| {
+                let h = crate::arbol_sumatra::hw(h);
+                es_sumatra(h) && pid_de(h) == pid
+            });
+            if s.contains(&(hwnd.0 as usize, pid_de(hwnd))) {
                 return;
             }
         }
@@ -97,7 +114,7 @@ pub fn aplicar_icono(hwnd: HWND) {
         ultimo = (ok1.0, ok2.0);
         // Éxito de la API: respondió (o devolvió el icono previo) sin error.
         if (ok1.0 != 0 || err1 == 0) && (ok2.0 != 0 || err2 == 0) {
-            APLICADOS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(hwnd.0 as usize);
+            APLICADOS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert((hwnd.0 as usize, pid_de(hwnd)));
             crate::registro::registrar(&format!("icono verde aplicado (WM_SETICON) a {:p} big={} err={err1} small={} err={err2}", hwnd.0, ok1.0, ok2.0));
             return;
         }
@@ -126,11 +143,19 @@ pub fn aplicar_a_todas() {
         es_sumatra(hwnd)
     }
     unsafe {
-        EnumWindows(Some(cb), LPARAM(&mut hwnds as *mut _ as isize));
+        let _ = EnumWindows(Some(cb), LPARAM(&mut hwnds as *mut _ as isize));
     }
     for h in hwnds {
         aplicar_icono(h);
     }
+}
+
+fn pid_de(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
 }
 
 pub fn clase_de(hwnd: HWND) -> String {
@@ -220,8 +245,16 @@ pub fn titulo_actual() -> Option<String> {
 
 /// La ruta del libro abierto en la ventana de Sumatra relevante ahora.
 pub fn libro_actual() -> Option<std::path::PathBuf> {
-    let titulo = titulo_actual()?;
-    crate::entorno::libro_abierto(Some(&titulo), None)
+    crate::guardia::libro_de_ventana(hwnd_actual()?)
+}
+
+/// ¿El aviso es «otra ventana pasó al frente»? EVENT_SYSTEM_FOREGROUND llega
+/// siempre con OBJID_WINDOW (0). Antes se comparaba con -4, que es
+/// OBJID_CLIENT: ningún aviso pasaba y los atajos dependían del temporizador
+/// de un minuto.
+fn es_cambio_de_foco(evento: u32, id_objeto: i32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{EVENT_SYSTEM_FOREGROUND, OBJID_WINDOW};
+    evento == EVENT_SYSTEM_FOREGROUND && id_objeto == OBJID_WINDOW.0
 }
 
 unsafe extern "system" fn proc_foreground(
@@ -233,9 +266,23 @@ unsafe extern "system" fn proc_foreground(
     _pid: u32,
     _hilo: u32,
 ) {
-    // EVENT_SYSTEM_FOREGROUND = 3; OBJID_WINDOW = -4.
-    if evento == 3 && id_objeto == -4 && !hwnd.is_invalid() {
-        recordar(hwnd);
+    if es_cambio_de_foco(evento, id_objeto) && !hwnd.is_invalid() {
+        let sumatra = es_sumatra(hwnd);
+        if sumatra {
+            recordar(hwnd);
+        }
+        let destino = NOTIFICAR_FOCO_HWND.load(Ordering::Relaxed);
+        let msg = NOTIFICAR_FOCO_MSG.load(Ordering::Relaxed);
+        if destino != 0 && msg != 0 {
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(crate::arbol_sumatra::hw(destino)),
+                    msg,
+                    WPARAM(usize::from(sumatra)),
+                    LPARAM(hwnd.0 as isize),
+                )
+            };
+        }
     }
 }
 
@@ -253,5 +300,17 @@ pub fn instalar() -> HWINEVENTHOOK {
             0,
             2,
         )
+    }
+}
+
+#[cfg(test)]
+mod pruebas_foco {
+    use super::es_cambio_de_foco;
+
+    #[test]
+    fn el_aviso_de_ventana_al_frente_se_atiende() {
+        assert!(es_cambio_de_foco(3, 0));
+        assert!(!es_cambio_de_foco(3, -4)); // OBJID_CLIENT
+        assert!(!es_cambio_de_foco(8, 0));
     }
 }

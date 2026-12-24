@@ -14,8 +14,8 @@ Los colores salen del color de acento de Windows con el sistema de color de Mate
 
 - Dos temas, *Material claro* y *Material oscuro*. El botón **Noche** de la barra (o **Shift+I**) cambia de uno a otro y recolorea también las páginas.
 - La página y el fondo son una sola superficie: no queda una hoja blanca flotando sobre gris.
-- Los EPUB se leen en Sitka Text. El botón **Letra** (**Ctrl+Shift+L**) abre la configuración de eBook de Sumatra para cambiar la fuente, el tamaño y el interlineado, de ese libro o de todos. El kit ya no pone CSS propio, porque Sumatra 3.7 desactiva la lista de fuentes mientras haya CSS personalizado.
-- Botón **Página** (**Ctrl+Shift+P**): un panel con vista previa para elegir el formato de la hoja (A4, A5, Carta, Libro, Bolsillo…), su ancho, su alto y los márgenes, de ese libro o de todos. Cada cambio se ve al momento y Sumatra conserva la página en la que ibas (`pagina.py`, con el Python de calibre).
+- Los EPUB se leen en Sitka Text. El botón **Letra** (**Ctrl+Shift+L**) abre un panel con un párrafo del libro que estás leyendo: el tamaño se elige en una escala de letras A (o con **Ctrl +** y **Ctrl −**), cada fuente aparece escrita en su propia letra, y el interlineado va de «Del libro» a 1,8. Vale para ese libro o para todos.
+- Botón **Página** (**Ctrl+Shift+P**): la otra pestaña del mismo panel, con vista previa, para elegir el formato de la hoja (A4, A5, Carta, Libro, Bolsillo…), su ancho, su alto y los márgenes, de ese libro o de todos. Cada cambio se ve al momento y Sumatra conserva la página en la que ibas (`pagina.py`, con el Python de calibre).
 - Botón **Índice** (F12), historial con **Alt+H**, Lecturas recientes con **Alt+R**, y búsqueda de la palabra seleccionada en la RAE o en Wikipedia desde el menú contextual.
 - Deja **Lecturas recientes** en el menú Inicio de Windows, con su propio ícono.
 - Antes de cambiar nada guarda un respaldo de tu configuración; `--deshacer` lo restaura.
@@ -36,16 +36,25 @@ Los colores salen del color de acento de Windows con el sistema de color de Mate
 
 - Una copia del Sumatra instalado, dentro de la carpeta del kit, con el tema en su propia configuración. Tu SumatraPDF de siempre queda como está.
 - Tiene su acceso en el menú Inicio con un ícono propio, un libro abierto en el color del tema, para no confundirla con SumatraPDF. El de Lecturas recientes es su pareja: una lista con tapas y avance.
-- Empieza con el historial y las tapas del Sumatra instalado; desde ahí cada uno guarda lo suyo. Lecturas recientes y Alt+R abren los libros en Sumatra Lectura.
+- Empieza con el historial y las tapas del Sumatra instalado; desde ahí cada uno guarda lo suyo. Lecturas recientes y Alt+R abren los libros en Sumatra Lectura, salvo que uses Sumatra Libra: entonces se abren ahí, con su historial.
 - Cuando actualizas Sumatra, el acceso pone al día la copia la próxima vez que la abres.
 
-**Copiar capítulo al portapapeles** (`copiar_indice.py`)
+**Copiar capítulo al portapapeles** (`sumatra-libra.exe`)
 
-- Con un libro abierto en Sumatra (EPUB, PDF, Markdown, texto o HTML), **clic derecho sobre un capítulo en el índice** copia su texto entero al portapapeles, listo para pegar en Obsidian o Word. Con **Ctrl+Alt+C** se abre el índice en una ventanita para buscarlo por nombre (sin tildes vale).
+- Con un libro abierto en Sumatra (EPUB, PDF, Markdown, texto o HTML), **clic derecho sobre un capítulo en el índice** (menú del demonio) copia su texto entero al portapapeles, listo para pegar en Obsidian o Word. Con **Ctrl+Alt+C** se abre el índice en una ventanita para buscarlo por nombre (sin tildes vale).
 - Elige un capítulo con secciones y las incluye; elige una sección y para antes del capítulo siguiente. En PDF empieza en el título, no en el borde de la página.
 - Con **Ctrl+Alt+T** copias solo la lista de títulos.
+- Desde la consola: `sumatra-libra.exe copiar-capitulo [libro] [capitulo]` elige un capítulo y lo copia (con el número 1-based según el índice copia ese capítulo sin ventana); sin `libro` usa el libro abierto en Sumatra. `sumatra-libra.exe copiar-indice` copia solo los títulos del índice.
 - Detecta solo el libro que tienes en pantalla, aunque tengas varias ventanas de Sumatra abiertas, y funciona igual con la copia aparte y con el Sumatra instalado.
-- Un proceso en segundo plano arranca con Windows y escucha Ctrl+Alt+C; si algún día no responde, el acceso «Copiar capítulo» del escritorio lo abre a mano.
+- Un asistente (`sumatra-libra.exe daemon`) escucha Ctrl+Alt+C/T/D solo mientras Sumatra está al frente. Arranca al abrir un libro con Sumatra Libra y se cierra solo unos segundos después de cerrar la última ventana: sin libros abiertos no queda ningún proceso ni icono en la bandeja. Con `daemon --residente` se queda fijo hasta que pulses «Salir». Si algún día no responde, el acceso «Copiar capítulo» del escritorio lo abre a mano.
+- La ventanita de Ctrl+Alt+C muestra los niveles del índice con sangría, cuenta los resultados del filtro («12 de 1.935»), se puede agrandar y acepta doble clic.
+
+**Libros demasiado grandes para Sumatra** (`sumatra-libra.exe`)
+
+- Sumatra maqueta un EPUB (y un FB2 o MOBI/AZW3) entero en memoria antes de dejarte leer: uno de cientos de MB lo deja «No responde» y puede agotar la memoria. Ningún ajuste de Sumatra lo evita.
+- Antes de abrir un libro (Abrir con → Sumatra Libra, sus accesos, Lecturas recientes) se mide su texto en milisegundos. Si es demasiado grande, un aviso ofrece el PDF del mismo libro que haya en su carpeta (primero uno con «indice» en el nombre), el visor de calibre o abrirlo igual, con la opción de no volver a preguntar por ese libro.
+- Si Sumatra se cuelga igual (por ejemplo, abriste el libro desde su propio Inicio), a los 20 segundos el proceso en segundo plano ofrece cerrarlo y abrir la alternativa. El aviso cuenta los segundos y se cierra solo si Sumatra vuelve a responder.
+- `sumatra-libra.exe peso <libro>` dice cuánto texto tiene y si Sumatra lo aguantaría; `verificar` lista los libros pesados de tu historial.
 
 | Noche | Inicio |
 |---|---|
@@ -153,7 +162,7 @@ calibre-debug -e pruebas\pruebas.py
 calibre-debug -e pruebas\demo.py
 ```
 
-`pruebas.py` corre 20 pruebas en una carpeta temporal, sin tocar tu configuración. Las de PDF usan un Python del sistema con PyMuPDF (`pruebas/pdf_copiar_indice.py`), porque el de calibre no lo incluye; si no hay ninguno, la prueba falla avisando en vez de dar un falso «ok». calibre ejecuta Python con `-OO`, que elimina las sentencias `assert`, por eso las pruebas comprueban con `comprobar()`. `demo.py` regenera las capturas de la ventana con obras de dominio público.
+`pruebas.py` corre 31 pruebas en una carpeta temporal, sin tocar tu configuración. calibre ejecuta Python con `-OO`, que elimina las sentencias `assert`, por eso las pruebas comprueban con `comprobar()`. `demo.py` regenera las capturas de la ventana con obras de dominio público. Las pruebas del copiador de capítulos (EPUB, PDF, HTML, texto, selector y rangos de páginas) viven en Rust: `cargo test` en la carpeta `rust\` corre 123 pruebas.
 
 ## Variables de entorno
 
@@ -166,6 +175,8 @@ calibre-debug -e pruebas\demo.py
 | `CALIBRE_DEBUG` | ruta de `calibre-debug.exe`, para `abrir.vbs` |
 | `LECTURAS_DATOS` | carpeta donde guardar `lecturas.json` y las tapas |
 | `LECTURAS_ESQUEMA` | `claro` u `oscuro`, para forzar el esquema de la ventana |
+| `SUMATRA_LIBRA_EXE` | ruta de `sumatra-libra.exe`, si no está junto al kit (Lecturas recientes lo consulta antes de abrir) |
+| `CALIBRE_VIEWER` | ruta de `ebook-viewer.exe`, la alternativa para EPUB demasiado grandes |
 
 ## Privacidad
 

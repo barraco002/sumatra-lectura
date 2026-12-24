@@ -1,6 +1,7 @@
 ﻿//! Dónde están SumatraPDF (instalado = entorno diario; la copia del kit =
 //! sandbox de pruebas), su configuración y el libro abierto en pantalla.
-//! Paridad con `entorno.py` + `libro_abierto` de `copiar_indice.py`, sin rutas
+//! Paridad con `entorno.py` y con la detección del libro abierto que antes
+//! hacía el kit Python (hoy integrada en `guardia`/`win32_focus`), sin rutas
 //! personales quemadas: todo sale de variables de entorno, el registro o las
 //! carpetas estándar de Windows.
 
@@ -192,7 +193,7 @@ pub fn decode_text_like_python(datos: &[u8]) -> String {
     if datos.starts_with(&[0xFF, 0xFE]) || datos.starts_with(&[0xFE, 0xFF]) {
         let be = datos.starts_with(&[0xFE, 0xFF]);
         let u16s: Vec<u16> = datos
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
             .collect();
         return String::from_utf16_lossy(&u16s).trim_start_matches('\u{feff}').to_string();
@@ -244,25 +245,48 @@ pub fn rutas_en_ajustes(texto: &str) -> Vec<String> {
 /// El nombre de archivo tal como lo muestra Sumatra al principio del título
 /// de su ventana («nombre.ext - [Título] - SumatraPDF»).
 pub fn nombre_en_titulo(titulo: &str) -> Option<String> {
-    let mut nombre = titulo;
-    for corte in [" - [", " - SumatraPDF"] {
-        if let Some(i) = nombre.find(corte) {
-            if i > 0 {
-                nombre = &nombre[..i];
-                break;
-            }
-        }
-    }
+    let sin_programa = titulo.strip_suffix(" - SumatraPDF").unwrap_or(titulo);
+    // El propio nombre puede llevar « - [»: vale el corte que deja delante un
+    // archivo con extensión; si ninguno, el primero.
+    let cortes: Vec<&str> =
+        sin_programa.match_indices(" - [").filter(|(i, _)| *i > 0).map(|(i, _)| &sin_programa[..i]).collect();
+    let nombre = cortes
+        .iter()
+        .find(|n| {
+            let ext = Path::new(n.trim()).extension().and_then(|e| e.to_str()).unwrap_or("");
+            (2..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+        .or(cortes.first())
+        .copied()
+        .unwrap_or(sin_programa);
     let nombre = nombre.trim();
     if nombre.is_empty() { None } else { Some(nombre.to_string()) }
 }
 
-/// De qué archivo de `rutas` es el título de ventana dado (por el principio:
-/// el autor puede contener guiones y corchetes en el nombre).
-pub fn ruta_del_titulo(titulo: &str, rutas: &[PathBuf]) -> Option<PathBuf> {
+/// ¿Dos rutas nombran al mismo archivo en Windows (sin importar mayúsculas)?
+pub(crate) fn misma_ruta(a: &Path, b: &Path) -> bool {
+    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+
+/// Las rutas sin duplicados (la misma ruta repetida cuenta una sola vez).
+pub(crate) fn distintas(rutas: &[PathBuf]) -> Vec<PathBuf> {
+    let mut salida: Vec<PathBuf> = Vec::new();
+    for ruta in rutas {
+        if !salida.iter().any(|x| misma_ruta(x, ruta)) {
+            salida.push(ruta.clone());
+        }
+    }
+    salida
+}
+
+/// Todas las rutas distintas de `rutas` que coinciden con el título de
+/// ventana dado (por el principio: el autor puede contener guiones y
+/// corchetes en el nombre). No elige ninguna: si hay varias, la decisión
+/// necesita otra evidencia del proceso (línea de comandos o Restart Manager).
+pub fn coincidencias_del_titulo(titulo: &str, rutas: &[PathBuf]) -> Vec<PathBuf> {
     let nombre = nombre_en_titulo(titulo);
     let plano = titulo.to_lowercase();
-    let coincidencias: Vec<&PathBuf> = rutas
+    let coincidentes: Vec<PathBuf> = rutas
         .iter()
         .filter(|ruta| {
             ruta.file_name()
@@ -271,25 +295,41 @@ pub fn ruta_del_titulo(titulo: &str, rutas: &[PathBuf]) -> Option<PathBuf> {
                     nombre.as_ref().is_some_and(|n| n.to_lowercase() == base) || plano.starts_with(&format!("{base} - "))
                 })
         })
+        .cloned()
         .collect();
-    // El título solo trae el nombre del archivo: con dos libros del mismo
-    // nombre en carpetas distintas se toma el primero del historial de
-    // Sumatra, que es el abierto más recientemente, y se deja constancia.
-    if coincidencias.len() > 1 {
-        crate::registro::registrar(&format!(
-            "aviso: {} libros se llaman igual; uso el abierto más recientemente: {}",
-            coincidencias.len(),
-            coincidencias[0].display()
-        ));
+    distintas(&coincidentes)
+}
+
+/// De qué archivo de `rutas` es el título de ventana dado. Con una sola
+/// coincidencia, esa. Con varias distintas, ninguna: el título solo trae el
+/// nombre del archivo y elegir la primera del historial operaría sobre otro
+/// libro en silencio; queda el aviso en el log y decide el proceso.
+pub fn ruta_del_titulo(titulo: &str, rutas: &[PathBuf]) -> Option<PathBuf> {
+    let coincidencias = coincidencias_del_titulo(titulo, rutas);
+    match coincidencias.len() {
+        0 => None,
+        1 => {
+            marcar_homonimos(&coincidencias[0], 1);
+            Some(coincidencias[0].clone())
+        }
+        n => {
+            crate::registro::registrar(&format!(
+                "aviso: ambigüedad: {n} libros se llaman igual y el título no dice cuál está abierto; no elijo ninguno: {}",
+                coincidencias.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(" | ")
+            ));
+            None
+        }
     }
-    let elegido = coincidencias.first().map(|r| (*r).clone());
-    if let Some(r) = &elegido {
-        HOMONIMOS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(r.clone(), coincidencias.len());
-    }
-    elegido
+}
+
+/// Anota cuántos libros homónimos había cuando otra evidencia (la línea de
+/// comandos del proceso o Restart Manager) eligió `ruta` entre varios con el
+/// mismo nombre; alimenta la nota que ve el usuario al copiar.
+pub fn marcar_homonimos(ruta: &Path, cantidad: usize) {
+    HOMONIMOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ruta.to_path_buf(), cantidad);
 }
 
 /// Cuántos libros del historial se llamaban igual cuando se eligió cada ruta.
@@ -302,17 +342,17 @@ static HOMONIMOS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
 pub fn nota_homonimos(ruta: &Path) -> String {
     match HOMONIMOS.lock().unwrap_or_else(|e| e.into_inner()).get(ruta) {
         Some(&n) if n > 1 => format!(
-            "\nOjo: hay {n} libros con este nombre; usé el abierto más recientemente:\n{}",
+            "\nOjo: hay {n} libros con este nombre; usé este:\n{}",
             ruta.display()
         ),
         _ => String::new(),
     }
 }
 
-/// La ruta del libro que Sumatra tiene en pantalla (con `titulo` dado, el de
-/// esa ventana; sin dato, quien llama pasa el título del primer plano).
-pub fn libro_abierto(titulo: Option<&str>, kit_dir: Option<&Path>) -> Option<PathBuf> {
-    let titulo = titulo?;
+/// Todas las rutas de libros del historial de Sumatra (en orden de ajustes,
+/// sin duplicados), sin consultar aún en disco si existen: permite filtrar
+/// por nombre en memoria antes de hacer `stat()`.
+pub fn rutas_del_historial_crudas(kit_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut rutas: Vec<PathBuf> = Vec::new();
     for ruta_ajustes in ajustes_candidatos(kit_dir) {
         if !ruta_ajustes.is_file() {
@@ -321,13 +361,21 @@ pub fn libro_abierto(titulo: Option<&str>, kit_dir: Option<&Path>) -> Option<Pat
         if let Some(texto) = leer_ajustes(&ruta_ajustes) {
             for r in rutas_en_ajustes(&texto) {
                 let p = PathBuf::from(r);
-                if p.is_file() && !rutas.contains(&p) {
+                if !rutas.iter().any(|x| misma_ruta(x, &p)) {
                     rutas.push(p);
                 }
             }
         }
     }
-    ruta_del_titulo(titulo, &rutas)
+    rutas
+}
+
+/// Todas las rutas de libros del historial de Sumatra (en orden de ajustes,
+/// sin duplicados y solo las existentes).
+pub fn rutas_del_historial(kit_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut rutas = rutas_del_historial_crudas(kit_dir);
+    rutas.retain(|p| p.is_file());
+    rutas
 }
 
 /// Versión de un ejecutable de Windows como (3, 7, 0, 24414), o None.
@@ -386,6 +434,10 @@ mod pruebas {
             PathBuf::from(r"D:\libros\Autora - Libro.epub"),
         ];
         assert_eq!(
+            nombre_en_titulo("Historia - [Tomo 1].epub - [Título - [2]] - SumatraPDF").as_deref(),
+            Some("Historia - [Tomo 1].epub")
+        );
+        assert_eq!(
             nombre_en_titulo("Autora - Libro.epub - [Título] - SumatraPDF").as_deref(),
             Some("Autora - Libro.epub")
         );
@@ -398,14 +450,46 @@ mod pruebas {
             Some(rutas[1].clone())
         );
         assert_eq!(ruta_del_titulo("Otro Libro.epub - [Título] - SumatraPDF", &rutas), None);
-        // Mismo nombre en dos carpetas: gana el primero del historial (el más reciente).
+        // Mismo nombre en dos carpetas: el título no desambigua; no se elige
+        // ninguna al azar (la desambiguación, si existe, la da el proceso).
         let dobles = vec![PathBuf::from(r"D:\nuevo\Libro.epub"), PathBuf::from(r"D:\viejo\Libro.epub")];
-        assert_eq!(
-            ruta_del_titulo("Libro.epub - [Título] - SumatraPDF", &dobles).as_deref(),
-            Some(Path::new(r"D:\nuevo\Libro.epub"))
-        );
-        assert!(nota_homonimos(Path::new(r"D:\nuevo\Libro.epub")).contains("hay 2 libros"));
+        assert_eq!(ruta_del_titulo("Libro.epub - [Título] - SumatraPDF", &dobles), None);
         assert!(nota_homonimos(Path::new(r"D:\otro\Unico.epub")).is_empty());
+    }
+
+    #[test]
+    fn titulo_con_dos_rutas_distintas_no_elige_ninguna() {
+        // Fixture del brief: dos rutas con el mismo basename.
+        let dobles = vec![
+            PathBuf::from(r"D:\carpeta-a-13\Libro.epub"),
+            PathBuf::from(r"D:\carpeta-b-13\Libro.epub"),
+        ];
+        assert_eq!(
+            coincidencias_del_titulo("Libro.epub - [Título] - SumatraPDF", &dobles),
+            dobles
+        );
+        assert_eq!(ruta_del_titulo("Libro.epub - [Título] - SumatraPDF", &dobles), None);
+        assert!(nota_homonimos(Path::new(r"D:\carpeta-a-13\Libro.epub")).is_empty());
+        // La misma ruta repetida (incluso con otra capitalización) no es ambigua.
+        let repetidas = vec![
+            PathBuf::from(r"D:\carpeta-a-13\Libro.epub"),
+            PathBuf::from(r"d:\CARPETA-A-13\libro.epub"),
+        ];
+        assert_eq!(
+            ruta_del_titulo("Libro.epub - [Título] - SumatraPDF", &repetidas).as_deref(),
+            Some(Path::new(r"D:\carpeta-a-13\Libro.epub"))
+        );
+    }
+
+    #[test]
+    fn nota_homonimos_tras_desambiguar() {
+        // Cuando otra evidencia (la línea de comandos) elige entre homónimos,
+        // la nota de aviso sigue funcionando para la ruta elegida.
+        let elegida = Path::new(r"D:\carpeta-b-13\Libro.epub");
+        marcar_homonimos(elegida, 2);
+        assert!(nota_homonimos(elegida).contains("hay 2 libros"));
+        marcar_homonimos(elegida, 1);
+        assert!(nota_homonimos(elegida).is_empty());
     }
 
     #[test]
