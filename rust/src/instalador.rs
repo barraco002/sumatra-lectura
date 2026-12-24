@@ -1432,7 +1432,10 @@ mod pruebas {
         let exe_falso = dir.join("sumatra-libra.exe");
         let clon = ruta_clon(&dir);
         std::fs::copy(std::env::current_exe().unwrap(), &clon).unwrap();
-        let ico = std::fs::read(ruta_icono_fuente().expect("debe existir el .ico esperado")).unwrap();
+        // Su propio .ico junto al exe: el de assets/ se genera al compilar y puede
+        // faltar (la caché de CI restaura lo compilado sin él).
+        let ico = crate::icono::generar(crate::icono::Paleta::Verde);
+        std::fs::write(dir.join("sumatra-libra.ico"), &ico).unwrap();
         reemplazar_icono(&clon, &ico).unwrap();
         let carpetas = volcado(&dir.join("usuario"));
         let chequeos = verificar(&exe_falso, &carpetas);
