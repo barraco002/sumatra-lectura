@@ -1,0 +1,84 @@
+# Sumatra Libra en Windows, sin la PC: compila, corre las pruebas (PDF incluidos) y deja el exe listo para bajar.
+#
+# Corre solo en cada push (cualquier rama) y a mano (Actions › windows › Run workflow, o por la API) con la rama
+# que elijas. El repo es público, así que los minutos de Windows no cuestan.
+# Deja un artefacto con sumatra-libra.exe y pdfium.dll (14 días). Lo que sigue siendo de la PC: cambiar el exe
+# instalado y probar el copiador en vivo con Sumatra abierto.
+name: windows
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+    inputs:
+      rama:
+        description: Rama, etiqueta o commit que se compila
+        default: main
+      medir:
+        description: Correr también las mediciones de EPUB largo (tests ignorados)
+        type: boolean
+        default: true
+
+concurrency:
+  group: windows-${{ inputs.rama || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  rust:
+    name: Compilar y probar (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ inputs.rama || github.ref }}' }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: rust }
+      # PDFium de bblanchon/pdfium-binaries (el mismo motor que usa pdfium-render). Va junto a los binarios.
+      - name: Bajar pdfium.dll
+        run: |
+          $tgz = "$env:RUNNER_TEMP\pdfium.tgz"
+          Invoke-WebRequest https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz -OutFile $tgz
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\pdfium" | Out-Null
+          tar -xzf $tgz -C "$env:RUNNER_TEMP\pdfium"
+          $dll = "$env:RUNNER_TEMP\pdfium\bin\pdfium.dll"
+          if (-not (Test-Path $dll)) { throw "no vino pdfium.dll" }
+          "SUMATRA_LIBRA_PDFIUM_DLL=$dll" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Get-Content "$env:RUNNER_TEMP\pdfium\VERSION" -ErrorAction SilentlyContinue
+      - name: Pruebas
+        run: cargo test --release 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\pruebas.txt"; exit $LASTEXITCODE
+      - name: Compilar el exe
+        run: cargo build --release
+      - name: Mediciones de EPUB largo
+        if: github.event_name != 'workflow_dispatch' || inputs.medir
+        run: |
+          if (-not (Test-Path tests\medir_epub_largo.rs)) { "Esta rama no tiene mediciones."; exit 0 }
+          cargo test --release --test medir_epub_largo -- --ignored --nocapture 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\medir.txt"; exit $LASTEXITCODE
+      - name: Preparar el paquete
+        run: |
+          $sha = git rev-parse --short HEAD
+          New-Item -ItemType Directory -Force salida | Out-Null
+          Copy-Item target\release\sumatra-libra.exe salida\
+          Copy-Item $env:SUMATRA_LIBRA_PDFIUM_DLL salida\
+          "PAQUETE=sumatra-libra-$sha" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          $tam = [math]::Round((Get-Item salida\sumatra-libra.exe).Length / 1KB)
+          $res = Select-String -Path "$env:RUNNER_TEMP\pruebas.txt" -Pattern '^test result:' | ForEach-Object { $_.Line }
+          $med = Get-Content "$env:RUNNER_TEMP\medir.txt" -ErrorAction SilentlyContinue | Select-String -Pattern 'ms|caracteres|MB' | ForEach-Object { $_.Line }
+          @("### Sumatra Libra · $sha", "sumatra-libra.exe: $tam KB", '```') + $res + $med + '```' |
+            Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PAQUETE }}
+          path: rust/salida/
+          retention-days: 14
+          if-no-files-found: error
