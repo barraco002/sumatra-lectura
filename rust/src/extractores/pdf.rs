@@ -202,6 +202,16 @@ fn texto_de_pagina(documento: &PdfDocument, indice: u32) -> Result<String, Strin
 /// cualquier línea única candidata aunque el título real viniera partido en
 /// dos o tres líneas tras una línea de prosa que casualmente reunía las
 /// palabras.)
+/// Título y línea comparados sin espacios, puntuación ni guiones: para PDFs
+/// donde PDFium pega palabras de un titular con kerning (`ELPRIMER`,
+/// `DELCONOCIMIENTO`) o mete una marca de guion dentro de la línea.
+fn compactar_titular(texto: &str) -> String {
+    crate::limpieza::sin_tildes(texto)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
 fn linea_del_titulo(lineas: &[LineaPagina], titulo: &str, desde: usize) -> Option<usize> {
     use crate::limpieza::{normalizar, tokens};
     let objetivo = tokens(titulo);
@@ -259,6 +269,38 @@ fn linea_del_titulo(lineas: &[LineaPagina], titulo: &str, desde: usize) -> Optio
             };
             if mejor.as_ref().is_none_or(|m| gana(&cand, m)) {
                 mejor = Some(cand);
+            }
+        }
+    }
+    // Respaldo solo si la comparación estricta no halló ninguna ventana: en
+    // titulares con kerning PDFium a veces omite el espacio entre palabras
+    // («ELPRIMER», «DELCONOCIMIENTO») y `tokens` ya no reúne las palabras del
+    // marcador. Se exige un título largo (>= 15 caracteres compactos) para no
+    // confundir una palabra de prosa con un encabezado.
+    let compacto_obj = compactar_titular(titulo);
+    if mejor.is_none() && compacto_obj.chars().count() >= 15 {
+        for ventana in 1..=3usize {
+            if desde + ventana > lineas.len() {
+                break;
+            }
+            for idx in desde..=lineas.len() - ventana {
+                let unidas = lineas[idx..idx + ventana]
+                    .iter()
+                    .map(|l| l.texto.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if compactar_titular(&unidas).contains(&compacto_obj) {
+                    let cand = Candidato {
+                        exacta: false,
+                        exceso: usize::MAX,
+                        ventana,
+                        tamano: lineas[idx..idx + ventana].iter().map(|l| l.tamano).fold(f32::MIN, f32::max),
+                        idx,
+                    };
+                    if mejor.as_ref().is_none_or(|m| gana(&cand, m)) {
+                        mejor = Some(cand);
+                    }
+                }
             }
         }
     }
@@ -658,6 +700,23 @@ mod pruebas {
             linea("Cuerpo del capítulo.", 9.0),
         ];
         assert_eq!(linea_del_titulo(&lineas, "Libro I El origen del mundo", 0), Some(1));
+    }
+
+    #[test]
+    fn titular_con_palabras_pegadas_por_pdfium_se_reconoce() {
+        // PDF real («Los mitos y los dioses de la India»): PDFium entrega
+        // `ELPRIMER OBJETO DELCONOCIMIENTO` sin los espacios del marcador.
+        let linea = |texto: &str| LineaPagina { texto: texto.to_string(), tamano: 12.0 };
+        let lineas = vec![
+            linea("Cuerpo del capítulo anterior."),
+            linea("ELPRIMER OBJETO DELCONOCIMIENTO TRASCENDENTE: Kālī, el Poder del"),
+            linea("Tiempo, y la Noche-de-la-Eternidad (Māhā-rātrī)"),
+            linea("Cuerpo del siguiente."),
+        ];
+        let titulo = "EL PRIMER OBJETO DEL CONOCIMIENTO TRASCENDENTE: Kālī, el Poder del Tiempo, y la Noche-de-la-Eternidad (Māhā-rātrī)";
+        assert_eq!(linea_del_titulo(&lineas, titulo, 0), Some(1));
+        // Un título largo que no está en la página no casa por compactación.
+        assert_eq!(linea_del_titulo(&lineas, "EL PRIMER OBJETO DEL CONOCIMIENTO TRASCENDENTE: OTRO", 0), None);
     }
 
     #[test]
