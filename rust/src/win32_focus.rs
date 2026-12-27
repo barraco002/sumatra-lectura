@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
@@ -31,14 +31,20 @@ pub fn quitar_notificacion_foco() {
 }
 
 /// (HWNDs como usize de HICON grande 32, HICON pequeño 16) creados una sola
-/// vez y mantenidos vivos durante toda la vida del daemon.
-static ICONOS_VERDES: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+/// vez y mantenidos vivos durante toda la vida del daemon. Si la creación
+/// fallara (p. ej. memoria baja), no se memoriza el fallo: se reintenta.
+static ICONOS_VERDES: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 static APLICADOS: Mutex<Option<HashSet<(usize, u32)>>> = Mutex::new(None);
 /// HWNDs con un intento de icono en marcha (en su propio hilo).
 static EN_CURSO: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 
 fn iconos_verdes() -> Option<(HICON, HICON)> {
-    let par = ICONOS_VERDES.get_or_init(|| {
+    let mut guardia = ICONOS_VERDES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((g, p)) = *guardia {
+        return Some((HICON(g as *mut std::ffi::c_void), HICON(p as *mut std::ffi::c_void)));
+    }
+    use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+    let par = {
         // Primero desde los recursos del propio exe (grupo de icono 1, el
         // embebido por winres): verificado en vivo que WM_SETICON con estos
         // HICON sí repinta la ventana de Sumatra. Respaldo: generados.
@@ -48,19 +54,34 @@ fn iconos_verdes() -> Option<(HICON, HICON)> {
             let inst = windows::Win32::Foundation::HINSTANCE(modulo.0);
             let nombre = windows::core::PCWSTR(std::ptr::without_provenance::<u16>(1));
             let grande = unsafe { LoadImageW(Some(inst), nombre, IMAGE_ICON, 32, 32, Default::default()) }.ok()?;
-            let pequeno = unsafe { LoadImageW(Some(inst), nombre, IMAGE_ICON, 16, 16, Default::default()) }.ok()?;
-            Some((grande.0 as usize, pequeno.0 as usize))
+            match unsafe { LoadImageW(Some(inst), nombre, IMAGE_ICON, 16, 16, Default::default()) } {
+                Ok(pequeno) => Some((grande.0 as usize, pequeno.0 as usize)),
+                Err(_) => {
+                    // No dejar el HICON grande huérfano si falla el pequeño.
+                    unsafe {
+                        let _ = DestroyIcon(HICON(grande.0));
+                    }
+                    None
+                }
+            }
         })();
-        let par = desde_recursos.or_else(|| {
+        desde_recursos.or_else(|| {
             let grande = crate::bandeja::hicon_desde_paleta_tam(32, crate::icono::Paleta::Verde)?;
-            let pequeno = crate::bandeja::hicon_desde_paleta_tam(16, crate::icono::Paleta::Verde)?;
-            Some((grande.0 as usize, pequeno.0 as usize))
-        });
-        if let Some((g, p)) = par {
-            crate::registro::registrar(&format!("iconos verdes: big=0x{g:X} small=0x{p:X}"));
-        }
-        par
-    });
+            match crate::bandeja::hicon_desde_paleta_tam(16, crate::icono::Paleta::Verde) {
+                Some(pequeno) => Some((grande.0 as usize, pequeno.0 as usize)),
+                None => {
+                    unsafe {
+                        let _ = DestroyIcon(grande);
+                    }
+                    None
+                }
+            }
+        })
+    };
+    if let Some((g, p)) = par {
+        crate::registro::registrar(&format!("iconos verdes: big=0x{g:X} small=0x{p:X}"));
+        *guardia = Some((g, p));
+    }
     par.map(|(g, p)| (HICON(g as *mut std::ffi::c_void), HICON(p as *mut std::ffi::c_void)))
 }
 

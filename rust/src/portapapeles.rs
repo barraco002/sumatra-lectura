@@ -13,6 +13,23 @@ pub fn copiar(texto: &str) -> Result<(), String> {
     // la segunda falla con «otro programa usa el portapapeles» siendo nosotros.
     static UNA_A_LA_VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _turno = UNA_A_LA_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+    // 1) Preparar el bloque global ANTES de vaciar el portapapeles: si falla
+    // la memoria, lo que el usuario tenía copiado se queda intacto.
+    let mut datos: Vec<u16> = texto.encode_utf16().collect();
+    datos.push(0);
+    let bytes = unsafe { std::slice::from_raw_parts(datos.as_ptr() as *const u8, datos.len() * 2) };
+    let memoria = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+        .map_err(|e| format!("sin memoria para el portapapeles: {e}"))?;
+    let puntero = unsafe { GlobalLock(memoria) };
+    if puntero.is_null() {
+        let _ = unsafe { GlobalFree(Some(memoria)) };
+        return Err("Windows no me dejó escribir en el portapapeles".to_string());
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), puntero as *mut u8, bytes.len());
+        let _ = GlobalUnlock(memoria);
+    }
+    // 2) Abrir el portapapeles con reintentos (otros programas lo bloquean).
     let mut abierto = false;
     for intento in 0..8 {
         if unsafe { OpenClipboard(None) }.is_ok() {
@@ -22,23 +39,15 @@ pub fn copiar(texto: &str) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(50 * (intento + 1)));
     }
     if !abierto {
+        let _ = unsafe { GlobalFree(Some(memoria)) };
         return Err("Otro programa está usando el portapapeles; prueba otra vez.".to_string());
     }
     let resultado = (|| -> Result<(), String> {
-        unsafe { EmptyClipboard() }.map_err(|e| format!("no pude vaciar el portapapeles: {e}"))?;
-        let mut datos: Vec<u16> = texto.encode_utf16().collect();
-        datos.push(0);
-        let bytes = unsafe { std::slice::from_raw_parts(datos.as_ptr() as *const u8, datos.len() * 2) };
-        let memoria = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
-            .map_err(|e| format!("sin memoria para el portapapeles: {e}"))?;
-        let puntero = unsafe { GlobalLock(memoria) };
-        if puntero.is_null() {
+        // 3) Vaciar y entregar. SetClipboardData toma la propiedad de la
+        // memoria solo si devuelve Ok; en cualquier fallo se libera aquí.
+        if let Err(e) = unsafe { EmptyClipboard() } {
             let _ = unsafe { GlobalFree(Some(memoria)) };
-            return Err("Windows no me dejó escribir en el portapapeles".to_string());
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), puntero as *mut u8, bytes.len());
-            let _ = GlobalUnlock(memoria);
+            return Err(format!("no pude vaciar el portapapeles: {e}"));
         }
         // SetClipboardData quiere el HGLOBAL de GlobalAlloc, no el puntero de
         // GlobalLock (con GMEM_MOVEABLE son valores distintos).

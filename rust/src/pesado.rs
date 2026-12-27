@@ -64,7 +64,7 @@ pub fn medir(ruta: &Path) -> Option<Peso> {
                 let Ok(n) = e.name().map(|n| n.to_ascii_lowercase()) else { continue };
                 if n.ends_with(".xhtml") || n.ends_with(".html") || n.ends_with(".htm") {
                     documentos += 1;
-                    texto += e.size();
+                    texto = texto.saturating_add(e.size());
                 }
             }
             Some(Peso { texto, documentos })
@@ -82,7 +82,7 @@ pub fn medir(ruta: &Path) -> Option<Peso> {
             for i in 0..z.len() {
                 let Ok(e) = z.by_index_raw(i) else { continue };
                 if e.name().is_ok_and(|n| n.to_ascii_lowercase().ends_with(".fb2")) {
-                    texto += e.size();
+                    texto = texto.saturating_add(e.size());
                 }
             }
             Some(Peso { texto, documentos: 1 })
@@ -195,8 +195,13 @@ pub enum Alternativa {
 /// PDF hermanos: «X-con-indice.pdf» primero, luego «X.pdf», luego cualquier
 /// «X*.pdf» de la misma carpeta.
 pub fn pdf_hermanos(ruta: &Path) -> Vec<PathBuf> {
-    let (Some(dir), Some(raiz)) = (ruta.parent(), ruta.file_stem()) else { return Vec::new() };
-    let raiz = raiz.to_string_lossy().to_lowercase();
+    // Con ruta relativa sin carpeta («libro.epub») parent() es Some("") y
+    // read_dir("") falla: el directorio actual es ".".
+    let dir = ruta.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let Some(stem) = ruta.file_stem() else { return Vec::new() };
+    let stem = stem.to_string_lossy().to_lowercase();
+    // En «libro.fb2.zip» el file_stem es «libro.fb2»: el libro es «libro».
+    let raiz = stem.strip_suffix(".fb2").unwrap_or(&stem).to_string();
     let mut encontrados: Vec<(u8, PathBuf)> = Vec::new();
     let Ok(lectura) = std::fs::read_dir(dir) else { return Vec::new() };
     for e in lectura.flatten() {
@@ -244,8 +249,9 @@ pub fn visor_calibre() -> Option<PathBuf> {
 
 pub fn alternativas(ruta: &Path) -> Vec<Alternativa> {
     let mut v: Vec<Alternativa> = pdf_hermanos(ruta).into_iter().take(1).map(Alternativa::Pdf).collect();
-    // El visor de calibre abre los mismos libros de texto que aquí se miden.
-    if matches!(extension(ruta).as_str(), "epub" | "mobi" | "azw" | "azw3" | "prc" | "fb2" | "fbz") {
+    // El visor de calibre abre los mismos libros de texto que aquí se miden
+    // (incluidos los .fb2z y .fb2.zip, que antes se quedaban sin alternativa).
+    if medible(ruta) {
         if let Some(c) = visor_calibre() {
             v.push(Alternativa::Calibre(c));
         }
@@ -442,5 +448,16 @@ mod pruebas {
             assert_eq!(medir(&r).unwrap().texto, 1234, "{nombre}");
             let _ = std::fs::remove_file(&r);
         }
+        // Un .fb2.zip pesado también ofrece el PDF hermano (la raíz del PDF
+        // es «solo», no «solo.fb2»).
+        let fb2zip = crear("solo.fb2.zip", 25_000_000);
+        std::fs::write(dir.join("solo.pdf"), b"%PDF").unwrap();
+        let hs = pdf_hermanos(&fb2zip);
+        assert!(
+            hs.iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("solo.pdf"))),
+            "{hs:?}"
+        );
+        assert!(alternativas(&fb2zip).iter().any(|a| matches!(a, Alternativa::Pdf(_))));
+        let _ = std::fs::remove_file(&fb2zip);
     }
 }

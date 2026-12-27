@@ -155,24 +155,34 @@ fn lineas_de(texto: &str) -> Vec<String> {
     texto.replace("\r\n", "\n").split('\n').map(|s| s.to_string()).collect()
 }
 
+const MARCADOR_NO_RECONOCIDAS: &str = "# Settings below are not recognized";
+
+/// Posición de la línea marcador: lo que va de ahí en adelante lo ignora
+/// Sumatra (se conserva, pero no se busca ni se edita).
+fn indice_marcador(lineas: &[String]) -> usize {
+    lineas
+        .iter()
+        .position(|l| l.starts_with(MARCADOR_NO_RECONOCIDAS))
+        .unwrap_or(lineas.len())
+}
+
 fn hallar_bloque(lineas: &[String], nombre: &str) -> Option<(usize, usize)> {
+    let limite = indice_marcador(lineas);
     let apertura = format!("{nombre} [");
-    let ini = lineas.iter().position(|l| l == &apertura)?;
-    let fin = (ini + 1..lineas.len()).find(|&i| lineas[i] == "]")?;
+    let ini = lineas[..limite].iter().position(|l| l == &apertura)?;
+    let fin = (ini + 1..limite).find(|&i| lineas[i] == "]")?;
     Some((ini, fin))
 }
 
 fn poner_top(lineas: &mut Vec<String>, clave: &str, valor: &str) {
+    let limite = indice_marcador(lineas);
     let prefijo = format!("{clave} =");
-    if let Some(pos) = lineas.iter().position(|l| l.starts_with(&prefijo)) {
+    if let Some(pos) = lineas[..limite].iter().position(|l| l.starts_with(&prefijo)) {
         lineas[pos] = format!("{clave} = {valor}");
-    } else if let Some(pos) = lineas
-        .iter()
-        .position(|l| l.starts_with("# Settings below are not recognized"))
-    {
+    } else if limite < lineas.len() {
         // Insertar antes del marcador de no reconocidos para que Sumatra 3.7
-        // la parsee como clave válida.
-        lineas.insert(pos, format!("{clave} = {valor}"));
+        // la parsee como clave válida (al final quedaría ignorada).
+        lineas.insert(limite, format!("{clave} = {valor}"));
     } else {
         if lineas.last().map(|l| l.is_empty()).unwrap_or(false) {
             lineas.pop();
@@ -183,13 +193,15 @@ fn poner_top(lineas: &mut Vec<String>, clave: &str, valor: &str) {
 }
 
 fn quitar_top(lineas: &mut Vec<String>, clave: &str) {
+    let limite = indice_marcador(lineas);
     let prefijo = format!("{clave} =");
-    if let Some(pos) = lineas.iter().position(|l| l.starts_with(&prefijo)) {
+    if let Some(pos) = lineas[..limite].iter().position(|l| l.starts_with(&prefijo)) {
         lineas.remove(pos);
     }
 }
 
 fn poner_en(lineas: &mut Vec<String>, bloque: &str, clave: &str, valor: &str) {
+    let limite = indice_marcador(lineas);
     match hallar_bloque(lineas, bloque) {
         Some((ini, fin)) => {
             let prefijo = format!("\t{clave} =");
@@ -198,6 +210,15 @@ fn poner_en(lineas: &mut Vec<String>, bloque: &str, clave: &str, valor: &str) {
             } else {
                 lineas.insert(fin, format!("\t{clave} = {valor}"));
             }
+        }
+        None if limite < lineas.len() => {
+            // Bloque nuevo ANTES del marcador: después lo ignoraría Sumatra.
+            let nuevas = [
+                format!("{bloque} ["),
+                format!("\t{clave} = {valor}"),
+                "]".to_string(),
+            ];
+            lineas.splice(limite..limite, nuevas);
         }
         None => {
             while lineas.last().map(|l| l.is_empty()).unwrap_or(false) {
@@ -220,11 +241,13 @@ fn quitar_en(lineas: &mut Vec<String>, bloque: &str, clave: &str) {
     }
 }
 
-/// Valor de una clave top-level (`Theme = …`), si está.
+/// Valor de una clave top-level (`Theme = …`), si está en la zona activa.
 pub fn valor_top(texto: &str, clave: &str) -> Option<String> {
+    let lineas = lineas_de(texto);
+    let limite = indice_marcador(&lineas);
     let prefijo = format!("{clave} = ");
-    texto
-        .lines()
+    lineas[..limite]
+        .iter()
         .find_map(|l| l.strip_prefix(&prefijo))
         .map(|v| v.trim().to_string())
 }
@@ -303,6 +326,38 @@ fn snapshot_viejo(actual: &str, snapshot: &str) -> bool {
                 && a != nombre_noche(actual)
                 && valor_top(snapshot, "Theme").as_deref() != Some(a.as_str())
         }
+        None => false,
+    }
+}
+
+/// Lo último que el kit dejó aplicado en `Theme` (archivo hermano del
+/// snapshot, p. ej. `tema-default.aplicado`). Permite detectar que el usuario
+/// cambió el tema a mano aunque el nombre elegido coincida con un preset.
+fn ruta_tema_aplicado(destino_snapshot: &Path) -> PathBuf {
+    destino_snapshot.with_extension("aplicado")
+}
+
+fn leer_tema_aplicado(destino_snapshot: &Path) -> Option<String> {
+    std::fs::read_to_string(ruta_tema_aplicado(destino_snapshot))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn guardar_tema_aplicado(destino_snapshot: &Path, texto_aplicado: &str) {
+    let Some(tema) = valor_top(texto_aplicado, "Theme") else { return };
+    if leer_tema_aplicado(destino_snapshot).as_deref() == Some(tema.as_str()) {
+        return;
+    }
+    let _ = escribir_bytes_atomico(&ruta_tema_aplicado(destino_snapshot), tema.as_bytes());
+}
+
+/// El tema actual no es el que el kit dejó aplicado: lo cambió el usuario por
+/// su cuenta (aunque se llame Dark o Light Warm, nombres de preset).
+fn cambio_manual_de_tema(actual: &str, destino_snapshot: &Path) -> bool {
+    let Some(actual_tema) = valor_top(actual, "Theme") else { return false };
+    match leer_tema_aplicado(destino_snapshot) {
+        Some(aplicado) => actual_tema != aplicado,
         None => false,
     }
 }
@@ -443,24 +498,25 @@ fn leer_snapshot_en(destino: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("no existe tu perfil capturado en {}", destino.display()))
 }
 
+/// Bytes tal como los escribe Sumatra: BOM UTF-8 + CRLF.
+fn datos_atomico(texto: &str) -> Vec<u8> {
+    let crlf = texto.replace("\r\n", "\n").replace('\n', "\r\n");
+    let mut datos = vec![0xEF, 0xBB, 0xBF];
+    datos.extend_from_slice(crlf.as_bytes());
+    datos
+}
+
 /// Escritura atómica de texto: temporal en el mismo directorio +
 /// `MoveFileExW` (`MOVEFILE_REPLACE_EXISTING`), con BOM y CRLF como
 /// escribe Sumatra.
 pub fn escribir_atomico(ruta: &Path, texto: &str) -> Result<(), String> {
-    let crlf = texto.replace("\r\n", "\n").replace('\n', "\r\n");
-    let mut datos = vec![0xEF, 0xBB, 0xBF];
-    datos.extend_from_slice(crlf.as_bytes());
-    escribir_bytes_atomico(ruta, &datos)
+    escribir_bytes_atomico(ruta, &datos_atomico(texto))
 }
 
-/// Escritura atómica de bytes crudos (la usan el ajustes y la recaptura
-/// manual del snapshot, byte a byte): temporal en el mismo directorio +
-/// `MoveFileExW` con `MOVEFILE_REPLACE_EXISTING`. El nombre del temporal
-/// lleva PID + contador para que dos hilos del mismo proceso no colisionen
-/// si se llama sin el mutex.
-fn escribir_bytes_atomico(ruta: &Path, datos: &[u8]) -> Result<(), String> {
-    use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
-    use windows::core::PCWSTR;
+/// Crea y sincroniza el temporal en la misma carpeta que `ruta`, con nombre
+/// único (PID + contador para que dos hilos del mismo proceso no colisionen
+/// si se llama sin el mutex). Quien llama debe reemplazarlo o borrarlo.
+fn preparar_temporal(ruta: &Path, datos: &[u8]) -> Result<PathBuf, String> {
     static CONTADOR_TEMPORAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let carpeta = ruta.parent().ok_or("la configuración no tiene carpeta")?;
     std::fs::create_dir_all(carpeta).map_err(|e| format!("no pude crear {carpeta:?}: {e}"))?;
@@ -475,17 +531,37 @@ fn escribir_bytes_atomico(ruta: &Path, datos: &[u8]) -> Result<(), String> {
         let mut f = std::fs::File::create(&temporal).map_err(|e| format!("no pude crear el temporal: {e}"))?;
         f.write_all(datos).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
-        drop(f);
-        let origen: Vec<u16> = temporal.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-        let destino: Vec<u16> = ruta.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe { MoveFileExW(PCWSTR(origen.as_ptr()), PCWSTR(destino.as_ptr()), MOVEFILE_REPLACE_EXISTING) }
-            .map_err(|e| format!("no pude reemplazar {}: {e}", ruta.display()))?;
         Ok(())
     })();
-    if resultado.is_err() {
-        let _ = std::fs::remove_file(&temporal);
+    match resultado {
+        Ok(()) => Ok(temporal),
+        Err(e) => {
+            let _ = std::fs::remove_file(&temporal);
+            Err(e)
+        }
     }
-    resultado
+}
+
+/// Reemplaza `ruta` por el temporal ya escrito y sincronizado. Si falla, el
+/// temporal lo borra quien llama.
+fn reemplazar_temporal(temporal: &Path, ruta: &Path) -> Result<(), String> {
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+    use windows::core::PCWSTR;
+    let origen: Vec<u16> = temporal.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let destino: Vec<u16> = ruta.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { MoveFileExW(PCWSTR(origen.as_ptr()), PCWSTR(destino.as_ptr()), MOVEFILE_REPLACE_EXISTING) }
+        .map_err(|e| format!("no pude reemplazar {}: {e}", ruta.display()))
+}
+
+/// Escritura atómica de bytes crudos (la usan el ajustes y la recaptura
+/// manual del snapshot, byte a byte): temporal + `MoveFileExW`.
+fn escribir_bytes_atomico(ruta: &Path, datos: &[u8]) -> Result<(), String> {
+    let temporal = preparar_temporal(ruta, datos)?;
+    if let Err(e) = reemplazar_temporal(&temporal, ruta) {
+        let _ = std::fs::remove_file(&temporal);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Aplica `kind` capturando antes el perfil actual si es la primera vez.
@@ -551,7 +627,10 @@ fn aplicar_o_ciclar_bajo_mutex(
             .replace("\r\n", "\n")
             .replace('\r', "\n");
         let guardado = leer_snapshot_en(destino_snapshot)?;
-        let recapturar = snapshot_viejo(&actual, &guardado);
+        // Se recaptura si el tema actual es uno propio del usuario (heurística
+        // de siempre) o si no coincide con el último que aplicó el kit (cubre
+        // que el usuario elija a mano Dark/Light Warm, que son de preset).
+        let recapturar = snapshot_viejo(&actual, &guardado) || cambio_manual_de_tema(&actual, destino_snapshot);
         let snapshot = if recapturar { actual.clone() } else { guardado };
         let (kind, nuevo) = match modo {
             ModoTema::Fijo(kind, opts) => (kind, aplicar_preset(&actual, &snapshot, kind, opts)),
@@ -567,9 +646,23 @@ fn aplicar_o_ciclar_bajo_mutex(
                 (otro, aplicar_preset(&actual, &snapshot, otro, opts))
             }
         };
+        // Si hay que escribir, el temporal se crea y sincroniza ANTES de
+        // comparar los bytes frescos: si Sumatra (que no toma el mutex) guarda
+        // durante esa escritura, la relectura lo detecta y se reintenta. Antes
+        // la comparación iba seguida de crear+escribir+sincronizar el temporal,
+        // y una escritura de Sumatra en ese hueco se pisaba sin reintento.
+        let necesita_escritura = nuevo != actual;
+        let temporal = if necesita_escritura {
+            Some(preparar_temporal(ruta, &datos_atomico(&nuevo))?)
+        } else {
+            None
+        };
         gancho(intento);
         let intacto = std::fs::read(ruta).map(|frescos| frescos == bytes_actuales).unwrap_or(false);
         if !intacto {
+            if let Some(t) = &temporal {
+                let _ = std::fs::remove_file(t);
+            }
             if intento == INTENTOS_MAXIMOS {
                 return Err(format!(
                     "la configuración cambió mientras se aplicaba el tema ({INTENTOS_MAXIMOS} intentos); no se reemplazó {}",
@@ -583,10 +676,13 @@ fn aplicar_o_ciclar_bajo_mutex(
         }
         // Sin cambio: el texto transformado es idéntico al actual
         // decodificado; no escribir (ni tocar el mtime).
-        if nuevo == actual {
-            return Ok(kind);
+        if let Some(t) = temporal {
+            if let Err(e) = reemplazar_temporal(&t, ruta) {
+                let _ = std::fs::remove_file(&t);
+                return Err(e);
+            }
         }
-        escribir_atomico(ruta, &nuevo)?;
+        guardar_tema_aplicado(destino_snapshot, &nuevo);
         return Ok(kind);
     }
     unreachable!("el último intento siempre devuelve Ok o Err")
@@ -767,5 +863,67 @@ mod pruebas {
         assert_eq!(nombre_noche(AJUSTES), NOMBRE_NOCHE);
         assert_eq!(nombre_noche("LastDarkTheme = Borrado\nThemes [\n]\n"), NOMBRE_NOCHE);
         assert_eq!(nombre_noche(CON_NOCHE_PROPIA), "Sumatra Libra noche");
+    }
+
+    #[test]
+    fn lo_que_va_tras_el_marcador_no_se_lee_ni_se_escribe() {
+        let base = "Theme = Material claro\n# Settings below are not recognized by the current version\nTheme = Dark\nFixedPageUI [\n\tSelectionColor = #111111\n]\n";
+        // Una clave huérfana tras el marcador no cuenta: manda la de antes.
+        assert_eq!(valor_top(base, "Theme").as_deref(), Some("Material claro"));
+        assert_eq!(valor_en(base, "FixedPageUI", "SelectionColor"), None);
+        // Bloque nuevo: se inserta ANTES del marcador (después lo ignoraría Sumatra).
+        let opts = OpcionesTema { scrollbars: None, seleccion: true };
+        let t = aplicar_preset(base, base, TemaKind::Papel, &opts);
+        let pos_marcador = t.find(MARCADOR_NO_RECONOCIDAS).unwrap();
+        let pos_seleccion = t.find("SelectionColor = #66A8C686").unwrap();
+        let pos_bloque = t.find("FixedPageUI [").unwrap();
+        assert!(pos_bloque < pos_marcador && pos_seleccion < pos_marcador, "{t}");
+        assert_eq!(valor_en(&t, "FixedPageUI", "SelectionColor").as_deref(), Some("#66A8C686"));
+        // La cola original (ignorada) se conserva intacta.
+        assert!(t.contains("# Settings below are not recognized by the current version\nTheme = Dark\nFixedPageUI [\n\tSelectionColor = #111111\n]\n"), "{t}");
+        // Clave top-level nueva también antes del marcador.
+        let t2 = aplicar_preset(base, base, TemaKind::Papel, &OpcionesTema { scrollbars: Some("overlay".into()), seleccion: false });
+        let pos_scroll = t2.find("Scrollbars = overlay").unwrap();
+        assert!(pos_scroll < t2.find(MARCADOR_NO_RECONOCIDAS).unwrap(), "{t2}");
+    }
+
+    #[test]
+    fn el_temporal_se_prepara_aparte_y_solo_reemplaza_al_final() {
+        let dir = dir_unico("temporal");
+        let ruta = dir.join("SumatraPDF-settings.txt");
+        std::fs::write(&ruta, b"viejo").unwrap();
+        let temporal = preparar_temporal(&ruta, b"nuevo").unwrap();
+        // Mientras el temporal se escribe/sincroniza, el destino no se toca.
+        assert_eq!(std::fs::read(&ruta).unwrap(), b"viejo");
+        assert!(temporal.is_file());
+        reemplazar_temporal(&temporal, &ruta).unwrap();
+        assert_eq!(std::fs::read(&ruta).unwrap(), b"nuevo");
+        sin_temporales(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tema_elegido_a_mano_con_nombre_de_preset_se_recaptura() {
+        let dir = dir_unico("manual-preset");
+        let ruta = dir.join("SumatraPDF-settings.txt");
+        let snapshot = dir.join("tema-default.txt");
+        std::fs::write(&ruta, AJUSTES).unwrap();
+        std::fs::write(&snapshot, AJUSTES).unwrap();
+        let opts = OpcionesTema::default();
+        let aplicar = |kind| {
+            aplicar_o_ciclar_bloqueado(&ruta, &snapshot, ModoTema::Fijo(kind, &opts), &mut |_| {}).unwrap()
+        };
+        // El kit aplica Papel (queda anotado como último tema aplicado).
+        aplicar(TemaKind::Papel);
+        // El usuario cambia a mano a «Dark» (nombre del preset Noche).
+        let a_mano = crate::entorno::leer_ajustes(&ruta).unwrap().replace("Theme = Light Warm", "Theme = Dark");
+        std::fs::write(&ruta, a_mano.clone()).unwrap();
+        // «default» debe respetar SU tema de ahora (Dark) y recapturar el snapshot.
+        aplicar(TemaKind::Default);
+        let leido = crate::entorno::leer_ajustes(&ruta).unwrap();
+        assert!(leido.contains("Theme = Dark"), "no debe volver al Material viejo: {leido}");
+        assert!(crate::entorno::leer_ajustes(&snapshot).unwrap().contains("Theme = Dark"), "snapshot recapturado");
+        sin_temporales(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

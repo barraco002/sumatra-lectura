@@ -11,7 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetCursorPos, GetMessageW, GetParent, GetWindowTextLengthW, GetWindowTextW,
+    GetCursorPos, GetMessageW, GetParent, GetWindowTextLengthW, GetWindowTextW, IsWindow,
     MSG, PostQuitMessage, RegisterClassW, SendMessageW, SetWindowLongPtrW,
     ShowWindow, TranslateMessage, DispatchMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WM_CREATE,
     WM_DESTROY, WM_SETFONT, SW_SHOW,
@@ -20,6 +20,12 @@ use windows::core::{PCWSTR, w};
 
 const CLASE_SELECTOR: &str = "SumatraLibraSelector";
 const CLASE_PROMPT: &str = "SumatraLibraPrompt";
+
+/// Solo se publica WM_QUIT al destruirse una ventana que estaba dentro de su
+/// bucle de mensajes. Un WM_CREATE fallido destruye la ventana antes de
+/// entrar al bucle: si publicara WM_QUIT, el siguiente selector del mismo
+/// hilo saldría al instante con la ventana viva y el estado ya liberado.
+static EN_BUCLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const WM_KEYDOWN: u32 = 0x0100;
 const VK_RETURN: u32 = 0x0D;
@@ -541,7 +547,9 @@ unsafe extern "system" fn proc_selector(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             LRESULT(0)
         }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            if EN_BUCLE.load(std::sync::atomic::Ordering::Relaxed) {
+                unsafe { PostQuitMessage(0) };
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -639,7 +647,7 @@ pub fn elegir(titulo: &str, items: &[String]) -> Result<Option<usize>, String> {
         }
     }
     traer_al_frente_hwnd(hwnd);
-    bucle_mensajes();
+    bucle_mensajes(hwnd);
     Ok(estado.elegido)
 }
 
@@ -714,7 +722,9 @@ unsafe extern "system" fn proc_prompt(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         return LRESULT(-1);
     }
     if msg == WM_DESTROY {
-        unsafe { PostQuitMessage(0) };
+        if EN_BUCLE.load(std::sync::atomic::Ordering::Relaxed) {
+            unsafe { PostQuitMessage(0) };
+        }
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -758,11 +768,12 @@ pub fn pedir_texto(titulo: &str, etiqueta: &str) -> Result<Option<String>, Strin
         }
     }
     traer_al_frente_hwnd(hwnd);
-    bucle_mensajes();
+    bucle_mensajes(hwnd);
     Ok(estado.texto)
 }
 
-fn bucle_mensajes() {
+fn bucle_mensajes(hwnd: HWND) {
+    EN_BUCLE.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
         // 0 = WM_QUIT; -1 = error (con as_bool() el -1 giraría sin fin).
@@ -773,6 +784,16 @@ fn bucle_mensajes() {
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+    }
+    EN_BUCLE.store(false, std::sync::atomic::Ordering::Relaxed);
+    // Si se salió por un WM_QUIT ajeno o un error (no por cerrarse la
+    // ventana), se destruye aquí: nunca queda una ventana viva con
+    // GWLP_USERDATA apuntando al estado ya liberado de quien llamó. Como
+    // EN_BUCLE ya es false, su WM_DESTROY no publica otro WM_QUIT.
+    if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
         }
     }
 }
@@ -953,5 +974,42 @@ mod pruebas {
         assert_eq!(elegido_en_lista(&[10, 20], None), Some(10));
         assert_eq!(elegido_en_lista(&[], Some(0)), None);
         assert_eq!(elegido_en_lista(&[], None), None);
+    }
+
+    #[test]
+    fn wm_create_fallido_no_deja_wm_quit_para_el_siguiente() {
+        // Un WM_CREATE que devuelve -1 destruye la ventana antes del bucle:
+        // no debe publicar WM_QUIT, o el siguiente selector del hilo saldría
+        // al instante con la ventana viva y el estado liberado (UAF).
+        registrar_clase(CLASE_SELECTOR, Some(proc_selector)).unwrap();
+        let clase = anchos(CLASE_SELECTOR);
+        let fallo = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(clase.as_ptr()),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                Some(instancia()),
+                None,
+            )
+        };
+        assert!(fallo.is_err(), "lpCreateParams nulo debe hacer fallar WM_CREATE");
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        let hay = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                &mut msg,
+                None,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+            )
+        };
+        assert!(!hay.as_bool(), "no debe quedar WM_QUIT del WM_CREATE fallido en la cola (msg=0x{:X})", msg.message);
     }
 }

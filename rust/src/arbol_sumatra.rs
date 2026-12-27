@@ -181,6 +181,10 @@ pub struct ArbolRemoto {
     hwnd: HWND,
     proceso: HANDLE,
     memoria: *mut c_void,
+    /// Un SendMessageTimeoutW venció con un mensaje que lleva este bloque
+    /// remoto: Sumatra puede seguir usándolo. No se libera (se fuga 4 KB
+    /// hasta que cierre Sumatra) para no provocarle una violación de acceso.
+    no_liberar: std::cell::Cell<bool>,
 }
 
 /// Recorrido perezoso del árbol en el mismo orden que el antiguo `filas()`:
@@ -269,15 +273,17 @@ impl ArbolRemoto {
             let _ = unsafe { windows::Win32::Foundation::CloseHandle(proceso) };
             return Err("Sumatra no me deja memoria para leer el índice.".to_string());
         }
-        Ok(ArbolRemoto { hwnd, proceso, memoria })
+        Ok(ArbolRemoto { hwnd, proceso, memoria, no_liberar: std::cell::Cell::new(false) })
     }
 
     pub fn cerrar(&mut self) {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Memory::{MEM_RELEASE, VIRTUAL_FREE_TYPE, VirtualFreeEx};
         if !self.memoria.is_null() {
-            unsafe {
-                let _ = VirtualFreeEx(self.proceso, self.memoria, 0, VIRTUAL_FREE_TYPE(MEM_RELEASE.0));
+            if !self.no_liberar.get() {
+                unsafe {
+                    let _ = VirtualFreeEx(self.proceso, self.memoria, 0, VIRTUAL_FREE_TYPE(MEM_RELEASE.0));
+                }
             }
             self.memoria = std::ptr::null_mut();
         }
@@ -298,11 +304,38 @@ impl ArbolRemoto {
         .map_err(|_| "No pude escribir en Sumatra.".to_string())
     }
 
-    fn escribir_struct<T>(&self, desplazamiento: usize, estructura: &T) -> Result<(), String> {
-        let bytes = unsafe {
-            std::slice::from_raw_parts(estructura as *const T as *const u8, std::mem::size_of::<T>())
-        };
-        self.escribir(desplazamiento, bytes)
+    /// Serializa campo a campo en un búfer puesto a cero (los bytes de
+    /// relleno de la estructura no se leen: leer padding es UB en Rust).
+    fn escribir_golpe(&self, golpe: &TvHittestInfo) -> Result<(), String> {
+        use std::mem::offset_of;
+        let mut buf = [0u8; std::mem::size_of::<TvHittestInfo>()];
+        {
+            let mut poner = |off: usize, datos: &[u8]| buf[off..off + datos.len()].copy_from_slice(datos);
+            poner(offset_of!(TvHittestInfo, pt.x), &golpe.pt.x.to_ne_bytes());
+            poner(offset_of!(TvHittestInfo, pt.y), &golpe.pt.y.to_ne_bytes());
+            poner(offset_of!(TvHittestInfo, flags), &golpe.flags.to_ne_bytes());
+            poner(offset_of!(TvHittestInfo, h_item), &(golpe.h_item as usize).to_ne_bytes());
+        }
+        self.escribir(OFF_GOLPE, &buf)
+    }
+
+    fn escribir_item(&self, peticion: &TvItemW) -> Result<(), String> {
+        use std::mem::offset_of;
+        let mut buf = [0u8; std::mem::size_of::<TvItemW>()];
+        {
+            let mut poner = |off: usize, datos: &[u8]| buf[off..off + datos.len()].copy_from_slice(datos);
+            poner(offset_of!(TvItemW, mask), &peticion.mask.to_ne_bytes());
+            poner(offset_of!(TvItemW, h_item), &(peticion.h_item as usize).to_ne_bytes());
+            poner(offset_of!(TvItemW, state), &peticion.state.to_ne_bytes());
+            poner(offset_of!(TvItemW, state_mask), &peticion.state_mask.to_ne_bytes());
+            poner(offset_of!(TvItemW, psz_text), &(peticion.psz_text as usize).to_ne_bytes());
+            poner(offset_of!(TvItemW, cch_text_max), &peticion.cch_text_max.to_ne_bytes());
+            poner(offset_of!(TvItemW, i_image), &peticion.i_image.to_ne_bytes());
+            poner(offset_of!(TvItemW, i_selected_image), &peticion.i_selected_image.to_ne_bytes());
+            poner(offset_of!(TvItemW, c_children), &peticion.c_children.to_ne_bytes());
+            poner(offset_of!(TvItemW, l_param), &peticion.l_param.to_ne_bytes());
+        }
+        self.escribir(OFF_ITEM, &buf)
     }
 
     fn leer(&self, desplazamiento: usize, destino: &mut [u8]) -> Result<(), String> {
@@ -330,6 +363,7 @@ impl ArbolRemoto {
             )
         };
         if r.0 == 0 {
+            self.no_liberar.set(true);
             return Err("Sumatra no responde.".to_string());
         }
         Ok(resultado)
@@ -364,15 +398,13 @@ impl ArbolRemoto {
         unsafe {
             let _ = ScreenToClient(self.hwnd, &mut punto);
         }
-        let mut golpe = TvHittestInfo { pt: punto, flags: 0, h_item: std::ptr::null_mut() };
-        self.escribir_struct(OFF_GOLPE, &golpe)?;
+        let golpe = TvHittestInfo { pt: punto, flags: 0, h_item: std::ptr::null_mut() };
+        self.escribir_golpe(&golpe)?;
         self.mensaje(TVM_HITTEST, 0, (self.memoria as usize + OFF_GOLPE) as isize)?;
-        let mut bytes = [0u8; std::mem::size_of::<TvHittestInfo>()];
-        self.leer(OFF_GOLPE, &mut bytes)?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), &mut golpe as *mut _ as *mut u8, bytes.len());
-        }
-        Ok(if golpe.h_item.is_null() { None } else { Some(golpe.h_item as usize) })
+        let mut bytes = [0u8; std::mem::size_of::<usize>()];
+        self.leer(OFF_GOLPE + std::mem::offset_of!(TvHittestInfo, h_item), &mut bytes)?;
+        let h_item = usize::from_ne_bytes(bytes) as *mut c_void;
+        Ok(if h_item.is_null() { None } else { Some(h_item as usize) })
     }
 
     pub fn texto(&self, item: usize) -> Result<String, String> {
@@ -388,9 +420,12 @@ impl ArbolRemoto {
             c_children: 0,
             l_param: 0,
         };
-        self.escribir_struct(OFF_ITEM, &peticion)?;
+        self.escribir_item(&peticion)?;
         self.escribir(OFF_TEXTO, &vec![0u8; 1024])?;
-        self.mensaje(TVM_GETITEMW, 0, (self.memoria as usize + OFF_ITEM) as isize)?;
+        let ok = self.mensaje(TVM_GETITEMW, 0, (self.memoria as usize + OFF_ITEM) as isize)?;
+        if ok == 0 {
+            return Err("No pude leer el texto de la fila del índice (TVM_GETITEMW devolvió 0).".to_string());
+        }
         let mut datos = vec![0u8; 1024];
         self.leer(OFF_TEXTO, &mut datos)?;
         let u16s: Vec<u16> = datos
@@ -427,13 +462,18 @@ impl Drop for ArbolRemoto {
 unsafe impl Send for ArbolRemoto {}
 
 fn es_64bits(proceso: HANDLE) -> bool {
-    // IsWow64Process: false = nativo de 64 bits (y también 32 bits nativo… hay
-    // que distinguir por el proceso actual: si somos 64 bits y él no lo es
-    // en modo Wow64, es el de 32). Para el caso real (Sumatra 64) basta.
+    // IsWow64Process: true = proceso de 32 bits sobre Windows de 64. El
+    // proceso actual debe ser de 64 bits (los tamaños de las estructuras
+    // remotas son los de x64); si IsWow64Process falla, no se da por bueno.
     use windows::Win32::System::Threading::IsWow64Process;
+    if std::mem::size_of::<usize>() != 8 {
+        return false;
+    }
     let mut wow = windows::core::BOOL(0);
-    let ok = unsafe { IsWow64Process(proceso, &mut wow) };
-    !(ok.is_ok() && wow.as_bool())
+    match unsafe { IsWow64Process(proceso, &mut wow) } {
+        Ok(()) => !wow.as_bool(),
+        Err(_) => false,
+    }
 }
 
 /// Título de la ventana de Sumatra («archivo.epub - [Título] - SumatraPDF»).

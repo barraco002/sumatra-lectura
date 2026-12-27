@@ -351,6 +351,9 @@ fn desregistrar_atajos(hwnd: HWND) {
     }
     ATAJOS_POR_GANCHO.store(0, Ordering::Relaxed);
     ATAJOS_PENDIENTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // Una tecla tragada cuyo key-up iba por el gancho se quedaría atascada
+    // y el siguiente key-down de esa tecla se tragaría sin Ctrl+Alt.
+    TECLA_TRAGADA.store(0, Ordering::Relaxed);
     desinstalar_teclado();
 }
 
@@ -604,6 +607,7 @@ fn instalar_teclado() -> bool {
 }
 
 fn desinstalar_teclado() {
+    TECLA_TRAGADA.store(0, Ordering::Relaxed);
     if let Some(h) = HOOK_TECLADO.lock().unwrap_or_else(|e| e.into_inner()).take() {
         unsafe {
             let _ = UnhookWindowsHookEx(h.0);
@@ -833,7 +837,10 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             } else {
                 let nueva = crate::arbol_sumatra::hw(lparam.0 as usize);
                 let es_propia = !nueva.is_invalid() && pid_de_ventana(nueva) == std::process::id();
-                if !es_propia && !MENU_ABIERTO.load(Ordering::Relaxed) {
+                // Fuera de Sumatra (o de nuestras ventanas) los atajos se
+                // sueltan también si hay un menú pendiente: si no, Ctrl+Alt+C
+                // en otra app se lo comería nuestro WM_HOTKEY.
+                if !es_propia {
                     desregistrar_atajos(hwnd);
                 }
             }
@@ -857,11 +864,20 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         }
         WM_POWERBROADCAST => {
             // PBT_APMRESUMEAUTOMATIC (0x12): tras suspensión/hibernación el
-            // gancho puede haberse perdido; solo entonces se reinstala.
-            if wparam.0 == 0x12 && !PAUSADO.load(Ordering::Relaxed)
-                && instalar_hook() {
+            // gancho puede haberse perdido; solo entonces se reinstala. Si
+            // falla, se marca el error para que el mantenimiento lo reintente
+            // (antes el fallo se ignoraba y el clic derecho quedaba muerto).
+            if wparam.0 == 0x12 && !PAUSADO.load(Ordering::Relaxed) {
+                if instalar_hook() {
+                    GANCHO_EN_ERROR.store(false, Ordering::Relaxed);
+                    crate::bandeja::cambiar_paleta(crate::icono::Paleta::Verde);
                     crate::registro::registrar("gancho reinstalado tras reanudar");
+                } else {
+                    GANCHO_EN_ERROR.store(true, Ordering::Relaxed);
+                    crate::bandeja::cambiar_paleta(crate::icono::Paleta::Error);
+                    crate::registro::registrar("error: no pude reinstalar el gancho tras reanudar");
                 }
+            }
             LRESULT(1)
         }
         x if x == WM_SHOW_MENU => {
@@ -1291,6 +1307,11 @@ fn tarea_anticlick(x: i32, y: i32, arbol_usize: usize, raiz_usize: usize, gen: u
     // El menú lo muestra el hilo del bucle de mensajes (como en el kit
     // Python): el trabajador deja los datos y pide la ventana por mensaje.
     // Devuelve true si el menú quedó pendiente en el bucle.
+    // Un clic ya superado por otro (pausa, reinicio o un clic más nuevo) no
+    // publica su menú: sustituiría al del clic vigente.
+    if GENERACION.load(Ordering::Relaxed) != gen {
+        return false;
+    }
     {
         let mut pendiente = PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner());
         // Un menú aún sin mostrar no se pisa (saldría otro menú inesperado al
@@ -1303,16 +1324,26 @@ fn tarea_anticlick(x: i32, y: i32, arbol_usize: usize, raiz_usize: usize, gen: u
         }
         *pendiente = Some(PendingMenu { x, y, ruta: ruta.clone(), entradas: entradas.clone(), indice, gen, creado: ahora_ms() });
     }
-    // La caducidad cuenta desde que el menú se pide, no desde el clic: un
-    // libro lento no debe hacer que un segundo clic pise a este.
-    if GENERACION.load(Ordering::Relaxed) == gen {
-        MENU_DESDE.store(ahora_ms(), Ordering::Relaxed);
+    // Pudo invalidarse entre la comprobación y el depósito (pausa/reinicio).
+    if GENERACION.load(Ordering::Relaxed) != gen {
+        let mut pendiente = PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner());
+        if pendiente.as_ref().is_some_and(|p| p.gen == gen) {
+            pendiente.take();
+        }
+        return false;
     }
+    // La caducidad cuenta desde que el menú se pide, no desde el clic: un
+    // libro lento no debe hacer que un segundo clic pise a este. Y el menú
+    // vuelve a quedar ocupado: el vigilante pudo haber caducado la espera
+    // durante una tarea lenta (>20 s) y un clic nuevo abriría un segundo popup.
+    MENU_DESDE.store(ahora_ms(), Ordering::Relaxed);
+    MENU_ABIERTO.store(true, Ordering::Relaxed);
     let destino = DAEMON_HWND.load(Ordering::Relaxed);
     let enviado = destino != 0
         && unsafe { PostMessageW(Some(crate::arbol_sumatra::hw(destino)), WM_SHOW_MENU, WPARAM(0), LPARAM(0)) }.is_ok();
     if !enviado {
         PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner()).take();
+        liberar_menu(gen);
         avisar_error("No pude abrir el menú contextual".into());
     }
     enviado

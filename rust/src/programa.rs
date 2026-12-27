@@ -140,7 +140,10 @@ pub fn registrado_en(base: &str, exe: &Path) -> bool {
     let asociaciones = format!("{base}\\SumatraLibra\\Capabilities\\FileAssociations");
     [progid, app]
         .iter()
-        .all(|k| crate::entorno::registro_texto(HKEY_CURRENT_USER, k, None).as_deref() == Some(esperado.as_str()))
+        .all(|k| {
+            crate::entorno::registro_texto(HKEY_CURRENT_USER, k, None)
+                .is_some_and(|v| v.eq_ignore_ascii_case(&esperado))
+        })
         && EXTENSIONES.iter().all(|ext| {
             crate::entorno::registro_texto(HKEY_CURRENT_USER, &asociaciones, Some(ext)).as_deref() == Some(PROGID)
         })
@@ -170,6 +173,9 @@ mod pruebas {
         let icono = Path::new(r"D:\kit\SumatraLibra.exe");
         registrar_en(&base, exe, icono).unwrap();
         assert!(registrado_en(&base, exe));
+        // Windows no distingue mayúsculas en rutas: la misma ruta con otra
+        // caja sigue estando registrada.
+        assert!(registrado_en(&base, Path::new(r"d:\KIT\Sumatra-Libra.EXE")));
         assert!(!registrado_en(&base, Path::new(r"D:\otro\sumatra-libra.exe")));
         assert_eq!(
             crate::entorno::registro_texto(

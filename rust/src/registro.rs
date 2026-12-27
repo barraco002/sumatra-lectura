@@ -41,7 +41,8 @@ const LIMITE_LOG_BYTES: u64 = 512 * 1024;
 static FALLO_LOG_ANUNCIADO: AtomicBool = AtomicBool::new(false);
 
 fn sanitizar(mensaje: &str) -> String {
-    mensaje.replace('\n', " | ")
+    // También los \r sueltos: si no, un mensaje puede partir la línea del log.
+    mensaje.replace('\r', " | ").replace('\n', " | ")
 }
 
 fn debe_rotar(len: u64) -> bool {
@@ -84,7 +85,11 @@ fn registrar_en(ruta: &Path, fecha_hora: &str, pid: u32, mensaje: &str) -> bool 
         return false;
     };
     let linea = formatear_linea(fecha_hora, pid, &sanitizar(mensaje));
-    writeln!(f, "{linea}").is_ok() && f.flush().is_ok()
+    // Una sola escritura con su salto: writeln! hace dos WriteFile y con dos
+    // procesos escribiendo a la vez las líneas se podían intercalar.
+    let mut datos = linea.into_bytes();
+    datos.push(b'\n');
+    f.write_all(&datos).is_ok() && f.flush().is_ok()
 }
 
 /// Registra un suceso en el log. Devuelve true si la línea se escribió (en
@@ -149,6 +154,17 @@ mod pruebas {
         assert!(registrar_en(&ruta, "2026-12-12 03:04:05", 4242, "hola\nmundo"));
         let contenido = std::fs::read_to_string(&ruta).expect("leer el log");
         assert_eq!(contenido, "2026-12-12 03:04:05 pid=4242 hola | mundo\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registrar_en_sanitiza_retorno_de_carro() {
+        let dir = dir_temporal("cr");
+        let ruta = dir.join("prueba.log");
+        assert!(registrar_en(&ruta, "2026-12-12 03:04:05", 1, "uno\rdos\r\ntres"));
+        let contenido = std::fs::read_to_string(&ruta).expect("leer el log");
+        assert_eq!(contenido, "2026-12-12 03:04:05 pid=1 uno | dos |  | tres\n");
+        assert_eq!(contenido.lines().count(), 1, "todo en una sola línea: {contenido:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -752,17 +752,48 @@ pub fn crear_clon(kit_dir: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "no encuentro assets/sumatra-libra.ico para el clon".to_string())?;
     let ico = std::fs::read(&ico_path)
         .map_err(|e| format!("no pude leer {}: {e}", ico_path.display()))?;
+    // El .ico se valida antes de tocar nada (parsear_ico dentro de
+    // reemplazar_icono); además el clon se arma en un temporal junto al
+    // destino y solo se pone en su sitio si TODO salió bien: si falla la
+    // copia o el icono, el clon bueno anterior queda intacto.
+    let imagenes = parsear_ico(&ico)?;
+    if imagenes.is_empty() {
+        return Err("el .ico de Sumatra Libra no trae imágenes".to_string());
+    }
     std::fs::create_dir_all(kit_dir).map_err(|e| format!("no pude crear {}: {e}", kit_dir.display()))?;
     let destino = ruta_clon(kit_dir);
-    std::fs::copy(&fuente, &destino).map_err(|e| {
-        format!(
+    let temporal = kit_dir.join(format!(".SumatraLibra.exe.tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&temporal);
+    if let Err(e) = std::fs::copy(&fuente, &temporal) {
+        let _ = std::fs::remove_file(&temporal);
+        return Err(format!(
             "no pude copiar {} a {} (si el clon está abierto, ciérralo): {e}",
             fuente.display(),
             destino.display()
-        )
-    })?;
-    reemplazar_icono(&destino, &ico)?;
+        ));
+    }
+    if let Err(e) = reemplazar_icono(&temporal, &ico) {
+        let _ = std::fs::remove_file(&temporal);
+        return Err(e);
+    }
+    if let Err(e) = reemplazar_archivo(&temporal, &destino) {
+        let _ = std::fs::remove_file(&temporal);
+        return Err(format!(
+            "no pude reemplazar {} (si el clon está abierto, ciérralo): {e}",
+            destino.display()
+        ));
+    }
     Ok(destino)
+}
+
+/// Mueve `origen` sobre `destino` (reemplazándolo) en el mismo volumen.
+fn reemplazar_archivo(origen: &Path, destino: &Path) -> Result<(), String> {
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+    use windows::core::PCWSTR;
+    let o: Vec<u16> = origen.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let d: Vec<u16> = destino.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { MoveFileExW(PCWSTR(o.as_ptr()), PCWSTR(d.as_ptr()), MOVEFILE_REPLACE_EXISTING) }
+        .map_err(|e| e.to_string())
 }
 
 /// Crea/actualiza el clon con icono verde y todos los accesos gestionados.

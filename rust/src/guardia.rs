@@ -265,6 +265,29 @@ fn elegir_libro(
             }
             return Some(exacta.to_path_buf());
         }
+        // Homónimo exacto: la ruta de la línea de comandos tiene el mismo
+        // nombre de archivo que el título pero no estaba en el historial. Una
+        // única candidata del historial con ese nombre sería OTRO libro: no
+        // debe ganarle (p. ej. se abrió por doble clic D:\B\Libro.epub y el
+        // historial solo conoce D:\A\Libro.epub). Con varias candidatas,
+        // decide Restart Manager si señala la exacta; si no, no se elige.
+        let homonima = nombre_titulo.is_some_and(|n| n.eq_ignore_ascii_case(&nombre(exacta)));
+        if homonima {
+            if let Some(rm) = por_restart_manager {
+                if crate::entorno::misma_ruta(rm, exacta) {
+                    if !titulos.is_empty() {
+                        crate::entorno::marcar_homonimos(exacta, titulos.len() + 1);
+                    }
+                    return Some(exacta.to_path_buf());
+                }
+            }
+            if titulos.len() <= 1 {
+                if titulos.len() == 1 {
+                    crate::entorno::marcar_homonimos(exacta, 2);
+                }
+                return Some(exacta.to_path_buf());
+            }
+        }
         if titulos.len() == 1 {
             return Some(titulos[0].clone());
         }
@@ -660,15 +683,26 @@ pub fn rescatar(hwnd_usize: usize, segundos_previos: u64) -> u8 {
     // delante); hace falta que la ventana responda hace RECUPERADA_CLIC.
     let recuperada = !colgada(hwnd)
         && respondiendo.get().is_some_and(|d| d.elapsed() >= RECUPERADA_CLIC);
-    if !viva(hwnd) || recuperada || pid_de(hwnd) != pid {
+    // Si Sumatra se cerró solo mientras el usuario leía el aviso, no hay nada
+    // que terminar: la alternativa elegida (PDF/calibre) se abre igual.
+    let ya_muerta = !viva(hwnd);
+    if recuperada || (!ya_muerta && pid_de(hwnd) != pid) {
         crate::registro::registrar("vigía: Sumatra volvió a responder antes de cerrarlo; no hago nada");
         return 0;
     }
-    if let Err(e) = terminar(pid) {
-        crate::registro::registrar(&format!("error: no pude cerrar Sumatra (pid {pid}): {e}"));
-        return 1;
+    if ya_muerta {
+        crate::registro::registrar(&format!("vigía: Sumatra (pid {pid}) ya se había cerrado; abro la alternativa pedida"));
+    } else {
+        if let Err(e) = terminar(pid) {
+            crate::registro::registrar(&format!("error: no pude cerrar Sumatra (pid {pid}): {e}"));
+            avisar_fallo_de_apertura(
+                "No pude cerrar Sumatra",
+                &format!("{e}\n\nSumatra sigue abierta y sin responder; ciérrala desde el Administrador de tareas."),
+            );
+            return 1;
+        }
+        crate::registro::registrar(&format!("vigía: Sumatra (pid {pid}) cerrado a pedido del usuario"));
     }
-    crate::registro::registrar(&format!("vigía: Sumatra (pid {pid}) cerrado a pedido del usuario"));
     let elegido = alternativas.iter().find(|a| {
         matches!((a, accion), (Alternativa::Pdf(_), ID_PDF) | (Alternativa::Calibre(_), ID_CALIBRE))
     });
@@ -722,6 +756,24 @@ mod pruebas {
             elegir_libro(Some(&otro), std::slice::from_ref(&nuevo), None, Some("Libro.epub")).as_deref(),
             Some(nuevo.as_path())
         );
+        // Homónimo exacto (mismo nombre que el título) que NO está en el
+        // historial: no le gana la única candidata del historial, que es otro
+        // libro con el mismo nombre en otra carpeta.
+        let exacta_b = PathBuf::from(r"D:\carpeta-b-linea13\Libro.epub");
+        assert_eq!(
+            elegir_libro(Some(&exacta_b), std::slice::from_ref(&nuevo), None, Some("Libro.epub")).as_deref(),
+            Some(exacta_b.as_path())
+        );
+        assert!(crate::entorno::nota_homonimos(&exacta_b).contains("hay 2 libros"));
+        // Con varias candidatas y la exacta homónima fuera de ellas: si
+        // Restart Manager la señala, gana; si no, no se elige ninguna.
+        let tercero = PathBuf::from(r"D:\carpeta-d-linea13\Libro.epub");
+        let candidatas = [nuevo.clone(), viejo.clone()];
+        assert_eq!(
+            elegir_libro(Some(&tercero), &candidatas, Some(&tercero), Some("Libro.epub")).as_deref(),
+            Some(tercero.as_path())
+        );
+        assert_eq!(elegir_libro(Some(&tercero), &candidatas, None, Some("Libro.epub")), None);
         // Sin candidatas y con el nombre del título coincidiendo con la exacta: vale la exacta.
         assert_eq!(
             elegir_libro(Some(&viejo), &[], None, Some("Libro.epub")).as_deref(),

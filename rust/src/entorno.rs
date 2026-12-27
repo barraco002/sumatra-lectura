@@ -39,7 +39,7 @@ pub fn lanzar_suelto<S: AsRef<std::ffi::OsStr>>(exe: &Path, args: &[S]) -> std::
 pub(crate) fn registro_texto(hkey: windows::Win32::System::Registry::HKEY, ruta: &str, valor: Option<&str>) -> Option<String> {
     use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
     use windows::core::PCWSTR;
-    let mut buf = vec![0u16; 1024];
+    let mut buf = vec![0u16; 16384];
     let mut tam = (buf.len() * 2) as u32;
     let ruta_w: Vec<u16> = ruta.encode_utf16().chain(std::iter::once(0)).collect();
     let valor_w: Vec<u16> = match valor {
@@ -85,6 +85,16 @@ pub fn sumatra_instalado() -> Option<PathBuf> {
         }
         if let Some(p) = registro_texto(hk, r"Software\Microsoft\Windows\CurrentVersion\App Paths\SumatraPDF.exe", None) {
             candidatos.push(PathBuf::from(p));
+        }
+    }
+    // Un SumatraPDF de 32 bits instala su registro bajo WOW6432Node.
+    for (ruta, valor) in [
+        (r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\SumatraPDF", Some("InstallLocation")),
+        (r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\SumatraPDF.exe", None),
+    ] {
+        if let Some(dato) = registro_texto(HKEY_LOCAL_MACHINE, ruta, valor) {
+            let exe = if valor.is_some() { Path::new(&dato).join("SumatraPDF.exe") } else { PathBuf::from(dato) };
+            candidatos.push(exe);
         }
     }
     for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
@@ -263,9 +273,11 @@ pub fn nombre_en_titulo(titulo: &str) -> Option<String> {
     if nombre.is_empty() { None } else { Some(nombre.to_string()) }
 }
 
-/// ¿Dos rutas nombran al mismo archivo en Windows (sin importar mayúsculas)?
+/// ¿Dos rutas nombran al mismo archivo en Windows (sin importar mayúsculas,
+/// también fuera de ASCII: «Corazón.epub» y «CORAZÓN.EPUB»)?
 pub(crate) fn misma_ruta(a: &Path, b: &Path) -> bool {
     a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+        || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 /// Las rutas sin duplicados (la misma ruta repetida cuenta una sola vez).
@@ -405,8 +417,11 @@ pub fn version_de(exe: &Path) -> Option<(u16, u16, u16, u16)> {
         return None;
     }
     // VS_FIXEDFILEINFO: dwFileVersionMS en el desplazamiento 8, LS en el 12.
-    let campos = unsafe { std::slice::from_raw_parts(puntero as *const u32, 13) };
-    let (ms, ls) = (campos[2], campos[3]);
+    // Lectura sin alinear: el puntero de VerQueryValueW apunta dentro del
+    // búfer de bytes y no hay garantía de alineación a 4.
+    let base = puntero as *const u8;
+    let leer_u32 = |desplazamiento: usize| unsafe { std::ptr::read_unaligned(base.add(desplazamiento) as *const u32) };
+    let (ms, ls) = (leer_u32(8), leer_u32(12));
     Some(((ms >> 16) as u16, ms as u16, (ls >> 16) as u16, ls as u16))
 }
 
@@ -499,6 +514,13 @@ mod pruebas {
             rutas_en_ajustes(t),
             vec![r"D:\libros\Autora - Libro.epub".to_string(), r"C:\a.pdf".to_string()]
         );
+    }
+
+    #[test]
+    fn rutas_iguales_sin_distinguir_mayusculas_ni_tildes() {
+        assert!(misma_ruta(Path::new(r"D:\libros\Corazón.epub"), Path::new(r"d:\LIBROS\CORAZÓN.EPUB")));
+        assert!(misma_ruta(Path::new(r"D:\Libro.epub"), Path::new(r"d:\libro.EPUB")));
+        assert!(!misma_ruta(Path::new(r"D:\a\Libro.epub"), Path::new(r"D:\b\Libro.epub")));
     }
 
     #[test]

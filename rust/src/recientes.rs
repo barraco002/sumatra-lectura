@@ -122,7 +122,7 @@ pub fn rutas_sumatra(kit_dir: Option<&Path>) -> Vec<PathBuf> {
         let Some(texto) = crate::entorno::leer_ajustes(&ajustes) else { continue };
         for r in crate::entorno::rutas_en_ajustes(&texto) {
             let p = PathBuf::from(r);
-            if p.is_file() && !rutas.contains(&p) {
+            if p.is_file() && !rutas.iter().any(|x| crate::entorno::misma_ruta(x, &p)) {
                 rutas.push(p);
             }
         }
@@ -151,7 +151,9 @@ pub fn recientes(kit_dir: Option<&Path>) -> Vec<Reciente> {
         }
     }
     for rec in rutas_calibre(None) {
-        if !rec.ruta.is_file() {
+        // Una ruta relativa del JSON se resolvería contra el directorio de
+        // trabajo del proceso, no contra la carpeta del libro: fuera.
+        if !rec.ruta.is_absolute() || !rec.ruta.is_file() {
             continue;
         }
         let clave = rec.ruta.to_string_lossy().to_lowercase();

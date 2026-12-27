@@ -103,24 +103,36 @@ pub fn hicon_desde_paleta_tam(tam: u32, paleta: crate::icono::Paleta) -> Option<
             destino[i * 4 + 2] = s[0];
             destino[i * 4 + 3] = s[3];
         }
-        let mut info_mascara: BITMAPINFO = std::mem::zeroed();
-        info_mascara.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: tam_i,
-            biHeight: tam_i,
-            biPlanes: 1,
-            biBitCount: 1,
-            biCompression: 0,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
+        // La máscara es un DIB de 1 bpp: con biClrUsed=0 GDI lee DOS entradas
+        // de paleta (8 bytes). Un BITMAPINFO normal solo trae una (4 bytes) y
+        // se leerían 4 bytes de más de la pila.
+        #[allow(non_snake_case)]
+        #[repr(C)]
+        struct BitmapinfoMascara {
+            bmiHeader: BITMAPINFOHEADER,
+            bmiColors: [windows::Win32::Graphics::Gdi::RGBQUAD; 2],
+        }
+        let mut info_mascara = BitmapinfoMascara {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: tam_i,
+                biHeight: tam_i,
+                biPlanes: 1,
+                biBitCount: 1,
+                biCompression: 0,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: std::mem::zeroed(),
         };
         let borrar = |h: HBITMAP| {
             let _ = windows::Win32::Graphics::Gdi::DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(h.0));
         };
-        let Ok(mascara) = CreateDIBSection(None, &info_mascara, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        let info_mascara_ptr = (&mut info_mascara as *mut BitmapinfoMascara) as *const BITMAPINFO;
+        let Ok(mascara) = CreateDIBSection(None, info_mascara_ptr, DIB_RGB_COLORS, &mut bits, None, 0) else {
             borrar(color);
             return None;
         };
@@ -193,8 +205,15 @@ pub fn cambiar_paleta(paleta: crate::icono::Paleta) {
     let mut nid = nid_base(crate::arbol_sumatra::hw(estado.hwnd));
     nid.uFlags = NIF_ICON;
     nid.hIcon = nuevo;
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    // Si Explorer no acepta el cambio (ocupado, reiniciándose), el icono
+    // viejo sigue siendo suyo: no se destruye; se destruye el nuevo.
+    if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool() {
+        drop(guard);
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+            let _ = DestroyIcon(nuevo);
+        }
+        return;
     }
     let viejo = std::mem::replace(&mut estado.icono, IconoSeguro(nuevo));
     drop(guard);
