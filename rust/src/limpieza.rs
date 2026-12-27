@@ -26,14 +26,11 @@ pub fn limpiar_texto(texto: &str) -> String {
     s
 }
 
+/// Letra minúscula que puede formar parte de una palabra partida al final de
+/// línea (cualquier alfabeto: antes solo a-z y las vocales españolas, así que
+/// «élève-\ntes» o «català-\nment» no se unían).
 fn es_minuscula_guion(c: char) -> bool {
-    c.is_lowercase()
-        && matches!(
-            c,
-            'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i' | 'j' | 'k' | 'l' | 'm' | 'n' | 'o'
-                | 'p' | 'q' | 'r' | 's' | 't' | 'u' | 'v' | 'w' | 'x' | 'y' | 'z' | 'á' | 'é'
-                | 'í' | 'ó' | 'ú' | 'ü' | 'ñ'
-        )
+    c.is_alphabetic() && c.is_lowercase()
 }
 
 /// PDFium no entrega el guion de partición como «-»: lo cambia por una marca
@@ -288,6 +285,10 @@ mod pruebas {
         assert_eq!(unir_guiones("psí\u{fffe}quica"), "psíquica");
         assert_eq!(unir_guiones("Jean\u{2}\nPaul"), "Jean-\nPaul");
         assert_eq!(marcas_a_guion("mez\u{2}\nclaban"), "mez-\nclaban");
+        // Letras con diacríticos de otros idiomas también se unen.
+        assert_eq!(unir_guiones("élève-\ntes"), "élèvetes");
+        assert_eq!(unir_guiones("català-\nment"), "catalàment");
+        assert_eq!(unir_guiones("palabra-\n123"), "palabra-\n123");
     }
 
     #[test]
@@ -344,5 +345,26 @@ mod pruebas {
         // Un número suelto que no sigue a la página se queda.
         let raras = vec!["A\n3".to_string(), "B\n3".to_string(), "C\n9".to_string()];
         assert_eq!(quitar_repetidos(&raras, &[]), raras);
+    }
+
+    #[test]
+    fn titulo_protegido_con_numero_correlativo_no_se_quita() {
+        // «Capítulo 1..3» en páginas consecutivas avanza igual que la página,
+        // pero es el título de un marcador del rango: se conserva.
+        let letras = ["Uno", "Dos", "Tres", "Cuatro"];
+        let paginas: Vec<String> = (0..4)
+            .map(|n| format!("Capítulo {}\nCuerpo {}.\nCierre {}.", n + 1, letras[n], letras[n]))
+            .collect();
+        let protegidos = vec![
+            "Capítulo 1".to_string(),
+            "Capítulo 2".to_string(),
+            "Capítulo 3".to_string(),
+            "Capítulo 4".to_string(),
+        ];
+        let limpias = quitar_repetidos(&paginas, &protegidos);
+        assert_eq!(limpias, paginas, "los títulos protegidos no se quitan aunque avancen con la página");
+        // Sin protección, el mismo patrón sí se detecta como numeración.
+        let sin = quitar_repetidos(&paginas, &[]);
+        assert!(sin.iter().all(|p| !p.starts_with("Capítulo")), "{sin:?}");
     }
 }

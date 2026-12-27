@@ -19,11 +19,59 @@ fn encabezado_md(linea: &str) -> Option<(u32, String)> {
     if !resto.starts_with(|c: char| c.is_whitespace()) && !resto.is_empty() {
         return None;
     }
-    let titulo = resto.trim().trim_end_matches('#').trim();
+    let mut titulo = resto.trim();
+    // Cierre ATX: solo los «#» finales precedidos de espacio («## Título ##»
+    // → «Título»); un «#» pegado a la última palabra es parte del título
+    // («# Curso de C#» no se convierte en «Curso de C»).
+    loop {
+        let sin = titulo.trim_end_matches('#');
+        if sin.len() == titulo.len() {
+            break;
+        }
+        if sin.is_empty() {
+            titulo = "";
+            break;
+        }
+        if !sin.ends_with(|c: char| c.is_whitespace()) {
+            break;
+        }
+        titulo = sin.trim_end();
+    }
     if titulo.is_empty() {
         None
     } else {
         Some(((nivel - 1) as u32, titulo.to_string()))
+    }
+}
+
+/// Estado de una valla de bloque de código Markdown: la abre una línea de
+/// tres o más `` ` `` o `~` (con o sin lenguaje detrás) y la cierra solo la
+/// misma clase de carácter, de longitud igual o mayor y sin texto detrás.
+/// Devuelve true si la línea es el delimitador (abre o cierra).
+fn revisar_valla(valla: &mut Option<(char, usize)>, linea: &str) -> bool {
+    let t = linea.trim_start();
+    let primero = match t.chars().next() {
+        Some(c @ ('`' | '~')) => c,
+        _ => return false,
+    };
+    let n = t.chars().take_while(|&c| c == primero).count();
+    match *valla {
+        None => {
+            if n >= 3 {
+                *valla = Some((primero, n));
+                true
+            } else {
+                false
+            }
+        }
+        Some((c, largo)) => {
+            if primero == c && n >= largo && t[n..].trim().is_empty() {
+                *valla = None;
+                true
+            } else {
+                false
+            }
+        }
     }
 }
 
@@ -40,7 +88,7 @@ const ORDINALES: &[&str] = &[
 
 /// «CAPÍTULO 1», «Parte I», «Libro segundo»… pero no prosa como «parte de la casa».
 pub fn parece_encabezado(linea: &str) -> bool {
-    if linea.chars().count() >= 120 || linea.trim_end().ends_with('.') {
+    if linea.chars().count() >= 120 {
         return false;
     }
     let recortada = linea.trim_start();
@@ -60,27 +108,26 @@ pub fn parece_encabezado(linea: &str) -> bool {
     if resto.is_empty() {
         return true;
     }
+    let termina_punto = linea.trim_end().ends_with('.');
     let primero = resto.split_whitespace().next().unwrap_or("").trim_matches(|c| matches!(c, '.' | ',' | ':' | ';'));
     let primero_ok = primero.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
         || ORDINALES.contains(&crate::limpieza::sin_tildes(primero).as_str());
     if primero_ok {
-        return true;
+        // «CAPÍTULO 1.» o «Parte I.» son encabezado; «Capítulo 1 fue el
+        // mejor.» es prosa con punto final y no.
+        return !(termina_punto && resto.split_whitespace().count() > 1);
     }
     let tiene_mayus = resto.chars().any(|c| c.is_alphabetic() && c.is_uppercase());
     let todo_mayus = resto.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase());
-    tiene_mayus && todo_mayus
+    tiene_mayus && todo_mayus && !termina_punto
 }
 
 pub fn entradas_texto(ruta: &Path) -> Result<Vec<Entrada>, String> {
     let lineas: Vec<String> = leer_texto(ruta)?.lines().map(|s| s.to_string()).collect();
     let mut marcas: Vec<(u32, String, usize)> = Vec::new();
-    let mut en_codigo = false;
+    let mut valla: Option<(char, usize)> = None;
     for (n, linea) in lineas.iter().enumerate() {
-        if linea.trim_start().starts_with("```") || linea.trim_start().starts_with("~~~") {
-            en_codigo = !en_codigo;
-            continue;
-        }
-        if en_codigo {
+        if revisar_valla(&mut valla, linea) || valla.is_some() {
             continue;
         }
         if let Some((nivel, titulo)) = encabezado_md(linea) {
@@ -112,15 +159,24 @@ pub fn texto_capitulo_texto(ruta: &Path, entradas: &[Entrada], i: usize, incluir
     let hasta = super::cierre(entradas, i, incluir_hijos, |_| true)
         .map(|e| match e.destino { Destino::Linea(n) => n, _ => lineas.len() })
         .unwrap_or(lineas.len());
+    if ini >= lineas.len() {
+        if ini == 0 {
+            return Ok(con_titulo(&entradas[i].titulo, ""));
+        }
+        return Err(format!(
+            "«{}» cambió desde que se leyó su índice; vuelve a abrirlo.",
+            ruta.display()
+        ));
+    }
+    let fin = hasta.min(lineas.len()).max(ini);
     let mut cuerpo: Vec<String> = Vec::new();
-    let mut en_codigo = false;
-    for linea in &lineas[ini..hasta.min(lineas.len())] {
-        if linea.trim_start().starts_with("```") || linea.trim_start().starts_with("~~~") {
-            en_codigo = !en_codigo;
+    let mut valla: Option<(char, usize)> = None;
+    for linea in &lineas[ini..fin] {
+        if revisar_valla(&mut valla, linea) || valla.is_some() {
             cuerpo.push(linea.clone());
             continue;
         }
-        match if en_codigo { None } else { encabezado_md(linea) } {
+        match encabezado_md(linea) {
             Some((_, titulo)) => cuerpo.push(titulo),
             None => cuerpo.push(linea.clone()),
         }
@@ -184,5 +240,38 @@ mod pruebas {
         assert!(parece_encabezado("Capítulo primero"));
         assert!(!parece_encabezado("Capítulo 1 fue el mejor."));
         assert!(!parece_encabezado("parte de la casa estaba vacía"));
+        // Un punto final no quita el encabezado si es «Palabra + número/ordinal».
+        assert!(parece_encabezado("CAPÍTULO 1."));
+        assert!(parece_encabezado("Parte I."));
+        assert!(!parece_encabezado("PARTE DE LA CASA ESTABA VACÍA."));
+    }
+
+    #[test]
+    fn markdown_almohadilla_final_no_se_come_el_titulo() {
+        assert_eq!(encabezado_md("# Curso de C#"), Some((0, "Curso de C#".to_string())));
+        assert_eq!(encabezado_md("## Título ##"), Some((1, "Título".to_string())));
+        assert_eq!(encabezado_md("### Cierre ###  "), Some((2, "Cierre".to_string())));
+        assert_eq!(encabezado_md("# ###"), None);
+    }
+
+    #[test]
+    fn valla_mas_larga_no_se_cierra_con_tres() {
+        let md = b"# Uno\n\n````markdown\n```\n# no es capitulo\n```\n````\n\n# Dos\n";
+        let ruta = temporal("valla-larga.md", md);
+        let e = entradas_texto(&ruta).unwrap();
+        assert_eq!(e.iter().map(|x| x.titulo.as_str()).collect::<Vec<_>>(), vec!["Uno", "Dos"]);
+        assert!(texto_capitulo_texto(&ruta, &e, 0, true).unwrap().contains("# no es capitulo"));
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn archivo_acortado_no_entra_en_panico() {
+        let ruta = temporal("se-acorta.md", b"# Uno\n\nTexto.\n# Dos\n\nMas.\n");
+        let e = entradas_texto(&ruta).unwrap();
+        // El archivo cambia (se acorta) entre leer el índice y copiar.
+        std::fs::write(&ruta, b"# Uno\n").unwrap();
+        let r = texto_capitulo_texto(&ruta, &e, 1, true);
+        assert!(r.is_err(), "fuera de rango tras acortarse: {r:?}");
+        let _ = std::fs::remove_file(&ruta);
     }
 }

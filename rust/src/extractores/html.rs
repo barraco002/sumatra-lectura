@@ -57,14 +57,24 @@ pub fn entidad_con_nombre(nombre: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+/// Carácter de una referencia numérica HTML (`&#128;`…): C1 (0x80–0x9F) se
+/// mapea como windows-1252 y 0/sures/inválidos dan U+FFFD, como el navegador.
+fn caracter_numerico(codigo: u32) -> char {
+    match codigo {
+        0 | 0xD800..=0xDFFF | 0x110000.. => '\u{FFFD}',
+        0x80..=0x9F => crate::entorno::cp1252_char(codigo as u8),
+        n => char::from_u32(n).unwrap_or('\u{FFFD}'),
+    }
+}
+
 /// Decodifica `&nombre;`, `&#123;` y `&#x1F;`. Devuelve None si no se reconoce.
 pub fn decodificar_entidad(entidad: &str) -> Option<String> {
     let interior = entidad.trim().trim_start_matches('&').trim_end_matches(';');
     if let Some(num) = interior.strip_prefix("#x").or_else(|| interior.strip_prefix("#X")) {
-        return u32::from_str_radix(num, 16).ok().and_then(char::from_u32).map(|c| c.to_string());
+        return u32::from_str_radix(num, 16).ok().map(|c| caracter_numerico(c).to_string());
     }
     if let Some(num) = interior.strip_prefix('#') {
-        return num.parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string());
+        return num.parse::<u32>().ok().map(|c| caracter_numerico(c).to_string());
     }
     entidad_con_nombre(interior)
 }
@@ -77,7 +87,8 @@ pub fn decodificar_entidades(texto: &str) -> String {
     while i < chars.len() {
         if chars[i] == '&' {
             let mut j = i + 1;
-            while j < chars.len() && j - i <= 12 && (chars[j].is_alphanumeric() || chars[j] == '#') {
+            // El nombre de entidad HTML más largo tiene 31 letras.
+            while j < chars.len() && j - i <= 32 && (chars[j].is_alphanumeric() || chars[j] == '#') {
                 j += 1;
             }
             if j < chars.len() && chars[j] == ';' && j > i + 1 {
@@ -116,10 +127,15 @@ struct Lector {
     bloques: Vec<Bloque>,
     actual: Vec<String>,
     encabezado: Option<u32>,
-    saltar: usize,
+    /// Etiquetas abiertas que se saltan (head/script/style), en orden.
+    saltar: Vec<String>,
 }
 
 impl Lector {
+    fn saltando(&self) -> bool {
+        !self.saltar.is_empty()
+    }
+
     fn cerrar(&mut self) {
         let texto = colapsar(&self.actual.concat());
         if !texto.is_empty() {
@@ -129,11 +145,19 @@ impl Lector {
     }
 
     fn abrir(&mut self, tag: &str) {
+        // Un `<body>` sin `</head>` cierra el head implícitamente: si no, el
+        // contador de salto quedaría a >0 y se perdería todo el libro.
+        if tag == "body"
+            && self.saltar.iter().any(|t| t == "head")
+            && !self.saltar.iter().any(|t| t == "script" || t == "style")
+        {
+            self.saltar.retain(|t| t != "head");
+        }
         if SALTAR.contains(&tag) {
-            self.saltar += 1;
+            self.saltar.push(tag.to_string());
             return;
         }
-        if self.saltar > 0 {
+        if self.saltando() {
             return;
         }
         if tag == "br" {
@@ -156,10 +180,12 @@ impl Lector {
 
     fn cerrar_tag(&mut self, tag: &str) {
         if SALTAR.contains(&tag) {
-            self.saltar = self.saltar.saturating_sub(1);
+            if let Some(pos) = self.saltar.iter().rposition(|t| t == tag) {
+                self.saltar.remove(pos);
+            }
             return;
         }
-        if self.saltar > 0 {
+        if self.saltando() {
             return;
         }
         if self.encabezado.map(|n| format!("h{n}")).as_deref() == Some(tag) {
@@ -175,33 +201,75 @@ impl Lector {
     }
 
     fn texto(&mut self, t: &str) {
-        if self.saltar == 0 {
+        if !self.saltando() {
             self.actual.push(decodificar_entidades(t));
+        }
+    }
+
+    fn texto_literal(&mut self, t: &str) {
+        if !self.saltando() {
+            self.actual.push(t.to_string());
         }
     }
 }
 
+/// ¿Empieza en `i` el patrón ASCII `patron`?
+fn empieza_en(chars: &[char], i: usize, patron: &str) -> bool {
+    patron.chars().enumerate().all(|(k, c)| chars.get(i + k) == Some(&c))
+}
+
 /// Convierte un HTML suelto en bloques de texto y encabezados.
 pub fn bloques_de_html(contenido: &str) -> Vec<Bloque> {
-    let mut lector = Lector { bloques: Vec::new(), actual: Vec::new(), encabezado: None, saltar: 0 };
+    let mut lector = Lector { bloques: Vec::new(), actual: Vec::new(), encabezado: None, saltar: Vec::new() };
     let chars: Vec<char> = contenido.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '<' {
-            // Comentarios y declaraciones.
-            if chars.get(i + 1) == Some(&'!') {
-                if chars.get(i + 2) == Some(&'-') && chars.get(i + 3) == Some(&'-') {
-                    i += 4;
-                    while i + 1 < chars.len() && !(chars[i] == '-' && chars[i + 1] == '-') {
-                        i += 1;
-                    }
-                    i = (i + 2).min(chars.len());
-                } else {
-                    while i < chars.len() && chars[i] != '>' {
-                        i += 1;
+            // Comentarios <!-- ... --> (hasta el primer «-->»; si no cierra,
+            // el resto es comentario y no texto con un «>» suelto).
+            if empieza_en(&chars, i, "<!--") {
+                i += 4;
+                let mut cerrado = false;
+                while i + 2 < chars.len() {
+                    if chars[i] == '-' && chars[i + 1] == '-' && chars[i + 2] == '>' {
+                        i += 3;
+                        cerrado = true;
+                        break;
                     }
                     i += 1;
                 }
+                if !cerrado {
+                    break;
+                }
+                continue;
+            }
+            // Instrucciones de proceso (<?xml ... ?>): fuera, no son texto.
+            if chars.get(i + 1) == Some(&'?') {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '?' && chars[i + 1] == '>') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+                continue;
+            }
+            // <![CDATA[ ... ]]>: texto literal (sin decodificar entidades).
+            if empieza_en(&chars, i, "<![CDATA[") {
+                let inicio = i + 9;
+                let mut j = inicio;
+                while j + 2 < chars.len() && !(chars[j] == ']' && chars[j + 1] == ']' && chars[j + 2] == '>') {
+                    j += 1;
+                }
+                let literal: String = chars[inicio..j.min(chars.len())].iter().collect();
+                lector.texto_literal(&literal);
+                i = if j + 2 < chars.len() { j + 3 } else { chars.len() };
+                continue;
+            }
+            // Otras declaraciones (<!DOCTYPE ...>).
+            if chars.get(i + 1) == Some(&'!') {
+                while i < chars.len() && chars[i] != '>' {
+                    i += 1;
+                }
+                i = (i + 1).min(chars.len());
                 continue;
             }
             let mut j = i + 1;
@@ -209,15 +277,15 @@ pub fn bloques_de_html(contenido: &str) -> Vec<Bloque> {
             if cierre {
                 j += 1;
             }
-            let ini = j;
-            while j < chars.len() && chars[j].is_alphanumeric() {
-                j += 1;
-            }
-            if j == ini {
-                // No es etiqueta: el '<' es texto.
+            // Una etiqueta empieza por letra ASCII: «a < 3» o «<3» es texto.
+            if chars.get(j).is_none_or(|c| !c.is_ascii_alphabetic()) {
                 lector.texto("<");
                 i += 1;
                 continue;
+            }
+            let ini = j;
+            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '-' || chars[j] == ':') {
+                j += 1;
             }
             let tag: String = chars[ini..j].iter().collect::<String>().to_lowercase();
             // Saltar hasta el '>' respetando comillas.
@@ -240,10 +308,17 @@ pub fn bloques_de_html(contenido: &str) -> Vec<Bloque> {
                 }
                 j += 1;
             }
+            // Autocierre (<script src="x.js"/>, <div/>, <br/>): no deja
+            // abierta la etiqueta (antes un <head/> o <script/> silenciaba
+            // todo el resto del archivo).
+            let autocierre = j < chars.len() && j > ini && chars[j - 1] == '/';
             if cierre {
                 lector.cerrar_tag(&tag);
             } else {
                 lector.abrir(&tag);
+                if autocierre {
+                    lector.cerrar_tag(&tag);
+                }
             }
             i = (j + 1).min(chars.len());
         } else {
@@ -287,7 +362,17 @@ pub fn texto_capitulo_html(ruta: &Path, entradas: &[Entrada], i: usize, incluir_
     let hasta = super::cierre(entradas, i, incluir_hijos, |_| true)
         .map(|e| match e.destino { Destino::Bloque(k) => k, _ => bloques.len() })
         .unwrap_or(bloques.len());
-    let textos: Vec<&str> = bloques[ini..hasta.min(bloques.len())].iter().map(|b| b.texto.as_str()).collect();
+    if ini >= bloques.len() {
+        if ini == 0 {
+            return Ok(con_titulo(&entradas[i].titulo, ""));
+        }
+        return Err(format!(
+            "«{}» cambió desde que se leyó su índice; vuelve a abrirlo.",
+            ruta.display()
+        ));
+    }
+    let fin = hasta.min(bloques.len()).max(ini);
+    let textos: Vec<&str> = bloques[ini..fin].iter().map(|b| b.texto.as_str()).collect();
     Ok(con_titulo(&entradas[i].titulo, &textos.join("\n\n")))
 }
 
@@ -347,5 +432,38 @@ mod pruebas {
     fn entidades() {
         assert_eq!(decodificar_entidades("Cap&iacute;tulo&nbsp;1"), "Capítulo 1");
         assert_eq!(decodificar_entidades("Uno&mdash;dos &#8212; tres"), "Uno—dos — tres");
+        // Referencias numéricas C1 (cp1252) y nulas como en HTML5.
+        assert_eq!(decodificar_entidades("&#146;hola&#147;"), "’hola“");
+        assert_eq!(decodificar_entidades("a&#0;b"), "a\u{FFFD}b");
+        assert_eq!(decodificar_entidades("&shy;x"), "\u{ad}x");
+        assert_eq!(decodificar_entidades("&AMP;&lt;&gt;&QUOT;"), "&<>\"");
+    }
+
+    #[test]
+    fn comentarios_declaraciones_y_cdata() {
+        // Antes «-->» dejaba un «>» como texto.
+        let b = bloques_de_html("<html><body><p>Hola<!-- nota --> mundo</p></body></html>");
+        assert_eq!(b[0].texto, "Hola mundo");
+        // <?xml ...?> y CDATA no salen como texto ni se corrompen.
+        let b = bloques_de_html("<?xml version=\"1.0\"?><html><body><h1>Uno</h1><p>a<![CDATA[<b>x & y</b>]]>b</p></body></html>");
+        assert_eq!(b[0].texto, "Uno");
+        assert_eq!(b[1].texto, "a<b>x & y</b>b");
+        // Comentario sin cerrar: no se cuelga ni inventa texto.
+        let b = bloques_de_html("<p>visible</p><!-- sin cerrar");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].texto, "visible");
+    }
+
+    #[test]
+    fn menos_que_en_texto_y_head_sin_cerrar() {
+        // «<3» o «a < b» no son etiquetas: no deben comerse el texto.
+        let b = bloques_de_html("<p>Te quiero <3 y 2 < 3.</p>");
+        assert_eq!(b[0].texto, "Te quiero <3 y 2 < 3.");
+        // HTML5 sin </head>: el body y su texto no se pierden.
+        let b = bloques_de_html("<html><head><title>X</title><body><h1>Título</h1><p>Cuerpo.</p></body></html>");
+        assert_eq!(b.iter().map(|x| x.texto.as_str()).collect::<Vec<_>>(), vec!["Título", "Cuerpo."]);
+        // Etiqueta autocerrada de script no silencia lo que sigue.
+        let b = bloques_de_html("<script src=\"x.js\"/><p>Después.</p>");
+        assert_eq!(b[0].texto, "Después.");
     }
 }
