@@ -611,7 +611,9 @@ pub fn elegir(titulo: &str, items: &[String]) -> Result<Option<usize>, String> {
     // exactamente una vez, también si la creación de la ventana falla.
     let _guardia = match adquirir_mutex_selector()? {
         AdquisicionMutexSelector::YaExiste => {
-            traer_al_frente(CLASE_SELECTOR);
+            // El mutex es compartido con el prompt de páginas: traer al frente
+            // la ventana que de verdad esté abierta, sea de esta clase o de la otra.
+            traer_al_frente_de_estas(&[CLASE_SELECTOR, CLASE_PROMPT]);
             return Ok(None);
         }
         AdquisicionMutexSelector::Guardia(guardia) => guardia,
@@ -750,7 +752,7 @@ pub fn pedir_texto(titulo: &str, etiqueta: &str) -> Result<Option<String>, Strin
     // (p. ej. dos clics en «Copiar rango de páginas») abrían dos ventanas.
     let _guardia = match adquirir_mutex_selector()? {
         AdquisicionMutexSelector::YaExiste => {
-            traer_al_frente(CLASE_PROMPT);
+            traer_al_frente_de_estas(&[CLASE_PROMPT, CLASE_SELECTOR]);
             return Ok(None);
         }
         AdquisicionMutexSelector::Guardia(guardia) => guardia,
@@ -812,14 +814,17 @@ fn bucle_mensajes(hwnd: HWND) {
     }
 }
 
-fn traer_al_frente(clase: &str) {
+fn traer_al_frente_de_estas(clases: &[&str]) {
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, SW_RESTORE};
-    let clase_w = anchos(clase);
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(PCWSTR(clase_w.as_ptr()), PCWSTR::null()) {
-            if !hwnd.is_invalid() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
+    for clase in clases {
+        let clase_w = anchos(clase);
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR(clase_w.as_ptr()), PCWSTR::null()) {
+                if !hwnd.is_invalid() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    return;
+                }
             }
         }
     }

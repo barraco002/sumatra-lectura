@@ -116,8 +116,12 @@ pub fn mejor_coincidencia(texto: &str, titulos: &[String]) -> (Option<usize>, f6
 }
 
 /// Qué entrada del índice del libro es la fila pulsada: manda la posición si
-/// el texto coincide (títulos repetidos), con el desfase de las filas raíz
-/// que Sumatra añade en MD/HTML (0–3 de más); si no, se busca por texto.
+/// el texto normalizado es exactamente el de esa fila con el desfase supuesto
+/// (títulos repetidos), y si no se busca por texto. Antes bastaba similitud
+/// 0,9: con una fila omitida a mitad de índice (un marcador con URI que
+/// `entradas_pdf` descarta pero Sumatra sí muestra), una posición antes de la
+/// omisión daba `propio_idx` corrido 1 hacia atrás y «Capítulo 10» (0,90 de
+/// similitud con «Capítulo 9») copiaba el capítulo vecino.
 pub fn emparejar_fila(texto_fila: &str, posicion: usize, total_filas: usize, titulos: &[String]) -> Option<usize> {
     let fila = normalizar_para_ocr(texto_fila);
     let desfase = total_filas as i64 - titulos.len() as i64;
@@ -125,7 +129,7 @@ pub fn emparejar_fila(texto_fila: &str, posicion: usize, total_filas: usize, tit
         let propio_idx = posicion as i64 - desfase;
         if propio_idx >= 0 && (propio_idx as usize) < titulos.len() {
             let propio = normalizar_para_ocr(&titulos[propio_idx as usize]);
-            if !fila.is_empty() && similitud(&fila, &propio) >= 0.9 {
+            if !fila.is_empty() && fila == propio {
                 return Some(propio_idx as usize);
             }
         }
@@ -627,6 +631,18 @@ pub fn mostrar_menu(x: i32, y: i32, titulo: &str) -> Result<Option<OpcionMenu>, 
         };
         unsafe {
             PostMessageW(Some(ventana), 0, WPARAM(0), LPARAM(0)).ok();
+            // KB 135788: el WM_NULL debe despacharse de verdad para que
+            // Windows transfiera el foco tras el TrackPopupMenu. Antes se
+            // posteaba a `ventana` y acto seguido se destruía `ventana`, que
+            // purga de la cola sus mensajes pendientes: nunca llegaba.
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+            };
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, Some(ventana), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
         Ok(eleccion.0.max(0) as u32)
     })();
@@ -671,6 +687,19 @@ mod pruebas {
         assert_eq!(emparejar_fila("Favorito cualquiera", 0, 5, &rep), None);
         // Con fila raíz extra (MD/HTML): desfase 1.
         assert_eq!(emparejar_fila("Capítulo 1", 3, 6, &rep), Some(2));
+    }
+
+    #[test]
+    fn emparejar_no_elige_vecino_cuando_falta_una_fila_a_mitad() {
+        // Árbol con raíz y un marcador extra («Web» con URI) a mitad: las
+        // filas tras «Web» van desplazadas 2 respecto a `titulos`, y las de
+        // antes van desplazadas 1. «Capítulo 10» debe ir a «Capítulo 10» y
+        // no al vecino «Capítulo 9».
+        let titulos: Vec<String> = (1..=12).map(|n| format!("Capítulo {n}")).collect();
+        // posiciones en el árbol: 0=raíz, 1=Cap1..10=Cap10, 11=Web(extra), 12=Cap11...
+        assert_eq!(emparejar_fila("Capítulo 10", 10, 14, &titulos), Some(9));
+        assert_eq!(emparejar_fila("Capítulo 5", 5, 14, &titulos), Some(4));
+        assert_eq!(emparejar_fila("Capítulo 11", 12, 14, &titulos), Some(10));
     }
 
     #[test]

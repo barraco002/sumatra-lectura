@@ -91,6 +91,15 @@ static GANCHO_EN_ERROR: AtomicBool = AtomicBool::new(false);
 /// reanudar de suspensión (`WM_POWERBROADCAST`).
 const TIMER_GANCHO: usize = 7;
 const TIMER_GANCHO_MS: u32 = 60_000;
+/// Temporizador corto para esperar a que el botón derecho esté suelto antes
+/// de abrir el TrackPopupMenu (ver handler de WM_SHOW_MENU).
+const TIMER_MENU_SOLTAR: usize = 9;
+
+fn boton_derecho_pulsado() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // Bit más significativo de GetAsyncKeyState = tecla pulsada ahora.
+    (unsafe { GetAsyncKeyState(0x02) } as u16) & 0x8000 != 0 // VK_RBUTTON = 0x02
+}
 /// Vigía de ventanas de Sumatra colgadas y de auto-cierre en modo bajo demanda.
 const VIGIA_INTERVALO: std::time::Duration = std::time::Duration::from_secs(2);
 /// Espera inicial al arrancar bajo demanda antes de concluir que Sumatra nunca
@@ -181,6 +190,7 @@ fn liberar_menu_en(gen: u64, generacion: &AtomicU64, menu_abierto: &AtomicBool) 
 }
 
 fn liberar_menu(gen: u64) {
+    let _l = MENU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     liberar_menu_en(gen, &GENERACION, &MENU_ABIERTO);
 }
 
@@ -247,6 +257,13 @@ fn publicar_y_enviar(
     }
 }
 
+/// Cerrojo del estado `(GENERACION, MENU_DESDE, MENU_ABIERTO)` en producción.
+/// Con atómicos independientes y `Relaxed`, un trabajador podía pasar el
+/// chequeo `GENERACION == gen` de un menú viejo, quedar suspendido, y al
+/// reanudar apagar `MENU_ABIERTO` sobre un clic nuevo ya publicado.
+/// Secciones críticas de solo unas instrucciones atómicas (sin I/O).
+static MENU_LOCK: Mutex<()> = Mutex::new(());
+
 /// Sube la generación (las tareas viejas quedan invalidadas) y cierra el menú.
 fn invalidar_tareas(generacion: &AtomicU64, menu_abierto: &AtomicBool) -> u64 {
     let nueva = generacion.fetch_add(1, Ordering::Relaxed) + 1;
@@ -256,6 +273,7 @@ fn invalidar_tareas(generacion: &AtomicU64, menu_abierto: &AtomicBool) -> u64 {
 
 /// Pausa o reinicio desde la bandeja: nada pendiente debe sobrevivir.
 fn limpiar_menu_pendiente() {
+    let _l = MENU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     invalidar_tareas(&GENERACION, &MENU_ABIERTO);
     TRAGAR_SUBIDA.store(false, Ordering::Relaxed);
     PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -325,7 +343,26 @@ fn supervisar_autocierre_estado(
 }
 
 fn daemon_ocupado() -> bool {
-    menu_ocupado() || TAREA_DESDE.load(Ordering::Relaxed) != 0
+    menu_ocupado() || TAREA_DESDE.load(Ordering::Relaxed) != 0 || TAREAS_FUERA.load(Ordering::Relaxed) != 0
+}
+
+/// Trabajos lanzados fuera del hilo trabajador (opciones del menú como copiar
+/// PDF largo o el prompt de páginas abierto, y trabajos de tema/verificar).
+/// Sin esto `daemon_ocupado` devolvía false y el vigía mataba el daemon a los
+/// 5 s de cerrarse Sumatra con un diálogo o copia a medias.
+static TAREAS_FUERA: AtomicUsize = AtomicUsize::new(0);
+
+struct GuardiaFuera;
+impl GuardiaFuera {
+    fn nueva() -> Self {
+        TAREAS_FUERA.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for GuardiaFuera {
+    fn drop(&mut self) {
+        TAREAS_FUERA.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// La bandeja se instala siempre en verde: aquí se corrige si está en pausa o
@@ -393,7 +430,9 @@ fn supervision_exige_relanzamiento(
 /// Trabajo de disco (tema, verificar) fuera del hilo del gancho: si este hilo
 /// se bloquea, Windows puede retirar el WH_MOUSE_LL en silencio.
 fn en_segundo_plano(f: impl FnOnce() + Send + 'static) {
+    let guardia = GuardiaFuera::nueva();
     std::thread::spawn(move || {
+        let _guardia = guardia;
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
             avisar_error("Algo falló en segundo plano (error interno, detalle en el log).".into());
         }
@@ -404,6 +443,7 @@ fn menu_ocupado() -> bool {
     if MENU_EN_PANTALLA.load(Ordering::Relaxed) {
         return true;
     }
+    let _l = MENU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !MENU_ABIERTO.load(Ordering::Relaxed) {
         return false;
     }
@@ -454,6 +494,13 @@ unsafe extern "system" fn proc_hook(codigo: i32, wparam: WPARAM, lparam: LPARAM)
             if !arbol.is_invalid() && clase_es(arbol, "SysTreeView32") {
                 let raiz = unsafe { GetAncestor(arbol, GA_ROOT) };
                 if !raiz.is_invalid() && clase_es(raiz, "SUMATRA_PDF_FRAME") {
+                    if MENU_EN_PANTALLA.load(Ordering::Relaxed) {
+                        // Ya hay un popup abierto: el clic derecho tiene que
+                        // llegar a Windows para que el bucle modal de
+                        // TrackPopupMenu lo vea «fuera» y cierre el menú. Si
+                        // se tragara, el menú se quedaría abierto.
+                        return unsafe { CallNextHookEx(None, codigo, wparam, lparam) };
+                    }
                     if menu_ocupado() {
                         // Ya hay un menú en camino: tragar también este clic
                         // para que no asome el menú nativo de Sumatra encima.
@@ -461,6 +508,7 @@ unsafe extern "system" fn proc_hook(codigo: i32, wparam: WPARAM, lparam: LPARAM)
                         TRAGAR_SUBIDA.store(true, Ordering::Relaxed);
                         return LRESULT(1);
                     }
+                    let _l = MENU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     let gen = GENERACION.fetch_add(1, Ordering::Relaxed) + 1;
                     let desde = ahora_ms();
                     // El estado se publica antes del envío (y se revierte solo
@@ -488,11 +536,15 @@ unsafe extern "system" fn proc_hook(codigo: i32, wparam: WPARAM, lparam: LPARAM)
                     }
                 }
             }
-        } else if wparam.0 == WM_RBUTTONUP as usize && TRAGAR_SUBIDA.swap(false, Ordering::Relaxed) {
+        } else if wparam.0 == WM_RBUTTONUP as usize && TRAGAR_SUBIDA.load(Ordering::Relaxed) {
             let info = unsafe { &*(lparam.0 as *const MsllHookStruct) };
             let bajo = unsafe { WindowFromPoint(info.pt) };
             let raiz = if bajo.is_invalid() { 0 } else { unsafe { GetAncestor(bajo, GA_ROOT) }.0 as usize };
-            if raiz != 0 && raiz == TRAGAR_RAIZ.load(Ordering::Relaxed) {
+            let en_proceso = raiz != 0 && raiz == TRAGAR_RAIZ.load(Ordering::Relaxed)
+                || MENU_ABIERTO.load(Ordering::Relaxed)
+                || MENU_EN_PANTALLA.load(Ordering::Relaxed);
+            TRAGAR_SUBIDA.store(false, Ordering::Relaxed);
+            if en_proceso {
                 return LRESULT(1);
             }
         }
@@ -809,8 +861,18 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 unsafe {
                     let _ = GetCursorPos(&mut punto);
                 }
-                if let Some(comando) = crate::bandeja::mostrar_menu(hwnd, punto.x, punto.y) {
-                    manejar_comando_bandeja(hwnd, comando);
+                // Misma marca que el menú del índice: si mientras tanto llega
+                // un WM_SHOW_MENU posteado, espera a que se cierre el menú de
+                // la bandeja en vez de abrir un TrackPopupMenu anidado.
+                if !MENU_EN_PANTALLA.swap(true, Ordering::Relaxed) {
+                    let comando = crate::bandeja::mostrar_menu(hwnd, punto.x, punto.y);
+                    MENU_EN_PANTALLA.store(false, Ordering::Relaxed);
+                    if PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                        let _ = unsafe { PostMessageW(Some(hwnd), WM_SHOW_MENU, WPARAM(0), LPARAM(0)) };
+                    }
+                    if let Some(comando) = comando {
+                        manejar_comando_bandeja(hwnd, comando);
+                    }
                 }
             }
             LRESULT(0)
@@ -936,7 +998,32 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             }
             LRESULT(1)
         }
+        WM_TIMER if wparam.0 == TIMER_MENU_SOLTAR => {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), TIMER_MENU_SOLTAR);
+                let _ = PostMessageW(Some(hwnd), WM_SHOW_MENU, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
         x if x == WM_SHOW_MENU => {
+            // Nunca abrir TrackPopupMenu con el botón derecho AÚN pulsado. En
+            // un libro rápido (índice en ~10 ms) el trabajador terminaba antes
+            // de que el usuario soltara el botón: el RBUTTONUP caía encima del
+            // popup nuevo, cerraba nuestro menú (eleccion=0) y despertaba el
+            // menú nativo de Sumatra (visto en vivo 2026-12-27 en 3.7.0.26156).
+            // Se espera por timer de 40 ms sin bloquear la cola; tope 4 s.
+            if boton_derecho_pulsado() {
+                let espera = ahora_ms().saturating_sub(MENU_DESDE.load(Ordering::Relaxed));
+                if espera < 4_000 {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), TIMER_MENU_SOLTAR, 40, None);
+                    }
+                } else {
+                    crate::registro::registrar("menu ctx: botón derecho seguía pulsado tras 4 s; cancelo este menú");
+                    limpiar_menu_pendiente();
+                }
+                return LRESULT(0);
+            }
             // Menú contextual en el hilo del bucle (el del mensaje): aquí el
             // teclado llega al TrackPopupMenu como en el kit Python.
             if MENU_EN_PANTALLA.swap(true, Ordering::Relaxed) {
@@ -963,7 +1050,9 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 };
                 match eleccion {
                     Ok(Some(opcion)) => {
+                        let guardia = GuardiaFuera::nueva();
                         std::thread::spawn(move || {
+                            let _guardia = guardia;
                             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ejecutar_opcion_menu(p, opcion))).is_err() {
                                 avisar_error("Algo falló copiando ese capítulo (error interno, detalle en el log).".into());
                             }
@@ -1386,41 +1475,38 @@ fn tarea_anticlick(x: i32, y: i32, arbol_usize: usize, raiz_usize: usize, gen: u
     // Devuelve true si el menú quedó pendiente en el bucle.
     // Un clic ya superado por otro (pausa, reinicio o un clic más nuevo) no
     // publica su menú: sustituiría al del clic vigente.
-    if GENERACION.load(Ordering::Relaxed) != gen {
-        return false;
-    }
     {
-        let mut pendiente = PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner());
-        // Un menú aún sin mostrar no se pisa (saldría otro menú inesperado al
-        // cerrar el primero), salvo que sea viejo: su mensaje se perdió.
-        if pendiente
-            .as_ref()
-            .is_some_and(|p| ahora_ms().saturating_sub(p.creado) <= MENU_CADUCA_MS)
-        {
+        let _l = MENU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if GENERACION.load(Ordering::Relaxed) != gen {
             return false;
         }
-        *pendiente = Some(PendingMenu { x, y, ruta: ruta.clone(), entradas: entradas.clone(), indice, gen, creado: ahora_ms() });
-    }
-    // Pudo invalidarse entre la comprobación y el depósito (pausa/reinicio).
-    if GENERACION.load(Ordering::Relaxed) != gen {
-        let mut pendiente = PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner());
-        if pendiente.as_ref().is_some_and(|p| p.gen == gen) {
-            pendiente.take();
+        {
+            let mut pendiente = PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner());
+            // Un menú aún sin mostrar no se pisa (saldría otro menú inesperado al
+            // cerrar el primero), salvo que sea viejo: su mensaje se perdió.
+            if pendiente
+                .as_ref()
+                .is_some_and(|p| ahora_ms().saturating_sub(p.creado) <= MENU_CADUCA_MS)
+            {
+                return false;
+            }
+            *pendiente = Some(PendingMenu { x, y, ruta: ruta.clone(), entradas: entradas.clone(), indice, gen, creado: ahora_ms() });
         }
-        return false;
+        // La caducidad cuenta desde que el menú se pide, no desde el clic: un
+        // libro lento no debe hacer que un segundo clic pise a este. Y el menú
+        // vuelve a quedar ocupado bajo el mismo cerrojo.
+        MENU_DESDE.store(ahora_ms(), Ordering::Relaxed);
+        MENU_ABIERTO.store(true, Ordering::Relaxed);
     }
-    // La caducidad cuenta desde que el menú se pide, no desde el clic: un
-    // libro lento no debe hacer que un segundo clic pise a este. Y el menú
-    // vuelve a quedar ocupado: el vigilante pudo haber caducado la espera
-    // durante una tarea lenta (>20 s) y un clic nuevo abriría un segundo popup.
-    MENU_DESDE.store(ahora_ms(), Ordering::Relaxed);
-    MENU_ABIERTO.store(true, Ordering::Relaxed);
     let destino = DAEMON_HWND.load(Ordering::Relaxed);
     let enviado = destino != 0
         && unsafe { PostMessageW(Some(crate::arbol_sumatra::hw(destino)), WM_SHOW_MENU, WPARAM(0), LPARAM(0)) }.is_ok();
     if !enviado {
-        PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner()).take();
-        liberar_menu(gen);
+        {
+            let _l = MENU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner()).take();
+            liberar_menu_en(gen, &GENERACION, &MENU_ABIERTO);
+        }
         avisar_error("No pude abrir el menú contextual".into());
     }
     enviado
@@ -1872,14 +1958,41 @@ fn registrar_atajos(hwnd: HWND, primera_vez: bool) {
 
 /// Si el kit se movió de carpeta, el «Abrir con» apunta al exe viejo: el
 /// daemon lo corrige al arrancar (solo si el programa ya estaba registrado).
+fn exe_de_comando(comando: &str) -> Option<PathBuf> {
+    let t = comando.trim();
+    if let Some(resto) = t.strip_prefix('"') {
+        resto.split('"').next().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from)
+    } else {
+        t.split_whitespace().next().filter(|s| !s.is_empty()).map(PathBuf::from)
+    }
+}
+
+/// ¿Conviene mover la asociación «Abrir con» al exe que está corriendo?
+/// SOLO si el exe actualmente registrado ya no existe en disco (el kit se
+/// movió). Si el comando apunta a otro exe válido (un build de pruebas o una
+/// copia distinta), NO se toca: antes cualquier daemon lanzado desde otro
+/// directorio sobrescribía el registro real del usuario (visto en vivo).
+fn conviene_reubicar_registro(comando_registrado: Option<&str>) -> bool {
+    let Some(comando) = comando_registrado else { return false };
+    match exe_de_comando(comando) {
+        Some(p) => !p.is_file(),
+        None => false,
+    }
+}
+
 fn reparar_registro_si_se_movio() {
     let Ok(exe) = std::env::current_exe() else { return };
-    if crate::programa::existe() && !crate::programa::registrado(&exe) {
-        match crate::instalador::registrar_programa(&exe) {
-            Ok(()) => crate::registro::registrar(&format!("«Abrir con» actualizado a {}", exe.display())),
-            Err(e) => crate::registro::registrar(&format!("error: no pude actualizar «Abrir con»: {e}")),
-        };
+    if !crate::programa::existe() || crate::programa::registrado(&exe) {
+        return;
     }
+    let comando = crate::programa::ruta_comando_registrado();
+    if !conviene_reubicar_registro(comando.as_deref()) {
+        return;
+    }
+    match crate::instalador::registrar_programa(&exe) {
+        Ok(()) => crate::registro::registrar(&format!("«Abrir con» actualizado a {}", exe.display())),
+        Err(e) => crate::registro::registrar(&format!("error: no pude actualizar «Abrir con»: {e}")),
+    };
 }
 
 #[cfg(test)]
@@ -2307,5 +2420,27 @@ mod pruebas {
         // En modo residente nunca se autocierra.
         let mut st = EstadoAutoCierre::nuevo(1_000);
         assert!(!supervisar_autocierre_estado(&mut st, true, false, false, 999_999, 15_000, 5_000));
+    }
+
+    #[test]
+    fn reubicar_registro_solo_si_el_exe_registrado_ya_no_existe() {
+        assert_eq!(
+            exe_de_comando(r#""C:\kit con espacios\sumatra-libra.exe" lanzar "%1""#).as_deref(),
+            Some(std::path::Path::new(r"C:\kit con espacios\sumatra-libra.exe"))
+        );
+        assert_eq!(
+            exe_de_comando(r"C:\kit\sumatra-libra.exe lanzar %1").as_deref(),
+            Some(std::path::Path::new(r"C:\kit\sumatra-libra.exe"))
+        );
+        assert_eq!(exe_de_comando("   ").as_deref(), None);
+        let f = std::env::temp_dir().join(format!("libra-reg-existe-{}.exe", std::process::id()));
+        std::fs::write(&f, b"MZ").unwrap();
+        let cmd = format!("\"{}\" lanzar \"%1\"", f.display());
+        assert!(!conviene_reubicar_registro(Some(&cmd)));
+        assert!(!conviene_reubicar_registro(None));
+        assert!(conviene_reubicar_registro(Some(
+            r#""C:\carpeta-inexistente-libra-xyz\sumatra-libra.exe" lanzar "%1""#
+        )));
+        let _ = std::fs::remove_file(&f);
     }
 }

@@ -129,11 +129,13 @@ pub fn revisar(ruta: &Path) -> Decision {
         vigilante: None,
     });
     let elegido = |id: i32| alternativas.iter().find(|a| matches!((a, id), (Alternativa::Pdf(_), ID_PDF) | (Alternativa::Calibre(_), ID_CALIBRE)));
+    // La casilla «No volver a avisar» vale igual si el usuario eligió el PDF
+    // o calibre (antes solo se leía en «Abrirlo igual» y se ignoraba).
+    if respuesta.casilla && matches!(respuesta.boton, ID_IGUAL | ID_PDF | ID_CALIBRE) {
+        pesado::permitir(ruta);
+    }
     match respuesta.boton {
         ID_IGUAL => {
-            if respuesta.casilla {
-                pesado::permitir(ruta);
-            }
             crate::registro::registrar(&format!("pesado: el usuario lo abre igual {}", ruta.display()));
             Decision::Abrir(ruta.to_path_buf())
         }
@@ -510,6 +512,24 @@ fn es_archivo_lectura(ruta: &Path) -> bool {
 
 /// Argumentos que son un libro existente (se saltan el exe y opciones como
 /// `-appdata <carpeta>`, que no es un archivo).
+/// Flags de Sumatra que llevan un valor a continuación: su valor NO es un
+/// libro aunque tenga extensión de libro (`-search "notas.txt"`, `-pwd`,
+/// `-print-to`, `-page`, `-appdata`…).
+fn es_flag_con_valor(flag: &str) -> bool {
+    let f = flag.to_ascii_lowercase();
+    matches!(
+        f.as_str(),
+        "-appdata" | "-page" | "-p" | "-nameddest" | "-named-dest" | "-view" | "-viewmode" | "-zoom"
+            | "-scroll" | "-print-to" | "-print-settings" | "-search" | "-pwd" | "-l" | "-lang"
+            | "-ui-lang" | "-bg-color" | "-appcolor"
+    )
+}
+
+/// El libro en la línea de comandos de un proceso de Sumatra: el PRIMER
+/// argumento posicional (no valor de un flag) que sea un archivo de lectura
+/// absoluto existente. Gana el primero (antes sobrescribía con el último y
+/// «Libro.pdf -search "notas.txt"» devolvía `notas.txt`). Una ruta relativa se
+/// descarta en vez de resolverla contra el CWD del daemon (`C:\Windows\System32`).
 fn libro_en_argumentos(linea: &str) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::CommandLineToArgvW;
     let ancho: Vec<u16> = linea.encode_utf16().chain(std::iter::once(0)).collect();
@@ -519,12 +539,23 @@ fn libro_en_argumentos(linea: &str) -> Option<PathBuf> {
         return None;
     }
     let mut hallado = None;
-    for i in 1..n.max(0) as usize {
+    let mut i = 1usize;
+    while i < n.max(0) as usize {
         let arg = unsafe { (*argv.add(i)).to_string() }.unwrap_or_default();
-        let p = PathBuf::from(&arg);
-        if !arg.starts_with('-') && es_archivo_lectura(&p) && p.is_file() {
-            hallado = Some(p);
+        if arg == "--" {
+            i += 1;
+            continue;
         }
+        if arg.starts_with('-') {
+            i += if es_flag_con_valor(&arg) { 2 } else { 1 };
+            continue;
+        }
+        let p = PathBuf::from(&arg);
+        if p.is_absolute() && es_archivo_lectura(&p) && p.is_file() {
+            hallado = Some(p);
+            break;
+        }
+        i += 1;
     }
     unsafe {
         let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(argv as *mut _)));
@@ -542,15 +573,28 @@ fn linea_de_comandos(pid: u32) -> Option<String> {
         fn NtQueryInformationProcess(h: HANDLE, clase: u32, buf: *mut u8, largo: u32, devuelto: *mut u32) -> i32;
     }
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut devuelto = 0u32;
-    let st = unsafe { NtQueryInformationProcess(h, 60, buf.as_mut_ptr(), buf.len() as u32, &mut devuelto) };
+    let resultado = (|| {
+        let mut buf = vec![0u8; 64 * 1024];
+        for intento in 0..2 {
+            let mut devuelto = 0u32;
+            let st = unsafe { NtQueryInformationProcess(h, 60, buf.as_mut_ptr(), buf.len() as u32, &mut devuelto) };
+            if st >= 0 {
+                return Some(buf);
+            }
+            // STATUS_INFO_LENGTH_MISMATCH (0xC0000004) con longitud indicada:
+            // una línea de comandos máxima (32767 u16) + cabecera pasa de 64 KiB.
+            if intento == 0 && devuelto > buf.len() as u32 && devuelto <= 4 * 1024 * 1024 {
+                buf.resize(devuelto as usize, 0);
+                continue;
+            }
+            return None;
+        }
+        None
+    })();
     unsafe {
         let _ = CloseHandle(h);
     }
-    if st < 0 {
-        return None;
-    }
+    let buf = resultado?;
     // UNICODE_STRING { Length: u16, MaximumLength: u16, Buffer: *const u16 }
     let largo = u16::from_ne_bytes([buf[0], buf[1]]) as usize / 2;
     let puntero = usize::from_ne_bytes(buf[8..16].try_into().ok()?) as *const u16;
@@ -609,10 +653,21 @@ mod reinicio {
         let mut pids = Vec::new();
         unsafe {
             if RmRegisterResources(sesion, punteros.len() as u32, punteros.as_ptr(), 0, std::ptr::null(), 0, std::ptr::null()) == 0 {
+                const ERROR_MORE_DATA: u32 = 234;
                 let mut info: Vec<InfoProceso> = (0..64).map(|_| std::mem::zeroed()).collect();
-                let (mut necesarios, mut n, mut motivos) = (0u32, info.len() as u32, 0u32);
-                if RmGetList(sesion, &mut necesarios, &mut n, info.as_mut_ptr(), &mut motivos) == 0 {
-                    pids.extend(info.iter().take(n as usize).map(|i| i.pid));
+                for _ in 0..2 {
+                    let (mut necesarios, mut n, mut motivos) = (0u32, info.len() as u32, 0u32);
+                    let r = RmGetList(sesion, &mut necesarios, &mut n, info.as_mut_ptr(), &mut motivos);
+                    if r == 0 {
+                        let cap = (n as usize).min(info.len());
+                        pids.extend(info.iter().take(cap).map(|i| i.pid));
+                        break;
+                    }
+                    // Más de 64 procesos con el archivo abierto: redimensionar.
+                    if r != ERROR_MORE_DATA || necesarios == 0 || necesarios as usize > 65_536 || info.len() as u32 == necesarios {
+                        break;
+                    }
+                    info = (0..necesarios).map(|_| std::mem::zeroed()).collect();
                 }
             }
             RmEndSession(sesion);
@@ -623,6 +678,20 @@ mod reinicio {
 
 /// Ofrece cerrar una ventana de Sumatra que no responde. Lo lanza el vigía
 /// del daemon como proceso aparte (`sumatra-libra.exe rescate <hwnd> <s>`).
+/// ¿`sigue_ok()` se mantiene cierto de forma continua durante `duracion`?
+/// Un instante bueno basta para engañarse (Sumatra da respiros mientras
+/// maqueta); se consulta cada 50 ms y a la primera caída devuelve false.
+fn responde_sin_cortes<F: FnMut() -> bool>(mut sigue_ok: F, duracion: std::time::Duration) -> bool {
+    let inicio = std::time::Instant::now();
+    while inicio.elapsed() < duracion {
+        if !sigue_ok() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    sigue_ok()
+}
+
 pub fn rescatar(hwnd_usize: usize, segundos_previos: u64) -> u8 {
     let hwnd = crate::arbol_sumatra::hw(hwnd_usize);
     if !viva(hwnd) || !colgada(hwnd) {
@@ -717,7 +786,11 @@ pub fn rescatar(hwnd_usize: usize, segundos_previos: u64) -> u8 {
     let ya_muerta = !viva(hwnd);
     let recuperada = !ya_muerta
         && !colgada(hwnd)
-        && respondiendo.get().is_some_and(|d| d.elapsed() >= RECUPERADA_CLIC);
+        && (respondiendo.get().is_some_and(|d| d.elapsed() >= RECUPERADA_CLIC)
+            // También si el diálogo fue el MessageBox simple de respaldo (sin
+            // timer: `respondiendo` siempre None) o han pasado unos ms desde
+            // la última pasada del vigilante: comprobar ahora de forma continua.
+            || responde_sin_cortes(|| viva(hwnd) && !colgada(hwnd), RECUPERADA_CLIC));
     if recuperada || (!ya_muerta && pid_de(hwnd) != pid) {
         crate::registro::registrar("vigía: Sumatra volvió a responder antes de cerrarlo; no hago nada");
         return 0;
@@ -766,6 +839,43 @@ pub fn rescatar(hwnd_usize: usize, segundos_previos: u64) -> u8 {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn responde_sin_cortes_exige_continuidad() {
+        assert!(responde_sin_cortes(|| true, std::time::Duration::from_millis(60)));
+        assert!(!responde_sin_cortes(|| false, std::time::Duration::from_millis(60)));
+        let inicio = std::time::Instant::now();
+        assert!(
+            !responde_sin_cortes(|| inicio.elapsed() < std::time::Duration::from_millis(40), std::time::Duration::from_millis(150)),
+            "un respiro corto y volver a colgarse no cuenta como recuperación"
+        );
+    }
+
+    #[test]
+    fn libro_en_argumentos_primer_posicional_y_salta_flags_con_valor() {
+        let dir = std::env::temp_dir().join(format!("libra-args-r3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let libro = dir.join("Libro.epub");
+        let segundo = dir.join("Otro.epub");
+        let notas = dir.join("notas.txt");
+        std::fs::write(&libro, b"a").unwrap();
+        std::fs::write(&segundo, b"b").unwrap();
+        std::fs::write(&notas, b"c").unwrap();
+        let linea = format!(
+            r#""C:\Program Files\SumatraPDF\SumatraPDF.exe" -search "{}" "{}" "{}" -pwd x"#,
+            notas.display(),
+            libro.display(),
+            segundo.display()
+        );
+        assert_eq!(libro_en_argumentos(&linea).as_deref(), Some(libro.as_path()), "gana el libro posicional, no -search ni el segundo");
+        // Libro después de -search: el argumento de -search no se toma por libro.
+        let linea2 = format!(r#""C:\SumatraPDF.exe" -search "{}" "{}" -page 3"#, notas.display(), libro.display());
+        assert_eq!(libro_en_argumentos(&linea2).as_deref(), Some(libro.as_path()));
+        // Ruta relativa: no se resuelve contra nuestro directorio de trabajo.
+        assert_eq!(libro_en_argumentos(r#""C:\SumatraPDF.exe" "Libro.epub""#), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn libro_normal_no_pregunta() {

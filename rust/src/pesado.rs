@@ -279,16 +279,25 @@ pub fn permitido(ruta: &Path) -> bool {
 }
 
 pub fn permitir(ruta: &Path) {
-    let destino = ruta_permitidos();
+    permitir_en(&ruta_permitidos(), ruta);
+}
+
+/// Como `permitir` pero con ruta de archivo explícita (seam para pruebas).
+/// Asegura el salto de línea previo: si el archivo existente no terminaba en
+/// `\n` (editado a mano), la entrada nueva no se pegaba a la anterior.
+fn permitir_en(destino: &Path, ruta: &Path) {
     if let Some(p) = destino.parent() {
         let _ = std::fs::create_dir_all(p);
     }
-    let mut texto = std::fs::read_to_string(&destino).unwrap_or_default();
+    let mut texto = std::fs::read_to_string(destino).unwrap_or_default();
     let c = clave(ruta);
     if !texto.lines().any(|l| l.trim() == c) {
+        if !texto.is_empty() && !texto.ends_with('\n') {
+            texto.push('\n');
+        }
         texto.push_str(&c);
         texto.push('\n');
-        let _ = std::fs::write(&destino, texto);
+        let _ = std::fs::write(destino, texto);
     }
 }
 
@@ -417,6 +426,24 @@ mod pruebas {
         std::fs::write(&otro, vec![0u8; 200]).unwrap();
         assert!(medir(&otro).is_none(), "sin firma BOOKMOBI no se mide");
         let _ = std::fs::remove_file(&otro);
+    }
+
+    #[test]
+    fn permitir_en_archivo_sin_salto_final_no_pega_entradas() {
+        let dir = std::env::temp_dir().join(format!("libra-permitir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let destino = dir.join("pesados-permitidos.txt");
+        let a = PathBuf::from(r"C:\libros\Uno.epub");
+        let b = PathBuf::from(r"C:\libros\Dos.epub");
+        std::fs::write(&destino, "c:\\libros\\otro.epub|100").unwrap();
+        permitir_en(&destino, &a);
+        permitir_en(&destino, &b);
+        let t = std::fs::read_to_string(&destino).unwrap();
+        let lineas: Vec<&str> = t.lines().collect();
+        assert_eq!(lineas.len(), 3, "tres líneas separadas: {t:?}");
+        assert_eq!(lineas[1], clave(&a));
+        assert_eq!(lineas[2], clave(&b));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

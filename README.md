@@ -162,7 +162,7 @@ calibre-debug -e pruebas\pruebas.py
 calibre-debug -e pruebas\demo.py
 ```
 
-`pruebas.py` corre 31 pruebas en una carpeta temporal, sin tocar tu configuración. calibre ejecuta Python con `-OO`, que elimina las sentencias `assert`, por eso las pruebas comprueban con `comprobar()`. `demo.py` regenera las capturas de la ventana con obras de dominio público. Las pruebas del copiador de capítulos (EPUB, PDF, HTML, texto, selector y rangos de páginas) viven en Rust: `cargo test` en la carpeta `rust\` corre 164 pruebas.
+`pruebas.py` corre 31 pruebas en una carpeta temporal, sin tocar tu configuración. calibre ejecuta Python con `-OO`, que elimina las sentencias `assert`, por eso las pruebas comprueban con `comprobar()`. `demo.py` regenera las capturas de la ventana con obras de dominio público. Las pruebas del copiador de capítulos (EPUB, PDF, HTML, texto, selector y rangos de páginas) viven en Rust: `cargo test` en la carpeta `rust\` corre 191 pruebas.
 
 ## Variables de entorno
 

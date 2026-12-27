@@ -138,8 +138,13 @@ pub fn aplicar_icono(hwnd: HWND) {
         };
         let err2 = unsafe { windows::Win32::Foundation::GetLastError() }.0;
         ultimo = (ok1.0, ok2.0);
-        // Éxito de la API: respondió (o devolvió el icono previo) sin error.
-        if (ok1.0 != 0 || err1 == 0) && (ok2.0 != 0 || err2 == 0) {
+        // SendMessageTimeoutW devuelve el LRESULT del mensaje (el icono
+        // previo de WM_SETICON, que en una ventana de Sumatra siempre existe).
+        // Cuando vence el timeout devuelve 0 y puede no llamar SetLastError
+        // (err == 0 porque acabamos de limpiarlo): aceptar «err == 0» daba
+        // por aplicado un envío que nunca llegó y cacheaba la ventana para
+        // siempre (icono amarillo hasta reiniciar el daemon).
+        if ok1.0 != 0 && ok2.0 != 0 {
             APLICADOS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert((hwnd.0 as usize, pid_de(hwnd)));
             crate::registro::registrar(&format!("icono verde aplicado (WM_SETICON) a {:p} big={} err={err1} small={} err={err2}", hwnd.0, ok1.0, ok2.0));
             return;

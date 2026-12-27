@@ -242,6 +242,34 @@ fn pagina_pedida(args: &[String]) -> Vec<std::ffi::OsString> {
     n.map(|n| vec!["-page".into(), n.to_string().into()]).unwrap_or_default()
 }
 
+/// Valor válido para `Scrollbars` en Sumatra 3.7 (el mismo que documenta la ayuda).
+fn valor_scrollbars_valido(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "overlay" | "windows" | "smart")
+}
+
+/// Ruta del libro de `lanzar [archivo]` buscando el primer posicional de
+/// `args[1..]` y saltando flags y los valores de `-page`. Antes miraba solo
+/// `args[1]`: `lanzar -page 12 libro.epub` decía «No encuentro el libro: -page».
+/// `Ok(None)` = ningún posicional (abre Sumatra normal); `Err(tok)` = el
+/// usuario dio una ruta que no existe (error, nunca caer al libro abierto).
+fn ruta_libro_lanzar(args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-page" {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let p = PathBuf::from(a);
+        return if p.is_file() { Ok(Some(p)) } else { Err(a.to_string()) };
+    }
+    Ok(None)
+}
+
 fn cmd_lanzar(args: &[String]) -> u8 {
     // AppUserModelID dedicado: el proceso y, sobre todo, los accesos directos.
     let app_id = anchos(instalador::APP_USER_MODEL_ID);
@@ -265,20 +293,23 @@ fn cmd_lanzar(args: &[String]) -> u8 {
         argumentos.push("-appdata".into());
         argumentos.push(entorno::dir_ajustes_instalado().into_os_string());
     }
-    match asegurar_ruta(args, 1) {
-        Some(archivo) => match guardia::revisar(&archivo) {
+    match ruta_libro_lanzar(args) {
+        Ok(Some(archivo)) => match guardia::revisar(&archivo) {
             guardia::Decision::Abrir(elegido) => {
                 pesado::anotar_lanzado(&elegido);
-                argumentos.extend(pagina_pedida(args));
+                // `-page N` solo cuando se abre el libro pedido: si la guardia
+                // cambió a un PDF hermano, la página del EPUB no le aplica.
+                if elegido == archivo {
+                    argumentos.extend(pagina_pedida(args));
+                }
                 argumentos.push(elegido.into_os_string());
             }
             guardia::Decision::Nada => return 0,
         },
-        None => {
-            if let Some(pedido) = args.get(1) {
-                avisar(&format!("No encuentro el libro:\n{pedido}"), "Sumatra Libra");
-                return 1;
-            }
+        Ok(None) => {}
+        Err(pedido) => {
+            avisar(&format!("No encuentro el libro:\n{pedido}"), "Sumatra Libra");
+            return 1;
         }
     }
     // Después de la guardia: si el aviso de libro pesado espera respuesta, el
@@ -426,14 +457,21 @@ fn cmd_tema(args: &[String]) -> u8 {
     while i < args.len() {
         let a = args[i].as_str();
         if let Some(v) = a.strip_prefix("--scrollbars=") {
+            if !valor_scrollbars_valido(v) {
+                println!("Valor de --scrollbars no válido: «{v}» (usa overlay|windows|smart)");
+                return 2;
+            }
             opts.scrollbars = Some(v.to_string());
         } else if a == "--scrollbars" {
             match args.get(i + 1) {
-                Some(v) => {
+                Some(v) if valor_scrollbars_valido(v) => {
                     opts.scrollbars = Some(v.clone());
                     i += 1;
                 }
-                None => {
+                _ => {
+                    // Sin valor, o seguido de otro flag (que se lo comía como
+                    // valor y guardaba `Scrollbars = --seleccion`), o valor
+                    // inventado: error y no se toca la configuración.
                     println!("--scrollbars necesita un valor (overlay|windows|smart)");
                     return 2;
                 }
@@ -895,6 +933,41 @@ mod pruebas {
         assert_eq!(pedida.as_deref(), Some(ruta.to_string_lossy().as_ref()));
         assert_eq!(texto_capitulo_n(&PathBuf::from(pedida.unwrap()), n.unwrap()).unwrap(), "Dos\n\nTexto dos.");
         let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn scrollbars_invalido_o_flag_vecino_no_se_acepta() {
+        assert!(valor_scrollbars_valido("overlay"));
+        assert!(valor_scrollbars_valido("windows"));
+        assert!(valor_scrollbars_valido("smart"));
+        assert!(!valor_scrollbars_valido("banana"));
+        assert!(!valor_scrollbars_valido("--seleccion"));
+        assert!(!valor_scrollbars_valido(""));
+        // `cmd_tema` falla con 2 ANTES de leer o escribir ajustes.
+        assert_eq!(cmd_tema(&args_de(&["tema", "papel", "--scrollbars", "--seleccion"])), 2);
+        assert_eq!(cmd_tema(&args_de(&["tema", "papel", "--scrollbars=banana"])), 2);
+        assert_eq!(cmd_tema(&args_de(&["tema", "papel", "--scrollbars"])), 2);
+    }
+
+    #[test]
+    fn ruta_libro_lanzar_con_flags_antes_del_libro() {
+        let md = md_temporal("lanzar-ruta");
+        let s = md.to_string_lossy().into_owned();
+        assert_eq!(
+            ruta_libro_lanzar(&args_de(&["lanzar", "-page", "12", &s])),
+            Ok(Some(md.clone()))
+        );
+        assert_eq!(
+            ruta_libro_lanzar(&args_de(&["lanzar", &s, "-page", "12"])),
+            Ok(Some(md.clone()))
+        );
+        assert_eq!(ruta_libro_lanzar(&args_de(&["lanzar", "-page", "12"])), Ok(None));
+        assert_eq!(ruta_libro_lanzar(&args_de(&["lanzar"])), Ok(None));
+        assert_eq!(
+            ruta_libro_lanzar(&args_de(&["lanzar", r"D:\no-existe-r3-libra.epub"])),
+            Err(r"D:\no-existe-r3-libra.epub".to_string())
+        );
+        let _ = std::fs::remove_file(&md);
     }
 
     #[test]

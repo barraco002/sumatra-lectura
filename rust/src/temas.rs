@@ -171,8 +171,47 @@ fn hallar_bloque(lineas: &[String], nombre: &str) -> Option<(usize, usize)> {
     let limite = indice_marcador(lineas);
     let apertura = format!("{nombre} [");
     let ini = lineas[..limite].iter().position(|l| l == &apertura)?;
-    let fin = (ini + 1..limite).find(|&i| lineas[i] == "]")?;
-    Some((ini, fin))
+    // Por profundidad de corchetes: si `FixedPageUI [` quedó sin cerrar, la
+    // primera línea «]» que haya puede ser la de `EBookUI` y editaríamos
+    // (o borraríamos) las claves de otro bloque. Subbloques `\t[`/`\t]` y
+    // bloques internos cuentan nivel.
+    let mut profundidad = 0i32;
+    for (i, l) in lineas.iter().enumerate().take(limite).skip(ini) {
+        let t = l.trim();
+        if t == "[" || t.ends_with(" [") {
+            profundidad += 1;
+        } else if t == "]" {
+            profundidad -= 1;
+            if profundidad <= 0 {
+                return if i > ini { Some((ini, i)) } else { None };
+            }
+        }
+    }
+    None
+}
+
+/// ¿Hay un bloque `bloque` abierto sin cerrar antes del marcador?
+fn hay_bloque_abierto(lineas: &[String], bloque: &str) -> bool {
+    let limite = indice_marcador(lineas);
+    let apertura = format!("{bloque} [");
+    let Some(ini) = lineas[..limite].iter().position(|l| l == &apertura) else { return false };
+    if hallar_bloque(lineas, bloque).is_some() {
+        return false;
+    }
+    // Cuenta desde ini por si alguno posterior sí cierra.
+    let mut profundidad = 0i32;
+    for l in &lineas[ini..limite] {
+        let t = l.trim();
+        if t == "[" || t.ends_with(" [") {
+            profundidad += 1;
+        } else if t == "]" {
+            profundidad -= 1;
+            if profundidad <= 0 {
+                return false;
+            }
+        }
+    }
+    profundidad > 0
 }
 
 fn poner_top(lineas: &mut Vec<String>, clave: &str, valor: &str) {
@@ -210,6 +249,19 @@ fn poner_en(lineas: &mut Vec<String>, bloque: &str, clave: &str, valor: &str) {
                 lineas[pos] = format!("\t{clave} = {valor}");
             } else {
                 lineas.insert(fin, format!("\t{clave} = {valor}"));
+            }
+        }
+        None if hay_bloque_abierto(lineas, bloque) => {
+            // Ya hay un `bloque [` abierto sin `]`: no anidar un segundo bloque
+            // igual dentro del abierto; la clave va al final de ese bloque,
+            // antes del marcador (donde Sumatra espera el cierre).
+            if limite < lineas.len() {
+                lineas.insert(limite, format!("\t{clave} = {valor}"));
+            } else {
+                while lineas.last().map(|l| l.is_empty()).unwrap_or(false) {
+                    lineas.pop();
+                }
+                lineas.push(format!("\t{clave} = {valor}"));
             }
         }
         None if limite < lineas.len() => {
@@ -341,8 +393,33 @@ fn ruta_tema_aplicado(destino_snapshot: &Path) -> PathBuf {
 fn leer_tema_aplicado(destino_snapshot: &Path) -> Option<String> {
     std::fs::read_to_string(ruta_tema_aplicado(destino_snapshot))
         .ok()
-        .map(|s| s.trim().to_string())
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
         .filter(|s| !s.is_empty())
+}
+
+/// Preset que el kit dejó aplicado la última vez (segunda línea de la
+/// anotación; archivos antiguos de una sola línea devuelven None).
+fn leer_estado_aplicado(destino_snapshot: &Path) -> Option<TemaKind> {
+    let s = std::fs::read_to_string(ruta_tema_aplicado(destino_snapshot)).ok()?;
+    match s.lines().nth(1).map(str::trim) {
+        Some("default") => Some(TemaKind::Default),
+        Some("papel") => Some(TemaKind::Papel),
+        Some("noche") => Some(TemaKind::Noche),
+        _ => None,
+    }
+}
+
+/// Estado en el que está el perfil para `ciclar`/`alternar`. Si el tema
+/// actual es el que el kit acaba de aplicar (`estado` + `tema`), manda ese
+/// estado: así el ciclo default → papel → noche → default no se atasca
+/// cuando el `default` del usuario se llama «Dark» (mismo nombre que noche).
+fn estado_para_ciclo(actual: &str, snapshot: &str, destino_snapshot: &Path) -> TemaKind {
+    if let (Some(est), Some(tema)) = (leer_estado_aplicado(destino_snapshot), leer_tema_aplicado(destino_snapshot)) {
+        if valor_top(actual, "Theme").as_deref() == Some(tema.as_str()) {
+            return est;
+        }
+    }
+    clasificar(actual, snapshot)
 }
 
 /// Anota el tema que se va a dejar aplicado. Devuelve Err si no puede: sin
@@ -350,7 +427,7 @@ fn leer_tema_aplicado(destino_snapshot: &Path) -> Option<String> {
 /// un cambio manual del usuario y lo recapturaría como `default` para
 /// siempre. Si el texto aplicado no trae `Theme` (default sin clave), se
 /// retira la anotación anterior para que no quede un valor rancio.
-fn guardar_tema_aplicado(destino_snapshot: &Path, texto_aplicado: &str) -> Result<(), String> {
+fn guardar_tema_aplicado(destino_snapshot: &Path, texto_aplicado: &str, kind: TemaKind) -> Result<(), String> {
     let ruta_aplicado = ruta_tema_aplicado(destino_snapshot);
     match valor_top(texto_aplicado, "Theme") {
         None => match std::fs::remove_file(&ruta_aplicado) {
@@ -359,10 +436,12 @@ fn guardar_tema_aplicado(destino_snapshot: &Path, texto_aplicado: &str) -> Resul
             Err(e) => Err(format!("no pude retirar la anotación de tema aplicado en {}: {e}", ruta_aplicado.display())),
         },
         Some(tema) => {
-            if leer_tema_aplicado(destino_snapshot).as_deref() == Some(tema.as_str()) {
+            let contenido = format!("{tema}\n{}\n", kind.etiqueta());
+            let previo = std::fs::read_to_string(&ruta_aplicado).ok();
+            if previo.as_deref() == Some(contenido.as_str()) {
                 return Ok(());
             }
-            escribir_bytes_atomico(&ruta_aplicado, tema.as_bytes()).map_err(|e| {
+            escribir_bytes_atomico(&ruta_aplicado, contenido.as_bytes()).map_err(|e| {
                 format!("no pude anotar el tema aplicado en {}: {e}", ruta_aplicado.display())
             })
         }
@@ -371,11 +450,11 @@ fn guardar_tema_aplicado(destino_snapshot: &Path, texto_aplicado: &str) -> Resul
 
 /// Vuelve la anotación de tema aplicado a su valor anterior (mejor esfuerzo)
 /// cuando el reemplazo de ajustes falla después de anotarla.
-fn restaurar_tema_aplicado(destino_snapshot: &Path, previo: Option<&str>) {
+fn restaurar_tema_aplicado(destino_snapshot: &Path, previo: Option<Vec<u8>>) {
     let ruta_aplicado = ruta_tema_aplicado(destino_snapshot);
     match previo {
         Some(t) => {
-            let _ = escribir_bytes_atomico(&ruta_aplicado, t.as_bytes());
+            let _ = escribir_bytes_atomico(&ruta_aplicado, &t);
         }
         None => {
             let _ = std::fs::remove_file(&ruta_aplicado);
@@ -658,19 +737,30 @@ fn aplicar_o_ciclar_bajo_mutex(
             .replace("\r\n", "\n")
             .replace('\r', "\n");
         let guardado = leer_snapshot_en(destino_snapshot)?;
-        // Se recaptura si el tema actual es uno propio del usuario (heurística
-        // de siempre) o si no coincide con el último que aplicó el kit (cubre
-        // que el usuario elija a mano Dark/Light Warm, que son de preset).
-        let recapturar = snapshot_viejo(&actual, &guardado) || cambio_manual_de_tema(&actual, destino_snapshot);
+        // Con anotación `.aplicado` (kit moderno) manda solo `actual != último
+        // aplicado`: la heurística por nombres (`snapshot_viejo`) confundía
+        // como «tema propio nuevo» un noche del kit tras cambiar LastDarkTheme
+        // y sobrescribía el snapshot del usuario con su tema oscuro. La
+        // heurística solo se usa en la primera pasada (sin anotación).
+        let recapturar = if leer_tema_aplicado(destino_snapshot).is_some() {
+            cambio_manual_de_tema(&actual, destino_snapshot)
+        } else {
+            snapshot_viejo(&actual, &guardado)
+        };
         let snapshot = if recapturar { actual.clone() } else { guardado };
+        let estado_base = if recapturar {
+            clasificar(&actual, &snapshot)
+        } else {
+            estado_para_ciclo(&actual, &snapshot, destino_snapshot)
+        };
         let (kind, nuevo) = match modo {
             ModoTema::Fijo(kind, opts) => (kind, aplicar_preset(&actual, &snapshot, kind, opts)),
             ModoTema::Ciclar(opts) => {
-                let siguiente = clasificar(&actual, &snapshot).siguiente();
+                let siguiente = estado_base.siguiente();
                 (siguiente, aplicar_preset(&actual, &snapshot, siguiente, opts))
             }
             ModoTema::Alternar(opts) => {
-                let otro = match clasificar(&actual, &snapshot) {
+                let otro = match estado_base {
                     TemaKind::Noche => TemaKind::Default,
                     _ => TemaKind::Noche,
                 };
@@ -731,8 +821,8 @@ fn aplicar_o_ciclar_bajo_mutex(
         // La anotación de tema aplicado se persiste ANTES de reemplazar los
         // ajustes y su error aborta sin tocarlos; si el reemplazo falla, se
         // revierte la anotación a su valor anterior.
-        let aplicado_previo = leer_tema_aplicado(destino_snapshot);
-        if let Err(e) = guardar_tema_aplicado(destino_snapshot, &nuevo) {
+        let aplicado_previo = std::fs::read(ruta_tema_aplicado(destino_snapshot)).ok();
+        if let Err(e) = guardar_tema_aplicado(destino_snapshot, &nuevo, kind) {
             if let Some(t) = &temporal {
                 let _ = std::fs::remove_file(t);
             }
@@ -743,7 +833,7 @@ fn aplicar_o_ciclar_bajo_mutex(
         if let Some(t) = temporal {
             if let Err(e) = reemplazar_temporal(&t, ruta) {
                 let _ = std::fs::remove_file(&t);
-                restaurar_tema_aplicado(destino_snapshot, aplicado_previo.as_deref());
+                restaurar_tema_aplicado(destino_snapshot, aplicado_previo);
                 return Err(e);
             }
         }
@@ -984,6 +1074,69 @@ mod pruebas {
         assert!(!leido.contains("Light Warm"));
         sin_temporales(&dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cambiar_lastdarktheme_con_noche_puesta_no_pisa_el_snapshot() {
+        let dir = dir_unico("lastdarktheme");
+        let ruta = dir.join("SumatraPDF-settings.txt");
+        let snapshot = dir.join("tema-default.txt");
+        let base = "Theme = MiTema\nLastDarkTheme = OscA\nDocumentColorsFollowTheme = smart\nThemes [\n\t[\n\t\tName = MiTema\n\t]\n\t[\n\t\tName = OscA\n\t]\n\t[\n\t\tName = OscB\n\t]\n]\n";
+        std::fs::write(&ruta, base).unwrap();
+        std::fs::write(&snapshot, base).unwrap();
+        let opts = OpcionesTema::default();
+        let aplicar = |modo| aplicar_o_ciclar_bloqueado(&ruta, &snapshot, modo, &mut |_| {}).unwrap();
+        aplicar(ModoTema::Fijo(TemaKind::Noche, &opts));
+        assert_eq!(valor_top(&crate::entorno::leer_ajustes(&ruta).unwrap(), "Theme").as_deref(), Some("OscA"));
+        // Cambia LastDarkTheme a OscB mientras sigue puesto OscA: vuelve a default.
+        let cambiado = crate::entorno::leer_ajustes(&ruta).unwrap().replace("LastDarkTheme = OscA", "LastDarkTheme = OscB");
+        std::fs::write(&ruta, cambiado).unwrap();
+        aplicar(ModoTema::Fijo(TemaKind::Default, &opts));
+        assert_eq!(
+            valor_top(&crate::entorno::leer_ajustes(&ruta).unwrap(), "Theme").as_deref(),
+            Some("MiTema"),
+            "default restaura MiTema y no recaptura el tema oscuro OscA"
+        );
+        assert!(crate::entorno::leer_ajustes(&snapshot).unwrap().contains("Theme = MiTema"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ciclo_y_alternar_no_se_atascan_si_default_se_llama_dark() {
+        let dir = dir_unico("default-dark");
+        let ruta = dir.join("SumatraPDF-settings.txt");
+        let snapshot = dir.join("tema-default.txt");
+        let base = "Theme = Dark\nDocumentColorsFollowTheme = off\nLastDarkTheme = Dark\n";
+        std::fs::write(&ruta, base).unwrap();
+        std::fs::write(&snapshot, base).unwrap();
+        let opts = OpcionesTema::default();
+        let dcft = |_: &str| {
+            valor_top(&crate::entorno::leer_ajustes(&ruta).unwrap(), "DocumentColorsFollowTheme")
+                .unwrap_or_default()
+        };
+        // Papel (smart) -> Noche -> Default (debe volver a off, no quedarse en smart).
+        aplicar_o_ciclar_bloqueado(&ruta, &snapshot, ModoTema::Fijo(TemaKind::Papel, &opts), &mut |_| {}).unwrap();
+        assert_eq!(dcft(""), "smart");
+        aplicar_o_ciclar_bloqueado(&ruta, &snapshot, ModoTema::Ciclar(&opts), &mut |_| {}).unwrap();
+        assert_eq!(
+            valor_top(&crate::entorno::leer_ajustes(&ruta).unwrap(), "Theme").as_deref(),
+            Some("Dark")
+        );
+        aplicar_o_ciclar_bloqueado(&ruta, &snapshot, ModoTema::Ciclar(&opts), &mut |_| {}).unwrap();
+        // Tras noche, ciclar va a default: DCFT vuelve a «off» del snapshot.
+        assert_eq!(dcft(""), "off", "el ciclo debe pasar por default (off) tras noche, no saltar a papel");
+        aplicar_o_ciclar_bloqueado(&ruta, &snapshot, ModoTema::Ciclar(&opts), &mut |_| {}).unwrap();
+        assert_eq!(dcft(""), "smart", "desde default cicla a papel (smart)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bloque_sin_cerrar_no_toca_el_bloque_siguiente() {
+        let t = "Theme = X\nFixedPageUI [\n\tTextColor = #000000\nEBookUI [\n\tSelectionColor = #123456\n]\n# Settings below are not recognized by the current version\n";
+        // FixedPageUI no se cierra en EBookUI: nunca se sobrescribe EBookUI.SelectionColor.
+        let salida = aplicar_preset(t, t, TemaKind::Default, &OpcionesTema { scrollbars: None, seleccion: true });
+        assert!(salida.contains("\tSelectionColor = #123456"), "EBookUI intacto: {salida}");
+        assert_eq!(salida.matches("FixedPageUI [").count(), 1, "no se anida un segundo FixedPageUI: {salida}");
     }
 
     #[test]

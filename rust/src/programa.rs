@@ -170,6 +170,15 @@ pub fn existe() -> bool {
     crate::entorno::registro_texto(HKEY_CURRENT_USER, &format!("Software\\Classes\\{PROGID}"), None).is_some()
 }
 
+/// El comando actualmente registrado en el ProgID (`... lanzar "%1"`), si existe.
+pub fn ruta_comando_registrado() -> Option<String> {
+    crate::entorno::registro_texto(
+        HKEY_CURRENT_USER,
+        &format!("Software\\Classes\\{PROGID}\\shell\\open\\command"),
+        None,
+    )
+}
+
 /// Quita todo lo que `registrar_en` puso bajo `base` (pruebas).
 pub fn borrar_rama(base: &str) {
     let b = w(base);
