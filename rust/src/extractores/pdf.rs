@@ -85,14 +85,30 @@ fn pagina_de(marcador: &PdfBookmark, total: i32) -> Option<u32> {
     Some(pagina as u32)
 }
 
+/// Tope de profundidad de marcadores: un PDF patológico con miles de `/First`
+/// encadenados desbordaba la pila del hilo trabajador (stack overflow, que
+/// `catch_unwind` NO atrapa y tumbaba el daemon).
+const MAX_NIVEL_MARCADORES: u32 = 64;
+/// Presupuesto de nodos visitados por libro: dos marcadores `/Next` en ciclo
+/// (A↔B) no los corta PDFium y sin tope recorren y empujan sin fin hasta OOM.
+const MAX_MARCADORES_VISITADOS: usize = 20_000;
+
 fn recorrer_marcadores(
     primero: Option<PdfBookmark>,
     nivel: u32,
     total: i32,
     salida: &mut Vec<Entrada>,
+    presupuesto: &mut usize,
 ) {
+    if nivel > MAX_NIVEL_MARCADORES {
+        return;
+    }
     let mut actual = primero;
     while let Some(marcador) = actual {
+        if *presupuesto == 0 {
+            break;
+        }
+        *presupuesto -= 1;
         let titulo = marcador.title().unwrap_or_default();
         let titulo_limpio = titulo.split_whitespace().collect::<Vec<_>>().join(" ");
         if !titulo_limpio.is_empty() {
@@ -100,7 +116,7 @@ fn recorrer_marcadores(
                 salida.push(Entrada::new(nivel, titulo_limpio, Destino::Pagina(pagina)));
             }
         }
-        recorrer_marcadores(marcador.first_child(), nivel + 1, total, salida);
+        recorrer_marcadores(marcador.first_child(), nivel.saturating_add(1), total, salida, presupuesto);
         actual = marcador.next_sibling();
     }
 }
@@ -118,33 +134,45 @@ fn lineas_de_pagina(documento: &PdfDocument, indice: u32) -> Result<Vec<LineaPag
         .get(indice as PdfPageIndex)
         .map_err(|e| format!("no pude abrir la página {}: {e}", indice + 1))?;
     let texto = pagina.text().map_err(|e| format!("no pude leer la página {}: {e}", indice + 1))?;
-    let mut lineas: Vec<LineaPagina> = Vec::new();
-    let mut top_actual: Option<f32> = None;
+    // Las líneas las da el propio motor (FPDFText_GetText): antes las formaba
+    // juntando caracteres por `loose_bounds().top()`, y en PDF reales con
+    // cajas flojas irregulares o marcas de salto cada palabra/sílaba acababa en
+    // su propia línea («Nota\ndel\neditor», «Pr / álogo», «53» partido en
+    // «5 / 3»). Así también se conservan las marcas de guion de partición
+    // (U+0002 / U+FFFE) de PDFium para `unir_guiones`.
+    let mut lineas: Vec<LineaPagina> = texto
+        .all()
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| LineaPagina { texto: l.to_string(), tamano: 12.0 })
+        .collect();
+    // Tamaño de letra aproximado por banda de línea base (`origin_y`), que no
+    // varía por ascendentes/descendentes como hace `loose_bounds`. Se usa solo
+    // para desempatar encabezados en `linea_del_titulo`.
+    let mut bandas: Vec<(f32, f32)> = Vec::new();
     for ch in texto.chars().iter() {
         let s = ch.unicode_string().unwrap_or_default();
-        if s.is_empty() {
+        if s.is_empty() || s.trim().is_empty() {
             continue;
         }
-        let top = ch.loose_bounds().map(|r| r.top().value).unwrap_or(0.0);
-        let tamano = ch.scaled_font_size().value;
-        let nueva = match top_actual {
-            None => true,
-            Some(t) => (top - t).abs() > (tamano.max(1.0) * 0.6),
-        };
-        if nueva {
-            lineas.push(LineaPagina { texto: String::new(), tamano });
-            top_actual = Some(top);
+        let y = ch.origin().map(|(_, y)| y.value).unwrap_or(0.0);
+        let tam = ch.scaled_font_size().value.max(1.0);
+        if let Some((_, tmax)) = bandas.iter_mut().find(|(ym, _)| (y - *ym).abs() <= tam * 0.35) {
+            if tam > *tmax {
+                *tmax = tam;
+            }
+        } else {
+            bandas.push((y, tam));
         }
-        let linea = lineas.last_mut().unwrap();
-        if tamano > linea.tamano {
-            linea.tamano = tamano;
+    }
+    // En coordenadas PDF la Y crece hacia arriba: orden de lectura arriba→abajo.
+    bandas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    for (k, l) in lineas.iter_mut().enumerate() {
+        if let Some(&(_, tam)) = bandas.get(k) {
+            l.tamano = tam;
         }
-        linea.texto.push_str(&s);
     }
-    for linea in &mut lineas {
-        linea.texto = linea.texto.trim().to_string();
-    }
-    lineas.retain(|l| !l.texto.is_empty());
     Ok(lineas)
 }
 
@@ -335,7 +363,8 @@ pub fn entradas_pdf(ruta: &Path) -> Result<Vec<Entrada>, String> {
         .map_err(|e| format!("no pude abrir el PDF «{}»: {e}", ruta.display()))?;
     let total = documento.pages().len();
     let mut entradas = Vec::new();
-    recorrer_marcadores(documento.bookmarks().root(), 0, total, &mut entradas);
+    let mut presupuesto = MAX_MARCADORES_VISITADOS;
+    recorrer_marcadores(documento.bookmarks().root(), 0, total, &mut entradas, &mut presupuesto);
     if entradas.is_empty() {
         // Sin marcadores utilizables: el documento entero como una entrada.
         entradas.push(Entrada::new(0, nombre_sin_extension(ruta), Destino::Pagina(0)));
@@ -367,16 +396,24 @@ pub fn texto_capitulo_pdf(
     incluir_hijos: bool,
     opciones: &OpcionesExtraccion,
 ) -> Result<String, String> {
-    let ini = match entradas[i].destino {
-        Destino::Pagina(p) => p,
-        _ => return Err("la entrada no es de un PDF".into()),
+    let ini = match entradas.get(i).and_then(|e| match &e.destino { Destino::Pagina(p) => Some(*p), _ => None }) {
+        Some(p) => p,
+        None if i >= entradas.len() => return Err("índice de entrada fuera de rango".to_string()),
+        None => return Err("la entrada no es de un PDF".into()),
     };
     let pdfium = pdfium()?;
     let documento = pdfium
         .load_pdf_from_file(ruta, None)
         .map_err(|e| format!("no pude abrir el PDF «{}»: {e}", ruta.display()))?;
     let total = documento.pages().len() as u32;
-    let fin = super::cierre(entradas, i, incluir_hijos, |e| matches!(e.destino, Destino::Pagina(p) if p < total));
+    if ini >= total {
+        return Err(format!("la página {} no existe en este PDF ({total} páginas)", ini + 1));
+    }
+    // Un marcador que apunta a una página ANTERIOR (índice desordenado) no
+    // puede cerrar este capítulo: antes se elegía como corte con `fp < ini` y
+    // el rango `ini..fp` era vacío, devolviendo solo el título y perdiendo el
+    // cuerpo del capítulo. Ahora el cierre debe ser en `ini..total`.
+    let fin = super::cierre(entradas, i, incluir_hijos, |e| matches!(e.destino, Destino::Pagina(p) if p >= ini && p < total));
     let protegidos: Vec<String> = entradas[i..].iter().map(|e| e.titulo.clone()).collect();
     let (hasta, titulo_fin_corte): (u32, Option<String>) = match fin {
         None => (total.saturating_sub(1), None),
@@ -565,6 +602,47 @@ mod pruebas {
         let texto = texto_capitulo_pdf(&ruta, &entradas, 0, true, &OpcionesExtraccion::default()).unwrap();
         assert!(texto.contains("Cuerpo del capítulo partido."), "{texto}");
         assert!(!texto.contains("Texto previo al título partido."), "{texto}");
+    }
+
+    #[test]
+    fn ciclo_de_marcadores_termina_sin_colgarse_ni_crecer_sin_fin() {
+        let ruta = fixture("ciclo-marcadores.pdf");
+        assert!(ruta.is_file(), "falta fixture ciclo-marcadores.pdf");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = entradas_pdf(&ruta);
+            let _ = tx.send(r);
+        });
+        let e = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("ciclo de marcadores colgó la lectura del índice")
+            .expect("índice legible pese al ciclo");
+        assert!(e.len() <= MAX_MARCADORES_VISITADOS, "acotado por presupuesto: {} entradas", e.len());
+    }
+
+    #[test]
+    fn marcadores_200_niveles_no_desbordan_la_pila() {
+        let ruta = fixture("marcadores-profundos.pdf");
+        assert!(ruta.is_file(), "falta fixture marcadores-profundos.pdf");
+        let e = entradas_pdf(&ruta).unwrap();
+        assert!(e.iter().all(|x| x.nivel <= MAX_NIVEL_MARCADORES), "nivel máximo respetado");
+        assert!(e.len() <= (MAX_NIVEL_MARCADORES + 1) as usize);
+        let _ = super::super::a_texto(&e);
+    }
+
+    #[test]
+    fn marcadores_con_paginas_no_monotonas_no_pierden_el_cuerpo() {
+        let ruta = fixture("marcadores-desorden.pdf");
+        assert!(ruta.is_file(), "falta fixture marcadores-desorden.pdf");
+        let e = entradas_pdf(&ruta).unwrap();
+        // Buscamos la entrada del «Capitulo Tres» (página 3, más adelante que las demás).
+        let idx = e.iter().position(|x| x.titulo.to_lowercase().contains("tres")).expect("marcador Tres");
+        let texto = texto_capitulo_pdf(&ruta, &e, idx, true, &OpcionesExtraccion::default()).unwrap();
+        assert!(texto.to_uppercase().contains("CUERPO_TRES"), "incluye su cuerpo y no solo el título: {texto}");
+        // Índice fuera de rango y página imposible: Err, nunca pánico.
+        assert!(texto_capitulo_pdf(&ruta, &e, 99, true, &OpcionesExtraccion::default()).is_err());
+        let raros = vec![Entrada::new(0, "Malo", Destino::Pagina(u32::MAX))];
+        assert!(texto_capitulo_pdf(&ruta, &raros, 0, true, &OpcionesExtraccion::default()).is_err());
     }
 
     #[test]

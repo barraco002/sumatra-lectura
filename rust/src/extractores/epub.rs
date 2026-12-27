@@ -3,7 +3,7 @@
 //! entidades HTML sin DTD, hrefs resueltos desde el nav, DRM detectado, y
 //! cortes por título del cuerpo cuando el índice no coincide con él.
 
-use super::{Entrada, Destino, con_titulo, siguiente_tras_valida};
+use super::{Entrada, Destino, con_titulo};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -96,7 +96,10 @@ pub fn preparar_xml(datos: &[u8]) -> String {
 /// roxmltree trae su propia defensa contra la expansión de entidades
 /// («billion laughs») y el tope de nodos acota la memoria.
 pub fn parse_xml(texto: &str) -> Result<roxmltree::Document<'_>, String> {
-    let opciones = roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: 5_000_000, ..Default::default() };
+    // 500.000 nodos ya son decenas de megas de estructura; un capítulo real
+    // usa unos miles. El tope de 5M permitía que un XHTML de 16 MB con 4M de
+    // `<a/>` consumiera >300 MB de RAM antes de parsear nada útil.
+    let opciones = roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: 500_000, ..Default::default() };
     roxmltree::Document::parse_with_options(texto, opciones).map_err(|e| format!("XML no válido: {e}"))
 }
 
@@ -182,7 +185,17 @@ fn empujar_escapado(salida: &mut String, c: char) {
 ///
 /// Recorre el texto una sola vez y sin copiarlo a un `Vec<char>` (con un
 /// capítulo de 20 MB eso eran 80 MB de más por copia).
+/// Tope de salida de `sustituir_entidades`: un `&` suelto pasa a `&amp;`
+/// (5 bytes por byte de entrada) y sin freno un XHTML de 62 MB de `&` llegaba
+/// a ~586 MB de working set antes de fallar o arrancar. 64 MiB es de sobra
+/// para cualquier documento real (el límite de lectura por entrada es 32 MiB).
+const TOPE_SALIDA_XML: usize = 64 * 1024 * 1024;
+
 fn sustituir_entidades(texto: &str) -> String {
+    sustituir_entidades_limitada(texto, TOPE_SALIDA_XML)
+}
+
+fn sustituir_entidades_limitada(texto: &str, tope: usize) -> String {
     const XML: &[&str] = &["amp", "lt", "gt", "quot", "apos"];
     // El nombre de entidad HTML más largo tiene 31 letras; por encima de
     // esto no se busca en la tabla (se conserva literal), pero el barrido
@@ -192,6 +205,11 @@ fn sustituir_entidades(texto: &str) -> String {
     let mut salida = String::with_capacity(texto.len() + texto.len() / 64);
     let mut resto = texto;
     while let Some(p) = resto.find(|c: char| c == '&' || (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{fffe}' || c == '\u{ffff}') {
+        if salida.len() > tope {
+            // Presupuesto de salida agotado: cortar aquí (XML incompleto →
+            // `parse_xml` dará error limpio) en vez de seguir inflando RAM.
+            return salida;
+        }
         // ¿Estamos dentro de un CDATA abierto en este tramo? Entonces el
         // tramo hasta `]]>` va verbatim (un `&` ahí es texto, no entidad).
         let previo = &resto[..p];
@@ -278,7 +296,7 @@ fn leer_archivo(z: &mut ZipArchive<std::fs::File>, nombre: &str) -> Result<Vec<u
         .map_err(|_| format!("falta «{nombre}» dentro del EPUB"))?;
     // Un archivo interno descomunal (EPUB dañado o malicioso) agotaría la
     // memoria del daemon residente; ningún capítulo real se acerca a esto.
-    const TOPE: u64 = 64 * 1024 * 1024;
+    const TOPE: u64 = 32 * 1024 * 1024;
     if entrada.size() > TOPE {
         return Err(format!("«{nombre}» dentro del EPUB es demasiado grande ({} MB)", entrada.size() / (1024 * 1024)));
     }
@@ -315,9 +333,11 @@ pub fn percent_decodificar(s: &str) -> String {
 
 /// Une una ruta relativa del zip desde una carpeta base, normalizando `.`/`..`.
 /// Un href con `/` inicial es relativo a la raíz del ZIP (sin base) y las
-/// `\` de productores viejos actúan como separador.
+/// `\` de productores viejos actúan como separador. NO corta en `#`: aquí
+/// recibimos la ruta ya separada de su fragmento (y un archivo del ZIP puede
+/// llamarse «cap#1.xhtml» tras decodificar `%23`).
 pub fn ruta_zip(base: &str, href: &str) -> String {
-    let href = href.split('#').next().unwrap_or("").replace('\\', "/");
+    let href = href.replace('\\', "/");
     let mut partes: Vec<&str> = Vec::new();
     if !href.starts_with('/') && !base.is_empty() {
         partes.extend(base.split('/').filter(|p| !p.is_empty() && *p != "."));
@@ -332,6 +352,14 @@ pub fn ruta_zip(base: &str, href: &str) -> String {
         }
     }
     partes.join("/")
+}
+
+/// Ruta dentro del ZIP a partir de un `href` crudo del índice/manifiesto:
+/// corta el fragmento ANTES de percent-decodificar (para que `%23` sea un
+/// `#` del nombre de archivo, no el inicio de un fragmento inexistente).
+fn ruta_de_href(base: &str, href: &str) -> String {
+    let sin_fragmento = href.split('#').next().unwrap_or("");
+    ruta_zip(base, &percent_decodificar(sin_fragmento))
 }
 
 struct Manifiesto {
@@ -452,13 +480,20 @@ fn recorrer_nav(ol: Nodo<'_>, nivel: u32, salida: &mut Vec<(u32, String, String)
         let enlace = li
             .children()
             .find(|c| c.is_element() && (local(*c) == "a" || local(*c) == "span"));
-        let (titulo, href) = match enlace {
+        let (titulo, mut href) = match enlace {
             Some(a) => (
                 texto_de(a),
                 attr_local(a, "href").unwrap_or("").to_string(),
             ),
             None => (String::new(), String::new()),
         };
+        // Si un `<span>` ocupa el principio del `<li>`, buscar el primer `<a>`
+        // con href entre los hijos directos (no dentro de sub-`<ol>`).
+        if href.is_empty() {
+            if let Some(a) = hijos(li, "a").into_iter().find(|a| !attr_local(*a, "href").unwrap_or("").is_empty()) {
+                href = attr_local(a, "href").unwrap_or("").to_string();
+            }
+        }
         if !titulo.is_empty() {
             salida.push((nivel, titulo, href));
         }
@@ -505,7 +540,7 @@ pub fn entradas_epub(ruta: &Path) -> Result<Vec<Entrada>, String> {
     let mut por_ruta: HashMap<String, i32> = HashMap::new();
     for (i, idref) in man.spine.iter().enumerate() {
         if let Some((href, _)) = man.por_id.get(idref) {
-            por_ruta.insert(ruta_zip(&man.base_opf, &percent_decodificar(href)), i as i32);
+            por_ruta.insert(ruta_de_href(&man.base_opf, href), i as i32);
         }
     }
     // El mismo orden que Sumatra 3.7 (MuPDF con su parche 0119): primero el
@@ -518,7 +553,7 @@ pub fn entradas_epub(ruta: &Path) -> Result<Vec<Entrada>, String> {
     let mut base_indice = man.base_opf.clone();
     if let Some(id_ncx) = &man.toc_id {
         if let Some((href, _)) = man.por_id.get(id_ncx) {
-            let ruta_ncx = ruta_zip(&man.base_opf, &percent_decodificar(href));
+            let ruta_ncx = ruta_de_href(&man.base_opf, href);
             if let Ok(datos) = leer_archivo(&mut z, &ruta_ncx) {
                 let txt = preparar_xml(&datos);
                 if let Ok(doc) = parse_xml(&txt) {
@@ -538,7 +573,7 @@ pub fn entradas_epub(ruta: &Path) -> Result<Vec<Entrada>, String> {
         for id in &man.orden {
             let Some((href, props)) = man.por_id.get(id) else { continue };
             if props.split_whitespace().any(|p| p == "nav") {
-                let ruta_nav = ruta_zip(&man.base_opf, &percent_decodificar(href));
+                let ruta_nav = ruta_de_href(&man.base_opf, href);
                 if let Ok(datos) = leer_archivo(&mut z, &ruta_nav) {
                     let txt = preparar_xml(&datos);
                     if let Ok(doc) = parse_xml(&txt) {
@@ -569,7 +604,7 @@ pub fn entradas_epub(ruta: &Path) -> Result<Vec<Entrada>, String> {
     let mut entradas = Vec::new();
     for (i, idref) in man.spine.iter().enumerate() {
         let Some((href, _)) = man.por_id.get(idref) else { continue };
-        let interna = ruta_zip(&man.base_opf, &percent_decodificar(href));
+        let interna = ruta_de_href(&man.base_opf, href);
         let Ok(datos) = leer_archivo(&mut z, &interna) else { continue };
         let txt = preparar_xml(&datos);
         let Ok(doc) = parse_xml(&txt) else { continue };
@@ -791,8 +826,51 @@ fn abre_documento(entradas: &[Entrada], i: usize) -> bool {
     s >= 0 && fragmento_de(&entradas[i]).is_empty() && !entradas[..i].iter().any(|e| spine_de(e) == s)
 }
 
-/// `ini_abre` / `fin_abre`: `abre_documento` de cada extremo.
-fn extraer_epub(ruta: &Path, ini: &Entrada, ini_abre: bool, fin: Option<(&Entrada, bool)>) -> Result<String, String> {
+/// K-ésimo elemento cuyo texto normalizado coincide exactamente con el
+/// título (para entradas repetidas con el mismo título en el mismo XHTML y
+/// sin fragmentos, como «Notas» en NCX antiguos).
+fn ancla_por_titulo_ocurrencia(doc: &roxmltree::Document, titulo: &str, ocurrencia: usize) -> Option<roxmltree::NodeId> {
+    use crate::limpieza::normalizar;
+    let objetivo = normalizar(titulo);
+    if objetivo.is_empty() {
+        return None;
+    }
+    let max = titulo.len() * 3 + 120;
+    doc.descendants()
+        .filter(|e| e.is_element() && matches!(local(*e), "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "div" | "strong" | "b"))
+        .filter(|e| texto_acotado(*e, max).is_some_and(|t| normalizar(&t) == objetivo))
+        .nth(ocurrencia)
+        .map(|e| e.id())
+}
+
+/// Cuántas entradas anteriores a `idx` comparten lomo y título normalizado.
+fn ocurrencia_en_lomo(entradas: &[Entrada], idx: usize) -> usize {
+    let s = spine_de(&entradas[idx]);
+    let obj = crate::limpieza::normalizar(&entradas[idx].titulo);
+    entradas[..idx.min(entradas.len())]
+        .iter()
+        .filter(|e| spine_de(e) == s && crate::limpieza::normalizar(&e.titulo) == obj)
+        .count()
+}
+
+/// Busca el ancla de una entrada: por fragmento, luego por la ocurrencia
+/// correspondiente de su título y por último por similitud de título.
+fn ancla_de_entrada(doc: &roxmltree::Document, entradas: &[Entrada], idx: usize) -> Option<roxmltree::NodeId> {
+    let e = &entradas[idx];
+    buscar_ancla(doc, &fragmento_de(e))
+        .or_else(|| ancla_por_titulo_ocurrencia(doc, &e.titulo, ocurrencia_en_lomo(entradas, idx)))
+        .or_else(|| ancla_por_titulo(doc, &e.titulo))
+}
+
+/// `ini_abre`: `abre_documento` de `entradas[ini_i]`; `fin_j` es el índice de
+/// la entrada que cierra (si la hay) en `entradas`.
+fn extraer_epub(ruta: &Path, entradas: &[Entrada], ini_i: usize, ini_abre: bool, fin_j: Option<usize>) -> Result<String, String> {
+    let ini = &entradas[ini_i];
+    let fin_titulo: Option<(&Entrada, bool)> = fin_j.map(|j| {
+        let f = &entradas[j];
+        (f, abre_documento(entradas, j))
+    });
+    let fin = fin_titulo;
     let mut z = abrir(ruta)?;
     let man = manifiesto_y_spine(&mut z)?;
     // Alineado con el lomo completo (como `por_ruta` en `entradas_epub`): un
@@ -800,7 +878,7 @@ fn extraer_epub(ruta: &Path, ini: &Entrada, ini_abre: bool, fin: Option<(&Entrad
     let documentos: Vec<Option<String>> = man
         .spine
         .iter()
-        .map(|r| man.por_id.get(r).map(|(h, _)| ruta_zip(&man.base_opf, &percent_decodificar(h))))
+        .map(|r| man.por_id.get(r).map(|(h, _)| ruta_de_href(&man.base_opf, h)))
         .collect();
     let ini_spine = spine_de(ini);
     let ultimo = match fin {
@@ -809,10 +887,13 @@ fn extraer_epub(ruta: &Path, ini: &Entrada, ini_abre: bool, fin: Option<(&Entrad
         Some((f, true)) if spine_de(f) > ini_spine => spine_de(f) - 1,
         Some((f, _)) => spine_de(f),
     };
-    let fin = fin.map(|(f, _)| f);
-    if ultimo < ini_spine {
-        return Err("el índice apunta a un documento anterior en el lomo (entradas desordenadas)".to_string());
-    }
+    // Si la entrada siguiente del índice apunta a un lomo anterior (p. ej.
+    // NCX con «Índice» primero en su navMap pero su XHTML del lomo va tras la
+    // portada: pasa en «Alejandro de Macedonia»), esta entrada cubre SU
+    // documento del lomo entero: no se corta en un documento anterior.
+    let ultimo = if ultimo < ini_spine { ini_spine } else { ultimo };
+    let fin_doc = if fin_j.is_some_and(|j| spine_de(&entradas[j]) < ini_spine) { None } else { fin_j };
+    let fin = if fin_doc.is_none() { None } else { fin_titulo };
     let mut partes: Vec<String> = Vec::new();
     // Ningún documento del rango se salta en silencio: si falta alguno, la
     // copia saldría incompleta y el error nombra cada omitido y su motivo.
@@ -850,14 +931,14 @@ fn extraer_epub(ruta: &Path, ini: &Entrada, ini_abre: bool, fin: Option<(&Entrad
         let mut ini_el: Option<roxmltree::NodeId> = None;
         let mut fin_el: Option<roxmltree::NodeId> = None;
         if s == ini_spine && !ini_abre {
-            ini_el = buscar_ancla(&doc, &fragmento_de(ini)).or_else(|| ancla_por_titulo(&doc, &ini.titulo));
+            ini_el = ancla_de_entrada(&doc, entradas, ini_i);
         }
-        if let Some(f) = fin {
-            if s == spine_de(f) {
-                fin_el = buscar_ancla(&doc, &fragmento_de(f)).or_else(|| ancla_por_titulo(&doc, &f.titulo));
+        if let Some(j) = fin_doc {
+            if s == spine_de(&entradas[j]) {
+                fin_el = ancla_de_entrada(&doc, entradas, j);
             }
         }
-        if let Some(f) = fin {
+        if let Some((f, _)) = fin {
             if s == spine_de(f) && fin_el.is_none() {
                 if s == ini_spine {
                     return Err("no se puede separar este capítulo del siguiente dentro del mismo documento (los títulos del índice no coinciden con los encabezados)".to_string());
@@ -880,7 +961,7 @@ fn extraer_epub(ruta: &Path, ini: &Entrada, ini_abre: bool, fin: Option<(&Entrad
         }
         if s == ini_spine {
             if let (Some(i_el), Some(f_el)) = (ini_el, fin_el) {
-                if fin.is_some_and(|f| s == spine_de(f)) {
+                if fin_doc.is_some_and(|j| s == spine_de(&entradas[j])) {
                     let posicion = |id: roxmltree::NodeId| doc.descendants().position(|n| n.id() == id);
                     if let (Some(pi), Some(pf)) = (posicion(i_el), posicion(f_el)) {
                         if pf <= pi {
@@ -910,26 +991,32 @@ pub fn texto_capitulo_epub(
     i: usize,
     incluir_hijos: bool,
 ) -> Result<String, String> {
-    let ini = &entradas[i];
-    let fin = if incluir_hijos {
-        siguiente_tras_valida(entradas, i, |e| spine_de(e) >= 0)
-    } else {
-        entradas[i + 1..].iter().find(|e| spine_de(e) >= 0)
+    let Some(ini) = entradas.get(i) else {
+        return Err("índice de entrada fuera de rango".to_string());
     };
-    let fin = fin.map(|f| {
-        let j = entradas.iter().position(|e| std::ptr::eq(e, f)).unwrap_or(i);
-        (f, abre_documento(entradas, j))
-    });
+    let fin_j: Option<usize> = if incluir_hijos {
+        (i + 1..entradas.len()).find(|&j| entradas[j].nivel <= entradas[i].nivel).and_then(|hermana| {
+            entradas[hermana..].iter().position(|e| spine_de(e) >= 0).map(|p| hermana + p)
+        })
+    } else {
+        (i + 1..entradas.len()).find(|&j| spine_de(&entradas[j]) >= 0)
+    };
     if spine_de(ini) < 0 {
+        // «Solo esta sección» sobre un grupo sin sitio propio («Parte I»): no
+        // delegar en el hijo (era el mismo `hijo` que `fin` y copiaba su
+        // epígrafe o daba un falso error de orden).
+        if !incluir_hijos {
+            return Ok(ini.titulo.clone());
+        }
         match desde_el_principio(entradas, i) {
             None => return Ok(ini.titulo.clone()),
             Some(hijo) => {
-                let texto = extraer_epub(ruta, &entradas[hijo], abre_documento(entradas, hijo), fin)?;
+                let texto = extraer_epub(ruta, entradas, hijo, abre_documento(entradas, hijo), fin_j)?;
                 return Ok(con_titulo(&ini.titulo, &texto));
             }
         }
     }
-    let texto = extraer_epub(ruta, ini, abre_documento(entradas, i), fin)?;
+    let texto = extraer_epub(ruta, entradas, i, abre_documento(entradas, i), fin_j)?;
     Ok(con_titulo(&ini.titulo, &texto))
 }
 
@@ -1288,6 +1375,89 @@ mod pruebas {
     /// Segunda entrada en el spine 0 sin ancla localizable: error, no copia
     /// desde el principio del documento (duplicaría el capítulo anterior).
     #[test]
+    fn titulos_repetidos_en_el_mismo_xhtml_no_se_mezclan() {
+        let ruta = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/titulos-repetidos.epub");
+        assert!(ruta.is_file(), "falta titulos-repetidos.epub");
+        let e = entradas_epub(&ruta).unwrap();
+        assert_eq!(e.len(), 2);
+        let t0 = texto_capitulo_epub(&ruta, &e, 0, true).unwrap();
+        let t1 = texto_capitulo_epub(&ruta, &e, 1, true).unwrap();
+        assert!(t0.contains("PRIMERA_NOTA") && !t0.contains("SEGUNDA_NOTA"), "primera nota: {t0}");
+        assert!(t1.contains("SEGUNDA_NOTA") && !t1.contains("PRIMERA_NOTA"), "segunda nota: {t1}");
+    }
+
+    #[test]
+    fn archivo_con_porcentaje_23_se_lee_de_verdad() {
+        let ruta = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nombre-con-hash.epub");
+        assert!(ruta.is_file(), "falta nombre-con-hash.epub");
+        let e = entradas_epub(&ruta).unwrap();
+        assert!(matches!(e[0].destino, Destino::Spine { indice: 0, .. }));
+        let t = texto_capitulo_epub(&ruta, &e, 0, true).unwrap();
+        assert!(t.contains("TEXTO_HASH"), "{t}");
+    }
+
+    #[test]
+    fn parte_sin_sitio_solo_seccion_no_roba_texto_del_hijo() {
+        let ruta = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parte-sin-sitio.epub");
+        assert!(ruta.is_file(), "falta parte-sin-sitio.epub");
+        let e = entradas_epub(&ruta).unwrap();
+        assert!(matches!(e[0].destino, Destino::Spine { indice: -1, .. }));
+        let sola = texto_capitulo_epub(&ruta, &e, 0, false).unwrap();
+        assert!(!sola.contains("EPIGRAFE_ANTES_DEL_H1") && !sola.contains("Cuerpo uno."), "sin texto del hijo: {sola}");
+        // Y «con hijos» sí copia la parte con su contenido esperado.
+        let con = texto_capitulo_epub(&ruta, &e, 0, true).unwrap();
+        assert!(con.contains("EPIGRAFE_ANTES_DEL_H1") || con.contains("Cuerpo uno."), "{con}");
+    }
+
+    #[test]
+    fn nav_con_span_antes_que_a_conserva_el_enlace() {
+        let ruta = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nav-span-antes-a.epub");
+        assert!(ruta.is_file(), "falta nav-span-antes-a.epub");
+        let e = entradas_epub(&ruta).unwrap();
+        assert_eq!(e[0].titulo, "Titulo en span");
+        assert!(matches!(e[0].destino, Destino::Spine { indice: 0, .. }), "tiene sitio en el lomo: {:?}", e[0].destino);
+        assert!(texto_capitulo_epub(&ruta, &e, 0, true).unwrap().contains("CUERPO_C1"));
+    }
+
+    #[test]
+    fn limites_de_memoria_en_entidades_y_nodos() {
+        // Presupuesto de salida: muchos '&' no amplifican sin freno.
+        let s = sustituir_entidades_limitada(&"&".repeat(2_000), 120);
+        assert!(s.len() <= 130, "acotado por el presupuesto: {}", s.len());
+        assert!(s.starts_with("&amp;"));
+        // Límite de nodos de roxmltree: 500.001 nodos ya no parsean.
+        let xml = format!("<r>{}</r>", "<a/>".repeat(500_001));
+        assert!(parse_xml(&xml).is_err(), "supera nodes_limit y devuelve Err");
+    }
+
+    #[test]
+    fn indice_de_entrada_fuera_de_rango_no_paniquea() {
+        let ruta = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/nav-span-antes-a.epub");
+        assert!(texto_capitulo_epub(&ruta, &[], 0, true).is_err());
+        assert!(texto_capitulo_epub(&ruta, &[], 5, false).is_err());
+    }
+
+    #[test]
+    fn entrada_de_indice_antes_en_nav_que_en_lomo_copia_su_documento() {
+        let opf = "<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\"><metadata/><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/><item id=\"p\" href=\"portada.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"i\" href=\"indice.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"p\"/><itemref idref=\"i\"/></spine></package>";
+        let nav = "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><nav epub:type=\"toc\"><ol><li><a href=\"indice.xhtml\">Índice</a></li><li><a href=\"portada.xhtml\">Portada</a></li></ol></nav></body></html>";
+        let ruta = crear_epub(
+            "ncx-desordenado.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", opf),
+                ("OEBPS/nav.xhtml", nav),
+                ("OEBPS/indice.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>Índice</h1><p>Uno Dos Tres, capítulos del libro.</p></body></html>"),
+                ("OEBPS/portada.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>Portada</h1><p>Solo título de portada.</p></body></html>"),
+            ],
+        );
+        let e = entradas_epub(&ruta).unwrap();
+        let t0 = texto_capitulo_epub(&ruta, &e, 0, true).unwrap();
+        assert!(t0.contains("Uno Dos Tres") && !t0.contains("Solo título de portada."), "{t0}");
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
     fn segundo_en_spine_cero_sin_ancla_es_error() {
         let nav = "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><nav epub:type=\"toc\"><ol><li><a href=\"c1.xhtml\">Capítulo 1</a></li><li><a href=\"c1.xhtml\">Capítulo 2</a></li></ol></nav></body></html>";
         let ruta = crear_epub(
@@ -1393,10 +1563,12 @@ mod tests {
 
     #[test]
     fn ruta_zip_absoluta_y_backslashes() {
-        use super::ruta_zip;
+        use super::{ruta_de_href, ruta_zip};
         assert_eq!(ruta_zip("OEBPS", "/OEBPS/c1.xhtml"), "OEBPS/c1.xhtml");
         assert_eq!(ruta_zip("OEBPS", "sub\\c1.xhtml"), "OEBPS/sub/c1.xhtml");
         assert_eq!(ruta_zip("OEBPS", "../c1.xhtml"), "c1.xhtml");
-        assert_eq!(ruta_zip("OEBPS/nav", "../c1.xhtml#frag"), "OEBPS/c1.xhtml");
+        assert_eq!(ruta_zip("OEBPS", "cap#1.xhtml"), "OEBPS/cap#1.xhtml");
+        assert_eq!(ruta_de_href("OEBPS/nav", "../c1.xhtml#frag"), "OEBPS/c1.xhtml");
+        assert_eq!(ruta_de_href("OEBPS", "cap%231.xhtml#s"), "OEBPS/cap#1.xhtml");
     }
 }

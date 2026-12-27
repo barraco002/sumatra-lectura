@@ -144,6 +144,16 @@ impl Lector {
         self.actual.clear();
     }
 
+    fn cerrar_encabezado(&mut self) {
+        if let Some(nivel) = self.encabezado.take() {
+            let texto = colapsar(&self.actual.concat());
+            if !texto.is_empty() {
+                self.bloques.push(Bloque { nivel, texto });
+            }
+            self.actual.clear();
+        }
+    }
+
     fn abrir(&mut self, tag: &str) {
         // Un `<body>` sin `</head>` cierra el head implícitamente: si no, el
         // contador de salto quedaría a >0 y se perdería todo el libro.
@@ -154,11 +164,12 @@ impl Lector {
             self.saltar.retain(|t| t != "head");
         }
         if SALTAR.contains(&tag) {
-            // Dentro de un script/style/head ya abierto, otra etiqueta de
-            // salto es texto crudo, no un anidamiento: apilarla dejaba un
-            // salto fantasma tras cerrar el script exterior y se perdía el
-            // resto del documento.
-            if !self.saltando() {
+            // `<head><script>…</script></head>` SÍ apila script encima de
+            // head (para que un `</head>` escrito dentro del JS no cierre el
+            // head antes de tiempo); dentro de script/style ya abierto, un
+            // `<style>` es texto crudo y NO se apila (evita salto fantasma).
+            let tope = self.saltar.last().map(String::as_str);
+            if tope.is_none() || (tope == Some("head") && tag != "head") {
                 self.saltar.push(tag.to_string());
             }
             return;
@@ -174,20 +185,31 @@ impl Lector {
             }
             return;
         }
-        if let Some(n) = tag.strip_prefix('h').filter(|r| r.len() == 1 && r.chars().next().map(|c| ('1'..='6').contains(&c)).unwrap_or(false)) {
-            if self.encabezado.is_none() {
-                self.cerrar();
-                self.encabezado = n.parse().ok();
-            }
-        } else if BLOQUES.contains(&tag) && self.encabezado.is_none() {
+        let nivel_h = tag
+            .strip_prefix('h')
+            .filter(|r| r.len() == 1 && r.chars().next().map(|c| ('1'..='6').contains(&c)).unwrap_or(false))
+            .and_then(|n| n.parse::<u32>().ok());
+        if let Some(n) = nivel_h {
+            // En HTML un encabezado no admite otro encabezado dentro ni un
+            // bloque de párrafo: `<h1>Uno<p>Texto<h2>Dos` cierra implícitamente
+            // el `<h1>` en `<p>` (y abre un `<h2>` nuevo en «Dos»). Antes
+            // todo quedaba dentro del h1 y el índice se reducía a un título
+            // gigante con el cuerpo pegado.
+            self.cerrar_encabezado();
+            self.cerrar();
+            self.encabezado = Some(n);
+        } else if BLOQUES.contains(&tag) {
+            self.cerrar_encabezado();
             self.cerrar();
         }
     }
 
     fn cerrar_tag(&mut self, tag: &str) {
         if SALTAR.contains(&tag) {
-            if let Some(pos) = self.saltar.iter().rposition(|t| t == tag) {
-                self.saltar.remove(pos);
+            // Solo cierra el tope de la pila (LIFO real): un `</head>` dentro
+            // de un `<script>` abierto en head no cierra el head.
+            if self.saltar.last().map(String::as_str) == Some(tag) {
+                self.saltar.pop();
             }
             return;
         }
@@ -221,12 +243,8 @@ impl Lector {
     /// Cierre al EOF: un encabezado sin cerrar conserva su nivel en vez de
     /// salir como párrafo nivel 0 (y perder el capítulo del índice).
     fn cerrar_final(&mut self) {
-        if let Some(nivel) = self.encabezado.take() {
-            let texto = colapsar(&self.actual.concat());
-            if !texto.is_empty() {
-                self.bloques.push(Bloque { nivel, texto });
-            }
-            self.actual.clear();
+        if self.encabezado.is_some() {
+            self.cerrar_encabezado();
         } else {
             self.cerrar();
         }
@@ -375,11 +393,12 @@ pub fn entradas_html(ruta: &Path) -> Result<Vec<Entrada>, String> {
 
 pub fn texto_capitulo_html(ruta: &Path, entradas: &[Entrada], i: usize, incluir_hijos: bool) -> Result<String, String> {
     let bloques = bloques_html(ruta)?;
-    let ini = match entradas[i].destino {
-        Destino::Bloque(k) => k,
-        _ => return Err("la entrada no es de HTML".into()),
+    let ini = match entradas.get(i).and_then(|e| match &e.destino { Destino::Bloque(k) => Some(*k), _ => None }) {
+        Some(k) => k,
+        None if i >= entradas.len() => return Err("índice de entrada fuera de rango".to_string()),
+        None => return Err("la entrada no es de HTML".into()),
     };
-    let hasta = super::cierre(entradas, i, incluir_hijos, |_| true)
+    let hasta = super::cierre(entradas, i, incluir_hijos, |e| matches!(e.destino, Destino::Bloque(_)))
         .map(|e| match e.destino { Destino::Bloque(k) => k, _ => bloques.len() })
         .unwrap_or(bloques.len());
     if ini >= bloques.len() {
@@ -472,6 +491,37 @@ mod pruebas {
         let b = bloques_de_html("<p>visible</p><!-- sin cerrar");
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].texto, "visible");
+    }
+
+    #[test]
+    fn h_sin_cerrar_se_cierra_al_siguiente_bloque_o_encabezado() {
+        let b = bloques_de_html("<html><body><h1>Título Uno<p>Cuerpo uno largo.<h2>Sección Dos<p>Cuerpo dos.</body></html>");
+        let titulos: Vec<&str> = b.iter().filter(|x| x.nivel > 0).map(|x| x.texto.as_str()).collect();
+        assert_eq!(titulos, vec!["Título Uno", "Sección Dos"]);
+        assert!(b.iter().any(|x| x.texto == "Cuerpo uno largo."));
+        assert!(b.iter().any(|x| x.texto == "Cuerpo dos."));
+    }
+
+    #[test]
+    fn cierre_head_dentro_de_script_no_fuga_el_js() {
+        let html = "<html><head><script>var s = \"</head><h1>Fake</h1>\";</script></head><body><h1>Real</h1><p>Cuerpo real.</p></body></html>";
+        let ruta = std::env::temp_dir().join(format!("libra-html-script-head-{}.html", std::process::id()));
+        std::fs::write(&ruta, html).unwrap();
+        let e = entradas_html(&ruta).unwrap();
+        assert_eq!(e.len(), 1, "solo la entrada real: {e:?}");
+        assert_eq!(e[0].titulo, "Real");
+        let t = texto_capitulo_html(&ruta, &e, 0, true).unwrap();
+        assert!(t.contains("Cuerpo real.") && !t.contains("Fake"));
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn html_indice_fuera_de_rango_no_paniquea() {
+        let ruta = std::env::temp_dir().join(format!("libra-html-oob-{}.html", std::process::id()));
+        std::fs::write(&ruta, "<h1>Uno</h1><p>x</p>").unwrap();
+        let e = entradas_html(&ruta).unwrap();
+        assert!(texto_capitulo_html(&ruta, &e, 99, true).is_err());
+        let _ = std::fs::remove_file(&ruta);
     }
 
     #[test]

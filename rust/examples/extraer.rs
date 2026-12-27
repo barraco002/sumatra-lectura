@@ -6,13 +6,16 @@ use std::time::Instant;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let ruta = PathBuf::from(&args[1]);
-    let capitulo: usize = args[2].parse().unwrap();
+    let Some(capitulo) = args.get(2).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n >= 1) else {
+        eprintln!("uso: extraer <libro> <capítulo 1-based (>=1)>");
+        std::process::exit(2);
+    };
     let t0 = Instant::now();
     let entradas = sumatra_libra::extractores::entradas_de(&ruta).unwrap();
     let texto = sumatra_libra::extractores::texto_capitulo(
         &ruta,
         &entradas,
-        capitulo - 1,
+        capitulo - 1, // >= 1 garantizado arriba
         &sumatra_libra::extractores::OpcionesExtraccion::default(),
     )
     .unwrap();

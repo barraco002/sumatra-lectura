@@ -77,9 +77,12 @@ pub fn fusionar_bordes_paginas(paginas: &[String]) -> Vec<String> {
                     && antes.is_some_and(es_minuscula_guion)
                     && siguiente.is_some_and(es_minuscula_guion)
                 {
-                    let marca = marca.unwrap();
-                    let sin_guion = &prev_trim[..prev_trim.len() - marca.len_utf8()];
-                    *prev = format!("{sin_guion}{}", pag.trim_start());
+                    // En sitio (`truncate` + `push_str`), sin `format!` que
+                    // realocara y copiara TODO lo acumulado en cada página
+                    // (4000 páginas encadenadas tardaban ~55 s: O(N²)).
+                    let nueva_longitud = prev_trim.len() - marca.unwrap().len_utf8();
+                    prev.truncate(nueva_longitud);
+                    prev.push_str(pag.trim_start());
                     true
                 } else {
                     false
@@ -231,6 +234,16 @@ pub fn normalizar_espacios(texto: &str) -> String {
 /// se quita si su número avanza con la página (ver `quitar_repetidos`).
 fn numero_de_borde(normalizada: &str) -> Option<(String, i64)> {
     let t = normalizada.trim_matches(|c: char| !c.is_alphanumeric());
+    // PDFium a veces separa las cifras del folio con un espacio («4 2» para
+    // 42, «1 1» para 11): si la línea solo son dígitos y espacios, se compacta
+    // y se trata como número de página.
+    if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c.is_whitespace()) {
+        let dig: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
+        if !dig.is_empty() && dig.len() <= 5 {
+            return Some(("#".to_string(), dig.parse().ok()?));
+        }
+        return None;
+    }
     let inicio = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     let final_ = t.len() - t.trim_end_matches(|c: char| c.is_ascii_digit()).len();
     let (numero, clave) = if inicio > 0 {
@@ -406,6 +419,17 @@ mod pruebas {
         // Un número suelto que no sigue a la página se queda.
         let raras = vec!["A\n3".to_string(), "B\n3".to_string(), "C\n9".to_string()];
         assert_eq!(quitar_repetidos(&raras, &[]), raras);
+        // Folios con cifras separadas por espacio («4 2», «4 3», «4 4»).
+        let espaciados = vec![
+            "Cuerpo a.\n4 2".to_string(),
+            "Cuerpo b.\n4 3".to_string(),
+            "Cuerpo c.\n4 4".to_string(),
+        ];
+        let le = quitar_repetidos(&espaciados, &[]);
+        assert_eq!(le, vec!["Cuerpo a.".to_string(), "Cuerpo b.".to_string(), "Cuerpo c.".to_string()]);
+        let raros = vec!["A\n3 3".to_string(), "B\n7 7".to_string(), "C\n1 9".to_string()];
+        let li = quitar_repetidos(&raros, &[]);
+        assert_eq!(li, raros, "números espaciados que no avanzan con la página se quedan");
     }
 
     #[test]
@@ -427,6 +451,18 @@ mod pruebas {
         // Sin protección, el mismo patrón sí se detecta como numeración.
         let sin = quitar_repetidos(&paginas, &[]);
         assert!(sin.iter().all(|p| !p.starts_with("Capítulo")), "{sin:?}");
+    }
+
+    #[test]
+    fn fusionar_bordes_no_es_cuadratico() {
+        let base = format!("{}parte-", "palabra ".repeat(200));
+        let paginas: Vec<String> = (0..3_000).map(|_| base.clone()).chain(std::iter::once("fin".to_string())).collect();
+        let t0 = std::time::Instant::now();
+        let salida = fusionar_bordes_paginas(&paginas);
+        let ms = t0.elapsed().as_millis();
+        assert_eq!(salida.len(), 1, "todo queda en un solo párrafo");
+        assert!(ms < 2_000, "fusión en tiempo lineal (tardó {ms} ms)");
+        assert_eq!(salida[0].matches("partepalabra").count(), 2_999);
     }
 
     #[test]
@@ -460,6 +496,11 @@ mod pruebas {
         assert_eq!(
             fusionar_bordes_paginas(&["Jean-".to_string(), "Paul llegó.".to_string()]),
             vec!["Jean-".to_string(), "Paul llegó.".to_string()]
+        );
+        // Letras sin caja (CJK) también encadenan; mayúsculas no.
+        assert_eq!(
+            fusionar_bordes_paginas(&["漢字-".to_string(), "音楽".to_string()]),
+            vec!["漢字音楽".to_string()]
         );
         // Guion suelto de lista/dialogo tampoco.
         assert_eq!(

@@ -55,7 +55,12 @@ fn encabezado_md(linea: &str) -> Option<(u32, String)> {
 /// misma clase de carácter, de longitud igual o mayor y sin texto detrás.
 /// Devuelve true si la línea es el delimitador (abre o cierra).
 fn revisar_valla(valla: &mut Option<(char, usize)>, linea: &str) -> bool {
-    let t = linea.trim_start();
+    // Con 4 o más espacios de indentación es código indentado, no valla.
+    let espacios = linea.chars().take_while(|&c| c == ' ').count();
+    if espacios > 3 {
+        return false;
+    }
+    let t = &linea[espacios..];
     let primero = match t.chars().next() {
         Some(c @ ('`' | '~')) => c,
         _ => return false,
@@ -143,7 +148,13 @@ pub fn entradas_texto(ruta: &Path) -> Result<Vec<Entrada>, String> {
         }
     }
     if marcas.is_empty() {
+        // También el respaldo «CAPÍTULO N» sin `#` debe ignorar lo que hay
+        // dentro de vallas de código (antes cortaba ahí el capítulo real).
+        let mut valla_fb: Option<(char, usize)> = None;
         for (n, linea) in lineas.iter().enumerate() {
+            if revisar_valla(&mut valla_fb, linea) || valla_fb.is_some() {
+                continue;
+            }
             if parece_encabezado(linea) {
                 marcas.push((0, linea.trim().to_string(), n));
             }
@@ -160,11 +171,12 @@ pub fn entradas_texto(ruta: &Path) -> Result<Vec<Entrada>, String> {
 
 pub fn texto_capitulo_texto(ruta: &Path, entradas: &[Entrada], i: usize, incluir_hijos: bool) -> Result<String, String> {
     let lineas: Vec<String> = leer_texto(ruta)?.lines().map(|s| s.to_string()).collect();
-    let ini = match entradas[i].destino {
-        Destino::Linea(n) => n,
-        _ => return Err("la entrada no es de texto plano".into()),
+    let ini = match entradas.get(i).and_then(|e| match &e.destino { Destino::Linea(n) => Some(*n), _ => None }) {
+        Some(n) => n,
+        None if i >= entradas.len() => return Err("índice de entrada fuera de rango".to_string()),
+        None => return Err("la entrada no es de texto plano".into()),
     };
-    let hasta = super::cierre(entradas, i, incluir_hijos, |_| true)
+    let hasta = super::cierre(entradas, i, incluir_hijos, |e| matches!(e.destino, Destino::Linea(_)))
         .map(|e| match e.destino { Destino::Linea(n) => n, _ => lineas.len() })
         .unwrap_or(lineas.len());
     if ini >= lineas.len() {
@@ -280,6 +292,43 @@ mod pruebas {
         std::fs::write(&ruta, b"# Uno\n").unwrap();
         let r = texto_capitulo_texto(&ruta, &e, 1, true);
         assert!(r.is_err(), "fuera de rango tras acortarse: {r:?}");
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn fallback_capitulo_no_corta_en_codigo() {
+        let texto = "CAPÍTULO 1\n\nTexto uno.\n\n```\nCAPÍTULO 99\n```\n\nMás texto.\n\nCAPÍTULO 2\n\nTexto dos.\n";
+        let ruta = temporal("fallback-valla.txt", texto.as_bytes());
+        let e = entradas_texto(&ruta).unwrap();
+        assert_eq!(e.iter().map(|x| x.titulo.as_str()).collect::<Vec<_>>(), vec!["CAPÍTULO 1", "CAPÍTULO 2"]);
+        let t0 = texto_capitulo_texto(&ruta, &e, 0, true).unwrap();
+        assert!(t0.contains("Más texto."), "no se trunca en la valla: {t0}");
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn valla_indentada_cuatro_espacios_es_codigo_no_valla() {
+        let texto = "# Uno\n\n    ```\n# Dos oculto\n\nTexto dos.\n";
+        let ruta = temporal("valla-indent.md", texto.as_bytes());
+        let e = entradas_texto(&ruta).unwrap();
+        assert_eq!(e.iter().map(|x| x.titulo.as_str()).collect::<Vec<_>>(), vec!["Uno", "Dos oculto"]);
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn texto_indice_y_destinos_ajenos_no_paniquean() {
+        let ruta = temporal("api-robusta.md", b"# Uno\n\na\n# Dos\n\nb\n");
+        let e = entradas_texto(&ruta).unwrap();
+        assert!(texto_capitulo_texto(&ruta, &e, 99, true).is_err());
+        // Una entrada de otro formato (Bloque) NO es un corte válido para un
+        // capítulo de líneas: `cierre` la descarta.
+        let mixtas = vec![
+            super::Entrada::new(0, "Uno", Destino::Linea(0)),
+            super::Entrada::new(0, "Ajeno", Destino::Bloque(1)),
+        ];
+        let c = super::super::cierre(&mixtas, 0, false, |e| matches!(e.destino, Destino::Linea(_)));
+        assert!(c.is_none(), "ningún corte Linea posterior: c={c:?}");
+        assert!(super::super::cierre(&e, 99, false, |_| true).is_none());
         let _ = std::fs::remove_file(&ruta);
     }
 

@@ -78,10 +78,13 @@ pub fn cierre(
     incluir_hijos: bool,
     valida: impl Fn(&Entrada) -> bool,
 ) -> Option<&Entrada> {
+    if i >= entradas.len() {
+        return None;
+    }
     if incluir_hijos {
         siguiente_tras_valida(entradas, i, valida)
     } else {
-        entradas[i + 1..].iter().find(|e| valida(e))
+        entradas.get(i + 1..).unwrap_or(&[]).iter().find(|e| valida(e))
     }
 }
 
@@ -93,6 +96,9 @@ pub fn siguiente_tras_valida(
     i: usize,
     valida: impl Fn(&Entrada) -> bool,
 ) -> Option<&Entrada> {
+    if i >= entradas.len() {
+        return None;
+    }
     let hermana = (i + 1..entradas.len()).find(|&j| entradas[j].nivel <= entradas[i].nivel)?;
     entradas[hermana..].iter().find(|e| valida(e))
 }
@@ -207,6 +213,9 @@ fn texto_entrada(
     incluir_hijos: bool,
     opciones: &OpcionesExtraccion,
 ) -> Result<String, String> {
+    if entradas.get(i).is_none() {
+        return Err("índice de entrada fuera de rango".to_string());
+    }
     match &entradas[i].destino {
         Destino::Pagina(_) => pdf::texto_capitulo_pdf(ruta, entradas, i, incluir_hijos, opciones),
         Destino::Linea(_) => texto::texto_capitulo_texto(ruta, entradas, i, incluir_hijos),
