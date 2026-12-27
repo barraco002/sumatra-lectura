@@ -10,7 +10,13 @@ pub fn leer_texto(ruta: &Path) -> Result<String, String> {
 }
 
 fn encabezado_md(linea: &str) -> Option<(u32, String)> {
-    let t = linea.trim_end();
+    // Hasta 3 espacios de indentación son ATX válido; 4 o más es bloque de
+    // código indentado.
+    let indent = linea.chars().take_while(|&c| c == ' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let t = linea[indent..].trim_end();
     let nivel = t.chars().take_while(|&c| c == '#').count();
     if nivel == 0 || nivel > 6 {
         return None;
@@ -57,7 +63,9 @@ fn revisar_valla(valla: &mut Option<(char, usize)>, linea: &str) -> bool {
     let n = t.chars().take_while(|&c| c == primero).count();
     match *valla {
         None => {
-            if n >= 3 {
+            // La info de una valla de backticks no puede contener backticks:
+            // «```x```» en una línea es texto, no una valla que nunca cierra.
+            if n >= 3 && !(primero == '`' && t[n..].contains('`')) {
                 *valla = Some((primero, n));
                 true
             } else {
@@ -272,6 +280,18 @@ mod pruebas {
         std::fs::write(&ruta, b"# Uno\n").unwrap();
         let r = texto_capitulo_texto(&ruta, &e, 1, true);
         assert!(r.is_err(), "fuera de rango tras acortarse: {r:?}");
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    #[test]
+    fn atx_con_hasta_tres_espacios_y_valla_con_backtick_en_info() {
+        assert_eq!(encabezado_md("  ## Dos"), Some((1, "Dos".to_string())));
+        assert_eq!(encabezado_md("   # Tres"), Some((0, "Tres".to_string())));
+        assert_eq!(encabezado_md("    # Cuatro"), None);
+        // «```x```» en una línea no abre valla: los # siguientes son títulos.
+        let ruta = temporal("inline.md", b"```x```\n# Uno\n\n## Dos\n");
+        let e = entradas_texto(&ruta).unwrap();
+        assert_eq!(e.iter().map(|x| x.titulo.as_str()).collect::<Vec<_>>(), vec!["Uno", "Dos"]);
         let _ = std::fs::remove_file(&ruta);
     }
 }

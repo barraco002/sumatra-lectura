@@ -97,18 +97,44 @@ pub fn siguiente_tras_valida(
     entradas[hermana..].iter().find(|e| valida(e))
 }
 
+/// Clave de comparación de títulos: tokens en orden, sin puntuación ni
+/// tildes («Capítulo 1.» y «Capítulo 1» son el mismo título aquí).
+fn clave_titular(texto: &str) -> String {
+    crate::limpieza::sin_tildes(texto)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `clave_titular` sin los tokens puramente numéricos del principio
+/// («1. Capítulo 1» compara igual que «Capítulo 1» solo como encabezado).
+fn clave_sin_numeracion_inicial(texto: &str) -> String {
+    let clave = clave_titular(texto);
+    let resto: Vec<&str> = clave
+        .split(' ')
+        .skip_while(|t| t.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    if resto.is_empty() || resto.len() == clave.split(' ').count() {
+        clave
+    } else {
+        resto.join(" ")
+    }
+}
+
 /// Antepone el título salvo que el texto ya empiece por él (sin duplicar el
 /// encabezado del cuerpo cuando coincide). En PDF el encabezado llega como
 /// primera línea (o partido en dos o tres) sin línea en blanco detrás, así
 /// que se comparan también las primeras líneas, no solo el primer párrafo.
+/// La comparación ignora la puntuación y una numeración inicial.
 pub fn con_titulo(titulo: &str, texto: &str) -> String {
     if texto.is_empty() {
         return titulo.to_string();
     }
-    use crate::limpieza::normalizar;
-    let objetivo = normalizar(titulo);
+    let objetivo = clave_titular(titulo);
     let primer_bloque = texto.split("\n\n").next().unwrap_or("");
-    let mut mismo = normalizar(primer_bloque) == objetivo;
+    let mut mismo = clave_titular(primer_bloque) == objetivo
+        || (!objetivo.is_empty() && clave_sin_numeracion_inicial(primer_bloque) == objetivo);
     if !mismo && !objetivo.is_empty() {
         let mut acumulado = String::new();
         for linea in texto.lines().filter(|l| !l.trim().is_empty()).take(3) {
@@ -116,8 +142,8 @@ pub fn con_titulo(titulo: &str, texto: &str) -> String {
                 acumulado.push(' ');
             }
             acumulado.push_str(linea);
-            let n = normalizar(&acumulado);
-            if n == objetivo {
+            let n = clave_titular(&acumulado);
+            if n == objetivo || clave_sin_numeracion_inicial(&acumulado) == objetivo {
                 mismo = true;
                 break;
             }
@@ -239,5 +265,10 @@ mod pruebas {
         // El cuerpo empieza con la misma palabra pero no es el encabezado.
         assert_eq!(con_titulo("Casa", "Casa grande era.\nOtra."), "Casa\n\nCasa grande era.\nOtra.");
         assert_eq!(con_titulo("Título", ""), "Título");
+        // Puntuación final del encabezado no lo vuelve otro título.
+        assert_eq!(con_titulo("Capítulo 1", "Capítulo 1.\n\nTexto."), "Capítulo 1.\n\nTexto.");
+        // Numeración inicial delante del mismo título en el encabezado.
+        assert_eq!(con_titulo("Capítulo 1", "1. Capítulo 1\n\nTexto."), "1. Capítulo 1\n\nTexto.");
+        assert_eq!(con_titulo("Capítulo 1", "1. Capítulo 1\nTexto."), "1. Capítulo 1\nTexto.");
     }
 }

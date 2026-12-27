@@ -167,11 +167,13 @@ fn texto_de_pagina(documento: &PdfDocument, indice: u32) -> Result<String, Strin
         .join("\n"))
 }
 
-/// La línea del título «de verdad»: contiene todas las palabras del título;
-/// entre candidatas manda la grafía exacta y luego la letra mayor. Si ninguna
-/// línea sola las contiene (título partido en 2 líneas físicas), se prueba
-/// la ventana de 2 líneas consecutivas unidas por un espacio y se devuelve
-/// la primera del par; manda la grafía exacta del par y luego su letra mayor.
+/// La línea del título «de verdad»: se evalúan juntas las ventanas de 1 a 3
+/// líneas consecutivas que contengan todas las palabras del título. Manda,
+/// en orden: grafía exacta de la ventana unida, menos palabras de exceso,
+/// ventana más corta, letra mayor y aparición más temprana. (Antes ganaba
+/// cualquier línea única candidata aunque el título real viniera partido en
+/// dos o tres líneas tras una línea de prosa que casualmente reunía las
+/// palabras.)
 fn linea_del_titulo(lineas: &[LineaPagina], titulo: &str, desde: usize) -> Option<usize> {
     use crate::limpieza::{normalizar, tokens};
     let objetivo = tokens(titulo);
@@ -179,47 +181,60 @@ fn linea_del_titulo(lineas: &[LineaPagina], titulo: &str, desde: usize) -> Optio
         return None;
     }
     let titulo_norm = normalizar(titulo);
-    let mut mejor: Option<(bool, f32, usize)> = None;
-    for (idx, linea) in lineas.iter().enumerate().skip(desde) {
-        let tokens_linea = tokens(&linea.texto);
-        if !objetivo.iter().all(|t| tokens_linea.contains(t)) {
-            continue;
+    struct Candidato {
+        exacta: bool,
+        exceso: usize,
+        ventana: usize,
+        tamano: f32,
+        idx: usize,
+    }
+    fn gana(a: &Candidato, b: &Candidato) -> bool {
+        if a.exacta != b.exacta {
+            return a.exacta;
         }
-        let exacta = normalizar(&linea.texto) == titulo_norm;
-        let candidato = (exacta, linea.tamano, idx);
-        match mejor {
-            None => mejor = Some(candidato),
-            Some(actual) => {
-                if (candidato.0, candidato.1) > (actual.0, actual.1) {
-                    mejor = Some(candidato);
-                }
+        if a.exceso != b.exceso {
+            return a.exceso < b.exceso;
+        }
+        if a.ventana != b.ventana {
+            return a.ventana < b.ventana;
+        }
+        match a.tamano.total_cmp(&b.tamano) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => a.idx < b.idx,
+        }
+    }
+    let mut mejor: Option<Candidato> = None;
+    for ventana in 1..=3usize {
+        if desde + ventana > lineas.len() {
+            break;
+        }
+        for idx in desde..=lineas.len() - ventana {
+            let unidas = lineas[idx..idx + ventana]
+                .iter()
+                .map(|l| l.texto.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let tokens_unidas = tokens(&unidas);
+            if !objetivo.iter().all(|t| tokens_unidas.contains(t)) {
+                continue;
+            }
+            let cand = Candidato {
+                exacta: normalizar(&unidas) == titulo_norm,
+                exceso: tokens_unidas.len().saturating_sub(objetivo.len()),
+                ventana,
+                tamano: lineas[idx..idx + ventana]
+                    .iter()
+                    .map(|l| l.tamano)
+                    .fold(f32::MIN, f32::max),
+                idx,
+            };
+            if mejor.as_ref().is_none_or(|m| gana(&cand, m)) {
+                mejor = Some(cand);
             }
         }
     }
-    if let Some((_, _, idx)) = mejor {
-        return Some(idx);
-    }
-    // Ventana de 2 líneas: título partido entre dos líneas físicas.
-    let mut mejor_par: Option<(bool, f32, usize)> = None;
-    for idx in desde..lineas.len().saturating_sub(1) {
-        let unidas = format!("{} {}", lineas[idx].texto, lineas[idx + 1].texto);
-        let tokens_unidas = tokens(&unidas);
-        if !objetivo.iter().all(|t| tokens_unidas.contains(t)) {
-            continue;
-        }
-        let exacta = normalizar(&unidas) == titulo_norm;
-        let tamano = lineas[idx].tamano.max(lineas[idx + 1].tamano);
-        let candidato = (exacta, tamano, idx);
-        match mejor_par {
-            None => mejor_par = Some(candidato),
-            Some(actual) => {
-                if (candidato.0, candidato.1) > (actual.0, actual.1) {
-                    mejor_par = Some(candidato);
-                }
-            }
-        }
-    }
-    mejor_par.map(|(_, _, idx)| idx)
+    mejor.map(|c| c.idx)
 }
 
 fn unir_lineas(lineas: &[LineaPagina], desde: usize, hasta: usize) -> String {
@@ -286,6 +301,14 @@ fn paginas_como_textos(
     } else {
         planas
     };
+    // Palabras partidas a caballo entre páginas: se fusionan los bordes
+    // antes de unir guiones por página. Con marcas de página activas no se
+    // fusiona (los rótulos [p. N] contarían mal las páginas fusionadas).
+    let limpias = if opciones.unir_guiones && !opciones.marcar_paginas {
+        crate::limpieza::fusionar_bordes_paginas(&limpias)
+    } else {
+        limpias
+    };
     let mut salida = Vec::new();
     for (n, texto) in limpias.iter().enumerate() {
         if texto.trim().is_empty() {
@@ -318,6 +341,23 @@ pub fn entradas_pdf(ruta: &Path) -> Result<Vec<Entrada>, String> {
         entradas.push(Entrada::new(0, nombre_sin_extension(ruta), Destino::Pagina(0)));
     }
     Ok(entradas)
+}
+
+/// Línea con pinta de encabezado entre las primeras de una página (letra
+/// claramente mayor que el cuerpo de la página): el corte de rescate cuando
+/// el título del marcador siguiente no se localiza por palabras en su
+/// página. Sin esto se descartaba la página entera y con ella la cola del
+/// capítulo actual que vivía en esa página.
+fn linea_corte_por_tipografia(lineas: &[LineaPagina]) -> Option<String> {
+    let cuerpo = lineas.iter().map(|l| l.tamano).fold(f32::MAX, f32::min);
+    if cuerpo == f32::MAX {
+        return None;
+    }
+    lineas
+        .iter()
+        .take(4)
+        .find(|l| l.tamano > cuerpo * 1.15)
+        .map(|l| l.texto.clone())
 }
 
 pub fn texto_capitulo_pdf(
@@ -357,6 +397,11 @@ pub fn texto_capitulo_pdf(
                 (ini, Some(f.titulo.clone()))
             } else if linea_del_titulo(&lineas_de_pagina(&documento, fp)?, &f.titulo, 0).is_some() {
                 (fp, Some(f.titulo.clone()))
+            } else if let Some(corte) = linea_corte_por_tipografia(&lineas_de_pagina(&documento, fp)?) {
+                // El título del marcador no casa por palabras, pero hay una
+                // línea con pinta de encabezado: cortar ahí conserva la
+                // cola del capítulo actual en esta página en vez de tirarla.
+                (fp, Some(corte))
             } else {
                 (fp.saturating_sub(1), None)
             }
@@ -520,5 +565,44 @@ mod pruebas {
         let texto = texto_capitulo_pdf(&ruta, &entradas, 0, true, &OpcionesExtraccion::default()).unwrap();
         assert!(texto.contains("Cuerpo del capítulo partido."), "{texto}");
         assert!(!texto.contains("Texto previo al título partido."), "{texto}");
+    }
+
+    #[test]
+    fn titulo_partido_en_tres_lineas_gana_a_la_prosa() {
+        // Una línea de prosa reúne todas las palabras del título, pero el
+        // encabezado real (exacto, partido en 3 líneas) debe ganarle.
+        let linea = |texto: &str, tamano: f32| LineaPagina { texto: texto.to_string(), tamano };
+        let lineas = vec![
+            linea("El origen del mundo libro I ayer por la tarde", 9.0),
+            linea("LIBRO I", 12.0),
+            linea("El origen", 12.0),
+            linea("del mundo", 12.0),
+            linea("Cuerpo del capítulo.", 9.0),
+        ];
+        assert_eq!(linea_del_titulo(&lineas, "Libro I El origen del mundo", 0), Some(1));
+    }
+
+    #[test]
+    fn corte_por_tipografia_entre_la_cola() {
+        let linea = |texto: &str, tamano: f32| LineaPagina { texto: texto.to_string(), tamano };
+        // Cola del capítulo anterior (cuerpo) y encabezado grande después.
+        let lineas = vec![
+            linea("y la historia siguió así.", 10.0),
+            linea("CAPÍTULO DOS", 16.0),
+            linea("Cuerpo del capítulo dos.", 10.0),
+        ];
+        assert_eq!(linea_corte_por_tipografia(&lineas).as_deref(), Some("CAPÍTULO DOS"));
+        // Sin letra mayor entre las primeras líneas no hay corte inventado.
+        let planas = vec![linea("Todo del mismo cuerpo.", 10.0), linea("Sigue igual.", 10.0)];
+        assert_eq!(linea_corte_por_tipografia(&planas), None);
+        // Un encabezado pasado la cuarta línea ya no sirve de corte aquí.
+        let tarde = vec![
+            linea("línea uno,", 10.0),
+            linea("línea dos,", 10.0),
+            linea("línea tres,", 10.0),
+            linea("línea cuatro,", 10.0),
+            linea("CAPÍTULO DOS", 16.0),
+        ];
+        assert_eq!(linea_corte_por_tipografia(&tarde), None);
     }
 }

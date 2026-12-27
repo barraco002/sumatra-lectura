@@ -154,7 +154,13 @@ impl Lector {
             self.saltar.retain(|t| t != "head");
         }
         if SALTAR.contains(&tag) {
-            self.saltar.push(tag.to_string());
+            // Dentro de un script/style/head ya abierto, otra etiqueta de
+            // salto es texto crudo, no un anidamiento: apilarla dejaba un
+            // salto fantasma tras cerrar el script exterior y se perdía el
+            // resto del documento.
+            if !self.saltando() {
+                self.saltar.push(tag.to_string());
+            }
             return;
         }
         if self.saltando() {
@@ -209,6 +215,20 @@ impl Lector {
     fn texto_literal(&mut self, t: &str) {
         if !self.saltando() {
             self.actual.push(t.to_string());
+        }
+    }
+
+    /// Cierre al EOF: un encabezado sin cerrar conserva su nivel en vez de
+    /// salir como párrafo nivel 0 (y perder el capítulo del índice).
+    fn cerrar_final(&mut self) {
+        if let Some(nivel) = self.encabezado.take() {
+            let texto = colapsar(&self.actual.concat());
+            if !texto.is_empty() {
+                self.bloques.push(Bloque { nivel, texto });
+            }
+            self.actual.clear();
+        } else {
+            self.cerrar();
         }
     }
 }
@@ -330,7 +350,7 @@ pub fn bloques_de_html(contenido: &str) -> Vec<Bloque> {
             lector.texto(&texto);
         }
     }
-    lector.cerrar();
+    lector.cerrar_final();
     lector.bloques
 }
 
@@ -465,5 +485,20 @@ mod pruebas {
         // Etiqueta autocerrada de script no silencia lo que sigue.
         let b = bloques_de_html("<script src=\"x.js\"/><p>Después.</p>");
         assert_eq!(b[0].texto, "Después.");
+    }
+
+    #[test]
+    fn encabezado_sin_cerrar_conserva_nivel_y_script_anidado_no_salta() {
+        // Sin </h1> al EOF el título era un párrafo nivel 0 y el índice caía
+        // al nombre de archivo.
+        let b = bloques_de_html("<h1>Título sin cierre");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].nivel, 1);
+        assert_eq!(b[0].texto, "Título sin cierre");
+        // Una etiqueta de salto dentro de un script es texto crudo: no deja
+        // un salto fantasma que se coma lo que sigue.
+        let b = bloques_de_html("<script>var s = \"<style>\";</script><p>Real.</p>");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].texto, "Real.");
     }
 }

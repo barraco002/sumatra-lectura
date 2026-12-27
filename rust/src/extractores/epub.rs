@@ -40,18 +40,31 @@ fn texto_acotado(nodo: Nodo<'_>, max: usize) -> Option<String> {
     let mut s = String::new();
     let mut padre_previo = None;
     for d in nodo.descendants() {
+        if d.is_element() && local(d) == "br" {
+            // <br> dentro de un encabezado: «La sombra<br/>del viento» no
+            // debe pegarse en «sombradel».
+            if padre_previo.is_some() && !s.is_empty() && !s.ends_with(char::is_whitespace) {
+                s.push(' ');
+            }
+            if s.len() > max {
+                return None;
+            }
+            continue;
+        }
         if d.is_text() {
             let t = d.text().unwrap_or("");
             // `<span>Fundamentos<span>Lo que hay…</span></span>` salía
             // «FundamentosLo que hay…»: entre textos de etiquetas distintas
             // va un espacio si el nuevo empieza en mayúscula (no parte
-            // palabras como `<em>pala</em>bra`).
+            // palabras como `<em>pala</em>bra`) o en dígito tras una letra
+            // («<span>Capítulo</span><span>1</span>»).
             let padre = d.parent().map(|p| p.id());
-            if padre_previo.is_some()
-                && padre != padre_previo
-                && !s.ends_with(char::is_whitespace)
-                && t.chars().next().is_some_and(char::is_uppercase)
-            {
+            let primero = t.chars().next();
+            let separar = primero.is_some_and(|c| {
+                c.is_uppercase()
+                    || (c.is_ascii_digit() && s.chars().last().is_some_and(|p| p.is_alphabetic()))
+            });
+            if padre_previo.is_some() && padre != padre_previo && !s.ends_with(char::is_whitespace) && separar {
                 s.push(' ');
             }
             s.push_str(t);
@@ -115,12 +128,19 @@ fn decodificar_bytes_xml(datos: &[u8]) -> String {
             .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
             .collect();
         let n = nombre.to_lowercase();
-        if n.contains("iso-8859") || n.contains("windows-125") || n.contains("latin") {
-            return datos.iter().map(|&b| crate::entorno::cp1252_char(b)).collect();
-        }
         if n.contains("utf-16") {
             let u16s: Vec<u16> = datos.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             return String::from_utf16_lossy(&u16s);
+        }
+        // Etiqueta declarada: decodifica con su codificación real
+        // (windows-1251, iso-8859-7, shift_jis…), no todo como cp1252, que
+        // en ruso/griego producía mojibake latino legible pero falso.
+        if let Some(enc) = encoding_rs::Encoding::for_label(nombre.as_bytes()) {
+            let sin_bom = datos.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(datos);
+            return enc.decode(sin_bom).0.into_owned();
+        }
+        if n.contains("iso-8859") || n.contains("windows-125") || n.contains("latin") {
+            return datos.iter().map(|&b| crate::entorno::cp1252_char(b)).collect();
         }
     }
     // Sin declaración fiable: UTF-8, y los bytes sueltos que no lo sean (EPUB
@@ -148,23 +168,55 @@ fn empujar_escapado(salida: &mut String, c: char) {
 }
 
 /// Deja el texto en XML que roxmltree acepte sin perder caracteres:
-/// - entidades HTML con nombre (`&nbsp;`, `&mdash;`, `&CounterClockwiseContourIntegral;`)
-///   pasan a su carácter, escapado si es `&`, `<`, `>` o comillas;
+/// - entidades HTML con nombre (`&nbsp;`, `&mdash;`, `&forall;`) pasan a su
+///   carácter, escapado si es `&`, `<`, `>` o comillas;
 /// - las numéricas (`&#38;`, `&#x3C;`) también se decodifican y escapan: antes
 ///   `&#38;` se volvía un `&` suelto y el capítulo entero fallaba;
+/// - una entidad desconocida se conserva como texto literal escapado
+///   (`&amp;forall;`), no se borra el símbolo en silencio;
 /// - un `&` que no abre ninguna entidad («AT&T», «Barnes & Noble») pasa a `&amp;`;
-/// - los caracteres de control que XML prohíbe (salto de página, U+0001…) pasan
-///   a espacio, también los que llegan como `&#1;`.
+/// - los caracteres de control que XML prohíbe (salto de página, `U+0001`) pasan
+///   a espacio, también los que llegan como `&#1;`;
+/// - el contenido de `<![CDATA[` … `]]>` se copia tal cual (solo se limpian
+///   los controles prohibidos).
+///
 /// Recorre el texto una sola vez y sin copiarlo a un `Vec<char>` (con un
 /// capítulo de 20 MB eso eran 80 MB de más por copia).
 fn sustituir_entidades(texto: &str) -> String {
     const XML: &[&str] = &["amp", "lt", "gt", "quot", "apos"];
-    // El nombre de entidad HTML más largo tiene 31 letras.
+    // El nombre de entidad HTML más largo tiene 31 letras; por encima de
+    // esto no se busca en la tabla (se conserva literal), pero el barrido
+    // hasta el `;` no tiene tope: una entidad larga no debe quedarse como
+    // `&amp;NombreLargo;` visible por accidente del tope anterior.
     const MAX_NOMBRE: usize = 32;
     let mut salida = String::with_capacity(texto.len() + texto.len() / 64);
     let mut resto = texto;
     while let Some(p) = resto.find(|c: char| c == '&' || (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{fffe}' || c == '\u{ffff}') {
-        salida.push_str(&resto[..p]);
+        // ¿Estamos dentro de un CDATA abierto en este tramo? Entonces el
+        // tramo hasta `]]>` va verbatim (un `&` ahí es texto, no entidad).
+        let previo = &resto[..p];
+        if let Some(cs) = previo.rfind("<![CDATA[") {
+            if !previo[cs..].contains("]]>") {
+                match resto[p..].find("]]>") {
+                    Some(fin) => {
+                        let hasta = p + fin + 3;
+                        for c in resto[..hasta].chars() {
+                            salida.push(if caracter_xml_valido(c) { c } else { ' ' });
+                        }
+                        resto = &resto[hasta..];
+                        continue;
+                    }
+                    None => {
+                        for c in resto.chars() {
+                            salida.push(if caracter_xml_valido(c) { c } else { ' ' });
+                        }
+                        resto = "";
+                        break;
+                    }
+                }
+            }
+        }
+        salida.push_str(previo);
         let c = resto[p..].chars().next().unwrap_or(' ');
         if c != '&' {
             salida.push(' ');
@@ -172,25 +224,38 @@ fn sustituir_entidades(texto: &str) -> String {
             continue;
         }
         let tras = &resto[p + 1..];
-        let largo = tras
-            .char_indices()
-            .take_while(|&(i, c)| i < MAX_NOMBRE && (c.is_ascii_alphanumeric() || (i == 0 && c == '#')))
-            .last()
-            .map(|(i, c)| i + c.len_utf8())
-            .unwrap_or(0);
+        let mut largo = 0usize;
+        for (i, ch) in tras.char_indices() {
+            if ch.is_ascii_alphanumeric() || (i == 0 && ch == '#') {
+                largo = i + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
         if largo > 0 && tras[largo..].starts_with(';') {
             let nombre = &tras[..largo];
             if XML.contains(&nombre) {
                 salida.push('&');
                 salida.push_str(nombre);
                 salida.push(';');
-            } else if let Some(s) = super::html::decodificar_entidad(&format!("&{nombre};")) {
-                for c in s.chars() {
-                    empujar_escapado(&mut salida, c);
+            } else if nombre.len() <= MAX_NOMBRE {
+                match super::html::decodificar_entidad(&format!("&{nombre};")) {
+                    Some(s) => {
+                        for c in s.chars() {
+                            empujar_escapado(&mut salida, c);
+                        }
+                    }
+                    None => {
+                        // Desconocida: conservarla como literal visible.
+                        salida.push_str("&amp;");
+                        salida.push_str(nombre);
+                        salida.push(';');
+                    }
                 }
             } else {
-                // Entidad desconocida: un espacio (como antes) en vez de romper el XML.
-                salida.push(' ');
+                salida.push_str("&amp;");
+                salida.push_str(nombre);
+                salida.push(';');
             }
             resto = &tras[largo + 1..];
         } else {
@@ -249,10 +314,12 @@ pub fn percent_decodificar(s: &str) -> String {
 }
 
 /// Une una ruta relativa del zip desde una carpeta base, normalizando `.`/`..`.
+/// Un href con `/` inicial es relativo a la raíz del ZIP (sin base) y las
+/// `\` de productores viejos actúan como separador.
 pub fn ruta_zip(base: &str, href: &str) -> String {
-    let href = href.split('#').next().unwrap_or("");
+    let href = href.split('#').next().unwrap_or("").replace('\\', "/");
     let mut partes: Vec<&str> = Vec::new();
-    if !base.is_empty() {
+    if !href.starts_with('/') && !base.is_empty() {
         partes.extend(base.split('/').filter(|p| !p.is_empty() && *p != "."));
     }
     for p in href.split('/') {
@@ -270,6 +337,9 @@ pub fn ruta_zip(base: &str, href: &str) -> String {
 struct Manifiesto {
     base_opf: String,
     por_id: HashMap<String, (String, String)>,
+    /// Ids en orden de manifiesto: el respaldo por nav sigue ese orden (como
+    /// MuPDF), no el de un HashMap.
+    orden: Vec<String>,
     spine: Vec<String>,
     toc_id: Option<String>,
 }
@@ -286,6 +356,7 @@ fn manifiesto_y_spine(z: &mut ZipArchive<std::fs::File>) -> Result<Manifiesto, S
     let txt_opf = preparar_xml(&leer_archivo(z, &ruta_opf)?);
     let opf = parse_xml(&txt_opf)?;
     let mut por_id: HashMap<String, (String, String)> = HashMap::new();
+    let mut orden: Vec<String> = Vec::new();
     let mut spine: Vec<String> = Vec::new();
     let mut toc_id = None;
     for e in opf.descendants() {
@@ -295,6 +366,9 @@ fn manifiesto_y_spine(z: &mut ZipArchive<std::fs::File>) -> Result<Manifiesto, S
         match local(e) {
             "item" => {
                 if let Some(id) = attr_local(e, "id") {
+                    if !por_id.contains_key(id) {
+                        orden.push(id.to_string());
+                    }
                     por_id.insert(
                         id.to_string(),
                         (
@@ -315,7 +389,7 @@ fn manifiesto_y_spine(z: &mut ZipArchive<std::fs::File>) -> Result<Manifiesto, S
         }
     }
     let base_opf = ruta_opf.rsplit_once('/').map(|(b, _)| b.to_string()).unwrap_or_default();
-    Ok(Manifiesto { base_opf, por_id, spine, toc_id })
+    Ok(Manifiesto { base_opf, por_id, orden, spine, toc_id })
 }
 
 /// ¿El EPUB cifra capítulos (DRM)? La ofuscación de fuentes también usa
@@ -369,6 +443,11 @@ fn entradas_nav(raiz: Nodo<'_>) -> Vec<(u32, String, String)> {
 }
 
 fn recorrer_nav(ol: Nodo<'_>, nivel: u32, salida: &mut Vec<(u32, String, String)>) {
+    // Tope de profundidad: un nav patológicamente anidado no debe desbordar
+    // la pila del daemon (los índices reales anidan unas pocas decenas).
+    if nivel > 64 {
+        return;
+    }
     for li in hijos(ol, "li") {
         let enlace = li
             .children()
@@ -399,6 +478,9 @@ fn entradas_ncx(raiz: Nodo) -> Vec<(u32, String, String)> {
 }
 
 fn recorrer_ncx(padre: Nodo<'_>, nivel: u32, salida: &mut Vec<(u32, String, String)>) {
+    if nivel > 64 {
+        return;
+    }
     for punto in hijos(padre, "navPoint") {
         let titulo = primer_hijo(punto, "navLabel").map(texto_de).unwrap_or_default();
         let href = primer_hijo(punto, "content")
@@ -452,7 +534,9 @@ pub fn entradas_epub(ruta: &Path) -> Result<Vec<Entrada>, String> {
         }
     }
     if crudas.is_empty() {
-        for (href, props) in man.por_id.values() {
+        // En orden de manifiesto (determinista), no en el orden de un HashMap.
+        for id in &man.orden {
+            let Some((href, props)) = man.por_id.get(id) else { continue };
             if props.split_whitespace().any(|p| p == "nav") {
                 let ruta_nav = ruta_zip(&man.base_opf, &percent_decodificar(href));
                 if let Ok(datos) = leer_archivo(&mut z, &ruta_nav) {
@@ -537,13 +621,15 @@ impl EstadoExtraccion {
 
 fn extraer_texto(doc: &roxmltree::Document, ancla_ini: Option<roxmltree::NodeId>, ancla_fin: Option<roxmltree::NodeId>) -> String {
     let mut estado = EstadoExtraccion { activo: ancla_ini.is_none(), parar: false, trozos: Vec::new(), actual: String::new() };
-    recorrer(doc.root(), &mut estado, ancla_ini, ancla_fin);
+    recorrer(doc.root(), &mut estado, ancla_ini, ancla_fin, 0);
     estado.cerrar();
     estado.trozos.join("\n\n")
 }
 
-fn recorrer(nodo: Nodo<'_>, estado: &mut EstadoExtraccion, ancla_ini: Option<roxmltree::NodeId>, ancla_fin: Option<roxmltree::NodeId>) {
-    if estado.parar {
+fn recorrer(nodo: Nodo<'_>, estado: &mut EstadoExtraccion, ancla_ini: Option<roxmltree::NodeId>, ancla_fin: Option<roxmltree::NodeId>, profundidad: usize) {
+    if estado.parar || profundidad > 256 {
+        // Tope de anidamiento: un XHTML patológico no debe desbordar la
+        // pila del daemon. A esa profundidad ya no se baja.
         return;
     }
     if let Some(fin) = ancla_fin {
@@ -566,7 +652,7 @@ fn recorrer(nodo: Nodo<'_>, estado: &mut EstadoExtraccion, ancla_ini: Option<rox
     }
     if !nodo.is_element() {
         for hijo in nodo.children() {
-            recorrer(hijo, estado, ancla_ini, ancla_fin);
+            recorrer(hijo, estado, ancla_ini, ancla_fin, profundidad + 1);
             if estado.parar {
                 break;
             }
@@ -588,7 +674,7 @@ fn recorrer(nodo: Nodo<'_>, estado: &mut EstadoExtraccion, ancla_ini: Option<rox
         estado.cerrar();
     }
     for hijo in nodo.children() {
-        recorrer(hijo, estado, ancla_ini, ancla_fin);
+        recorrer(hijo, estado, ancla_ini, ancla_fin, profundidad + 1);
         if estado.parar {
             break;
         }
@@ -656,7 +742,9 @@ fn ancla_por_titulo(doc: &roxmltree::Document, titulo: &str) -> Option<roxmltree
                 continue;
             }
             let comun = tokens_obj.intersection(&tokens_e).count() as f64;
-            let score = comun / tokens_obj.len().min(tokens_e.len()) as f64;
+            // F1 (no intersección/mínimo, que daba 1,0 a cualquier subconjunto
+            // o superconjunto: «La sombra» ganaba sobre el capítulo completo).
+            let score = 2.0 * comun / (tokens_obj.len() + tokens_e.len()) as f64;
             if score > mejor_score {
                 mejor_score = score;
                 mejor = Some(e.id());
@@ -722,6 +810,9 @@ fn extraer_epub(ruta: &Path, ini: &Entrada, ini_abre: bool, fin: Option<(&Entrad
         Some((f, _)) => spine_de(f),
     };
     let fin = fin.map(|(f, _)| f);
+    if ultimo < ini_spine {
+        return Err("el índice apunta a un documento anterior en el lomo (entradas desordenadas)".to_string());
+    }
     let mut partes: Vec<String> = Vec::new();
     // Ningún documento del rango se salta en silencio: si falta alguno, la
     // copia saldría incompleta y el error nombra cada omitido y su motivo.
@@ -771,22 +862,33 @@ fn extraer_epub(ruta: &Path, ini: &Entrada, ini_abre: bool, fin: Option<(&Entrad
                 if s == ini_spine {
                     return Err("no se puede separar este capítulo del siguiente dentro del mismo documento (los títulos del índice no coinciden con los encabezados)".to_string());
                 }
-                fin_el = doc
-                    .descendants()
-                    .find(|e| e.is_element() && matches!(local(*e), "h1" | "h2" | "h3" | "h4" | "h5" | "h6"))
-                    .map(|e| e.id());
-                if fin_el.is_none() {
-                    // Sin encabezado donde cortar, este documento tampoco
-                    // puede omitirse en silencio.
-                    omitidos.push(format!(
-                        "no se pudo leer «{nombre}»: no se encontró el comienzo del capítulo siguiente dentro del documento"
-                    ));
-                    continue;
-                }
+                // Sin ancla del capítulo siguiente no se corta en el primer
+                // encabezado que haya: ese corte inventado copiaba texto del
+                // capítulo anterior como si fuera el final de este. Error
+                // explícito, como el resto de documentos omitidos.
+                omitidos.push(format!(
+                    "no se pudo leer «{nombre}»: no se encontró el comienzo del capítulo siguiente dentro del documento"
+                ));
+                continue;
             }
         }
-        if s == ini_spine && !ini_abre && ini_el.is_none() && (!fragmento_de(ini).is_empty() || ini_spine > 0) {
+        if s == ini_spine && !ini_abre && ini_el.is_none() {
+            // Sin ancla localizada hay que fallar también en el spine 0: con
+            // una entrada anterior en el mismo documento, copiar desde su
+            // principio duplicaría el capítulo anterior entero.
             return Err("no se encontró el comienzo del capítulo en el documento (su entrada del índice apunta a un ancla que no existe)".to_string());
+        }
+        if s == ini_spine {
+            if let (Some(i_el), Some(f_el)) = (ini_el, fin_el) {
+                if fin.is_some_and(|f| s == spine_de(f)) {
+                    let posicion = |id: roxmltree::NodeId| doc.descendants().position(|n| n.id() == id);
+                    if let (Some(pi), Some(pf)) = (posicion(i_el), posicion(f_el)) {
+                        if pf <= pi {
+                            return Err("el comienzo del capítulo siguiente aparece antes que este capítulo en el documento (índice desordenado)".to_string());
+                        }
+                    }
+                }
+            }
         }
         let texto = extraer_texto(&doc, ini_el, fin_el);
         if !texto.is_empty() {
@@ -1163,6 +1265,87 @@ mod pruebas {
         assert!(err.contains("c2.xhtml"), "{err}");
         let _ = std::fs::remove_file(&ruta);
     }
+
+    /// Un encabezado subconjunto del título no debe ganar a uno que lo cubre
+    /// entero: con intersección/mínimo ambos daban 1,0 y ganaba el primero.
+    #[test]
+    fn ancla_subconjunto_no_gana_al_completo() {
+        let doc = parse_xml("<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h2 id=\"corto\">La sombra</h2><p>Texto corto.</p><h2 id=\"largo\">La sombra del viento negro y su fortuna</h2><p>Texto largo.</p></body></html>").unwrap();
+        let ancla = ancla_por_titulo(&doc, "La sombra del viento negro").unwrap();
+        assert_eq!(attr_local(doc.get_node(ancla).unwrap(), "id"), Some("largo"));
+    }
+
+    /// `<br>` y fragmentos que empiezan en dígito separan palabras en títulos.
+    #[test]
+    fn texto_de_separa_br_y_digitos() {
+        let doc = parse_xml("<r><h2>La sombra<br/>del viento</h2><span><span>Capítulo</span><span>1</span></span></r>").unwrap();
+        let raiz = doc.root_element();
+        let hijos: Vec<_> = raiz.children().filter(|n| n.is_element()).collect();
+        assert_eq!(texto_de(hijos[0]), "La sombra del viento");
+        assert_eq!(texto_de(hijos[1]), "Capítulo 1");
+    }
+
+    /// Segunda entrada en el spine 0 sin ancla localizable: error, no copia
+    /// desde el principio del documento (duplicaría el capítulo anterior).
+    #[test]
+    fn segundo_en_spine_cero_sin_ancla_es_error() {
+        let nav = "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><nav epub:type=\"toc\"><ol><li><a href=\"c1.xhtml\">Capítulo 1</a></li><li><a href=\"c1.xhtml\">Capítulo 2</a></li></ol></nav></body></html>";
+        let ruta = crear_epub(
+            "segundo-spine0.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", &opf_nav()),
+                ("OEBPS/c1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>Uno</h1><p>Texto uno.</p><h1>Dos</h1><p>Texto dos.</p></body></html>"),
+                ("OEBPS/nav.xhtml", nav),
+            ],
+        );
+        let entradas = entradas_epub(&ruta).unwrap();
+        let err = texto_capitulo_epub(&ruta, &entradas, 1, true).unwrap_err();
+        assert!(err.contains("ancla que no existe"), "{err}");
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    /// Sin ancla del capítulo siguiente en su documento no se corta en el
+    /// primer encabezado que haya: error explícito, no copia con invasión.
+    #[test]
+    fn fin_sin_ancla_no_inventa_el_corte() {
+        let opf = "<?xml version=\"1.0\" encoding=\"utf-8\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\"><metadata/><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/><item id=\"c1\" href=\"c1.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"c2\" href=\"c2.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/><itemref idref=\"c2\"/></spine></package>";
+        let nav = "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><nav epub:type=\"toc\"><ol><li><a href=\"c1.xhtml\">Uno</a></li><li><a href=\"c2.xhtml#mitad\">Capítulo dos</a></li></ol></nav></body></html>";
+        let ruta = crear_epub(
+            "fin-sin-ancla.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", opf),
+                ("OEBPS/nav.xhtml", nav),
+                ("OEBPS/c1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>Uno</h1><p>Texto uno.</p></body></html>"),
+                ("OEBPS/c2.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h2>Sección previa</h2><p>Texto previo.</p><h2>Sinónimo</h2><p>Texto dos.</p></body></html>"),
+            ],
+        );
+        let entradas = entradas_epub(&ruta).unwrap();
+        let err = texto_capitulo_epub(&ruta, &entradas, 0, true).unwrap_err();
+        assert!(err.contains("c2.xhtml"), "{err}");
+        let _ = std::fs::remove_file(&ruta);
+    }
+
+    /// CDATA se copia verbatim y una entidad desconocida se conserva literal
+    /// en vez de borrarse.
+    #[test]
+    fn cdata_verbatim_y_entidad_desconocida_literal() {
+        let ruta = crear_epub(
+            "cdata.epub",
+            &[
+                ("META-INF/container.xml", CONTENEDOR),
+                ("OEBPS/content.opf", &opf_nav()),
+                ("OEBPS/c1.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>Capítulo 1</h1><p><![CDATA[A & B < C]]> y &forall; z</p></body></html>"),
+                ("OEBPS/nav.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><nav><ol><li><a href=\"c1.xhtml\">Capítulo 1</a></li></ol></nav></body></html>"),
+            ],
+        );
+        let entradas = entradas_epub(&ruta).unwrap();
+        let t = texto_capitulo_epub(&ruta, &entradas, 0, true).unwrap();
+        assert!(t.contains("A & B < C"), "{t}");
+        assert!(t.contains("&forall;"), "{t}");
+        let _ = std::fs::remove_file(&ruta);
+    }
 }
 
 #[cfg(test)]
@@ -1196,5 +1379,24 @@ mod tests {
             let texto = decodificar_bytes_xml(&utf16(xml, be, bom));
             assert_eq!(texto.trim_start_matches('\u{feff}'), xml, "be={be} bom={bom}");
         }
+    }
+
+    #[test]
+    fn windows_1251_declarado_decodifica_en_cirilico() {
+        // «Привет» en windows-1251: mandarlo todo a cp1252 daba «Ïðèâåò».
+        let mut datos = b"<?xml version=\"1.0\" encoding=\"windows-1251\"?><r>".to_vec();
+        datos.extend_from_slice(&[0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]);
+        datos.extend_from_slice(b"</r>");
+        let texto = decodificar_bytes_xml(&datos);
+        assert!(texto.contains("Привет"), "{texto}");
+    }
+
+    #[test]
+    fn ruta_zip_absoluta_y_backslashes() {
+        use super::ruta_zip;
+        assert_eq!(ruta_zip("OEBPS", "/OEBPS/c1.xhtml"), "OEBPS/c1.xhtml");
+        assert_eq!(ruta_zip("OEBPS", "sub\\c1.xhtml"), "OEBPS/sub/c1.xhtml");
+        assert_eq!(ruta_zip("OEBPS", "../c1.xhtml"), "c1.xhtml");
+        assert_eq!(ruta_zip("OEBPS/nav", "../c1.xhtml#frag"), "OEBPS/c1.xhtml");
     }
 }

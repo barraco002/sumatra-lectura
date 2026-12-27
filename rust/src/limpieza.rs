@@ -26,11 +26,11 @@ pub fn limpiar_texto(texto: &str) -> String {
     s
 }
 
-/// Letra minúscula que puede formar parte de una palabra partida al final de
-/// línea (cualquier alfabeto: antes solo a-z y las vocales españolas, así que
-/// «élève-\ntes» o «català-\nment» no se unían).
+/// Letra que puede continuar una palabra partida al final de línea:
+/// minúscula de cualquier alfabeto, más las letras sin caja (hebreo, árabe,
+/// CJK…) que `is_lowercase` no reconoce. Nunca una mayúscula.
 fn es_minuscula_guion(c: char) -> bool {
-    c.is_alphabetic() && c.is_lowercase()
+    c.is_alphabetic() && !c.is_uppercase()
 }
 
 /// PDFium no entrega el guion de partición como «-»: lo cambia por una marca
@@ -40,9 +40,58 @@ pub fn es_marca_guion_pdfium(c: char) -> bool {
 }
 
 /// Vuelve a poner un «-» donde PDFium dejó su marca de guion (cuando no se
-/// pidió unir las palabras partidas, para no perder el guion).
+/// pidió unir las palabras partidas, para no perder el guion), salvo si la
+/// palabra ya viene entera en la misma línea («psí` + marca + `quica»), donde
+/// la marca se descarta como hace `unir_guiones`.
 pub fn marcas_a_guion(texto: &str) -> String {
-    texto.chars().map(|c| if es_marca_guion_pdfium(c) { '-' } else { c }).collect()
+    let chars: Vec<char> = texto.chars().collect();
+    let mut salida = String::with_capacity(texto.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if es_marca_guion_pdfium(c) {
+            let sigue_palabra = chars.get(i + 1).is_some_and(|&n| es_minuscula_guion(n));
+            if !sigue_palabra {
+                salida.push('-');
+            }
+        } else {
+            salida.push(c);
+        }
+    }
+    salida
+}
+
+/// Une las palabras partidas a caballo entre páginas («pala-» al final de una
+/// y «bra» al principio de la siguiente), que `unir_guiones` por página nunca
+/// ve. Solo fusiona cuando antes del guion/marca hay una letra que continúa
+/// palabra y la página siguiente empieza con esa misma clase de letra.
+pub fn fusionar_bordes_paginas(paginas: &[String]) -> Vec<String> {
+    let mut salida: Vec<String> = Vec::with_capacity(paginas.len());
+    for pag in paginas {
+        let fusionada = match salida.last_mut() {
+            Some(prev) => {
+                let prev_trim = prev.trim_end();
+                let marca = prev_trim.chars().last();
+                let es_guion = marca == Some('-') || marca.is_some_and(es_marca_guion_pdfium);
+                let antes = prev_trim.chars().rev().nth(1);
+                let siguiente = pag.trim_start().chars().next();
+                if es_guion
+                    && antes.is_some_and(es_minuscula_guion)
+                    && siguiente.is_some_and(es_minuscula_guion)
+                {
+                    let marca = marca.unwrap();
+                    let sin_guion = &prev_trim[..prev_trim.len() - marca.len_utf8()];
+                    *prev = format!("{sin_guion}{}", pag.trim_start());
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if !fusionada {
+            salida.push(pag.clone());
+        }
+    }
+    salida
 }
 
 /// Deshace las palabras partidas al final de línea en un PDF: «pala-» + «bra» →
@@ -66,7 +115,7 @@ pub fn unir_guiones(texto: &str) -> String {
                 while k < chars.len() && (chars[k] == ' ' || chars[k] == '\t') {
                     k += 1;
                 }
-                if k < chars.len() && chars[k].is_lowercase() {
+                if k < chars.len() && es_minuscula_guion(chars[k]) {
                     i = k;
                 } else {
                     salida.push('-');
@@ -204,8 +253,18 @@ fn numero_de_borde(normalizada: &str) -> Option<(String, i64)> {
 /// la página («7», «8», «9» o «Página 7»…) en ≥3 páginas. Un «Capítulo 5»
 /// que aparece cada veinte páginas no avanza con ellas y se queda.
 /// Nunca quita una línea que sea el título de algún marcador del rango.
+/// Forma de comparación de un título protegido: tokens sin puntuación,
+/// ordenados. La detección numérica recorta la puntuación de los extremos
+/// («Capítulo 1.»), así que proteger por la línea normalizada exacta dejaba
+/// fuera justo a esos títulos.
+fn forma_protegida(texto: &str) -> String {
+    let mut t: Vec<String> = tokens(texto).into_iter().collect();
+    t.sort();
+    t.join(" ")
+}
+
 pub fn quitar_repetidos(paginas: &[String], titulos_protegidos: &[String]) -> Vec<String> {
-    let protegidos: HashSet<String> = titulos_protegidos.iter().map(|t| normalizar(t)).collect();
+    let protegidos: HashSet<String> = titulos_protegidos.iter().map(|t| forma_protegida(t)).collect();
     let mut conteo: HashMap<String, usize> = HashMap::new();
     let mut conteo_num: HashMap<(String, i64), usize> = HashMap::new();
     let bordes = |pg: &str| -> Vec<String> {
@@ -233,7 +292,7 @@ pub fn quitar_repetidos(paginas: &[String], titulos_protegidos: &[String]) -> Ve
     }
     let repetidas: HashSet<String> = conteo
         .into_iter()
-        .filter(|(l, n)| *n >= 3 && !protegidos.contains(l) && !l.is_empty())
+        .filter(|(l, n)| *n >= 3 && !protegidos.contains(&forma_protegida(l)) && !l.is_empty())
         .map(|(l, _)| l)
         .collect();
     let numeradas: HashSet<(String, i64)> = conteo_num
@@ -259,7 +318,7 @@ pub fn quitar_repetidos(paginas: &[String], titulos_protegidos: &[String]) -> Ve
                     let numerada = numero_de_borde(&norm)
                         .map(|(clave, valor)| numeradas.contains(&(clave, valor - n as i64)))
                         .unwrap_or(false);
-                    if !protegidos.contains(&norm) && (repetidas.contains(&norm) || numerada) {
+                    if !protegidos.contains(&forma_protegida(l)) && (repetidas.contains(&norm) || numerada) {
                         continue;
                     }
                 }
@@ -285,6 +344,8 @@ mod pruebas {
         assert_eq!(unir_guiones("psí\u{fffe}quica"), "psíquica");
         assert_eq!(unir_guiones("Jean\u{2}\nPaul"), "Jean-\nPaul");
         assert_eq!(marcas_a_guion("mez\u{2}\nclaban"), "mez-\nclaban");
+        // Sin unir: la marca a mitad de línea (palabra ya entera) desaparece.
+        assert_eq!(marcas_a_guion("psí\u{fffe}quica"), "psíquica");
         // Letras con diacríticos de otros idiomas también se unen.
         assert_eq!(unir_guiones("élève-\ntes"), "élèvetes");
         assert_eq!(unir_guiones("català-\nment"), "catalàment");
@@ -366,5 +427,44 @@ mod pruebas {
         // Sin protección, el mismo patrón sí se detecta como numeración.
         let sin = quitar_repetidos(&paginas, &[]);
         assert!(sin.iter().all(|p| !p.starts_with("Capítulo")), "{sin:?}");
+    }
+
+    #[test]
+    fn titulos_protegidos_con_puntuacion_no_se_quitan() {
+        // La línea lleva punto final («Capítulo 1.») y el marcador no: la
+        // protección debe comparar por tokens, no por la línea exacta.
+        let letras = ["Uno", "Dos", "Tres", "Cuatro"];
+        let paginas: Vec<String> = (0..4)
+            .map(|n| format!("Capítulo {}.\nCuerpo {}.\nCierre {}.", n + 1, letras[n], letras[n]))
+            .collect();
+        let protegidos = vec![
+            "Capítulo 1".to_string(),
+            "Capítulo 2".to_string(),
+            "Capítulo 3".to_string(),
+            "Capítulo 4".to_string(),
+        ];
+        assert_eq!(quitar_repetidos(&paginas, &protegidos), paginas);
+    }
+
+    #[test]
+    fn une_partidas_entre_paginas() {
+        assert_eq!(
+            fusionar_bordes_paginas(&["una pala-".to_string(), "bra bonita.".to_string()]),
+            vec!["una palabra bonita.".to_string()]
+        );
+        assert_eq!(
+            fusionar_bordes_paginas(&["mez\u{2}".to_string(), "claban".to_string()]),
+            vec!["mezclaban".to_string()]
+        );
+        // Con mayúscula al empezar la página siguiente no se fusiona.
+        assert_eq!(
+            fusionar_bordes_paginas(&["Jean-".to_string(), "Paul llegó.".to_string()]),
+            vec!["Jean-".to_string(), "Paul llegó.".to_string()]
+        );
+        // Guion suelto de lista/dialogo tampoco.
+        assert_eq!(
+            fusionar_bordes_paginas(&["casa -".to_string(), "calle".to_string()]),
+            vec!["casa -".to_string(), "calle".to_string()]
+        );
     }
 }
