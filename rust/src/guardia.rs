@@ -266,26 +266,38 @@ fn elegir_libro(
             return Some(exacta.to_path_buf());
         }
         // Homónimo exacto: la ruta de la línea de comandos tiene el mismo
-        // nombre de archivo que el título pero no estaba en el historial. Una
-        // única candidata del historial con ese nombre sería OTRO libro: no
-        // debe ganarle (p. ej. se abrió por doble clic D:\B\Libro.epub y el
-        // historial solo conoce D:\A\Libro.epub). Con varias candidatas,
-        // decide Restart Manager si señala la exacta; si no, no se elige.
+        // nombre que el título pero no está entre las candidatas. La línea de
+        // comandos es por PROCESO (`-reuse-instance` puede traer otro libro):
+        // sin Restart Manager señalando un único usado no se distingue
+        // «doble clic en B» de «pestaña A abierta en un proceso lanzado con
+        // B», así que con candidatas del título manda RM y sin RM, ninguno.
         let homonima = nombre_titulo.is_some_and(|n| n.eq_ignore_ascii_case(&nombre(exacta)));
-        if homonima {
-            if let Some(rm) = por_restart_manager {
-                if crate::entorno::misma_ruta(rm, exacta) {
-                    if !titulos.is_empty() {
-                        crate::entorno::marcar_homonimos(exacta, titulos.len() + 1);
-                    }
+        if homonima && !titulos.is_empty() {
+            match por_restart_manager {
+                Some(rm) if crate::entorno::misma_ruta(rm, exacta) => {
+                    crate::entorno::marcar_homonimos(exacta, titulos.len() + 1);
                     return Some(exacta.to_path_buf());
                 }
-            }
-            if titulos.len() <= 1 {
-                if titulos.len() == 1 {
-                    crate::entorno::marcar_homonimos(exacta, 2);
+                Some(rm) => {
+                    if let Some(t) = titulos.iter().find(|t| crate::entorno::misma_ruta(t, rm)) {
+                        if titulos.len() > 1 {
+                            crate::entorno::marcar_homonimos(t, titulos.len());
+                        }
+                        return Some(t.clone());
+                    }
+                    crate::registro::registrar(&format!(
+                        "aviso: Restart Manager señala «{}», que no es ni la línea de comandos ni una candidata del título; no elijo ninguno",
+                        rm.display()
+                    ));
+                    return None;
                 }
-                return Some(exacta.to_path_buf());
+                None => {
+                    crate::registro::registrar(&format!(
+                        "aviso: ambigüedad: la línea de comandos «{}» se llama igual que el título pero no está entre las candidatas y Restart Manager no desambigua; no elijo ninguno",
+                        exacta.display()
+                    ));
+                    return None;
+                }
             }
         }
         if titulos.len() == 1 {
@@ -377,11 +389,28 @@ pub fn libro_de_ventana_con_titulo(hwnd: windows::Win32::Foundation::HWND, titul
                 .as_deref()
                 .is_some_and(|n| !n.eq_ignore_ascii_case(&nombre(e)))
         });
-    let hace_falta_rm =
-        titulos.len() != 1 && !exacta_en_titulos && !exacta_valida_sin_candidatas && !exacta_discrepante;
+    // Homónima exacta fuera de las candidatas: hace falta RM aunque solo
+    // haya una candidata (la línea de comandos es por proceso, no por
+    // pestaña). RM debe poder señalar también la exacta: se le añade como
+    // candidata más, o nunca podría desambiguar a su favor.
+    let exacta_homonima_fuera = !titulos.is_empty()
+        && !exacta_en_titulos
+        && exacta.as_deref().is_some_and(|e| {
+            nombre_titulo
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&nombre(e)))
+        });
+    let hace_falta_rm = exacta_homonima_fuera
+        || (titulos.len() != 1 && !exacta_en_titulos && !exacta_valida_sin_candidatas && !exacta_discrepante);
     let respaldo = if hace_falta_rm {
         if !titulos.is_empty() {
-            libro_por_restart_manager_en(pid, &titulos)
+            let mut candidatos = titulos.clone();
+            if exacta_homonima_fuera {
+                if let Some(e) = &exacta {
+                    candidatos.push(e.clone());
+                }
+            }
+            libro_por_restart_manager_en(pid, &candidatos)
         } else {
             libro_por_restart_manager(pid)
         }
@@ -646,6 +675,7 @@ pub fn rescatar(hwnd_usize: usize, segundos_previos: u64) -> u8 {
     let resp_v = respondiendo.clone();
     let vigilante = move || {
         if !viva(hwnd) {
+            resp_v.set(None);
             return Accion::Cerrar; // se cerró: el diálogo sobra
         }
         if colgada(hwnd) {
@@ -681,17 +711,23 @@ pub fn rescatar(hwnd_usize: usize, segundos_previos: u64) -> u8 {
     // Pudo recuperarse mientras el usuario leía: entonces no se cierra nada.
     // Un instante de respuesta no basta (lo pidió el usuario con el aviso
     // delante); hace falta que la ventana responda hace RECUPERADA_CLIC.
-    let recuperada = !colgada(hwnd)
-        && respondiendo.get().is_some_and(|d| d.elapsed() >= RECUPERADA_CLIC);
     // Si Sumatra se cerró solo mientras el usuario leía el aviso, no hay nada
-    // que terminar: la alternativa elegida (PDF/calibre) se abre igual.
+    // que terminar ni «recuperación» que valga: la alternativa elegida
+    // (PDF/calibre) se abre igual. Por eso `ya_muerta` se mira primero.
     let ya_muerta = !viva(hwnd);
+    let recuperada = !ya_muerta
+        && !colgada(hwnd)
+        && respondiendo.get().is_some_and(|d| d.elapsed() >= RECUPERADA_CLIC);
     if recuperada || (!ya_muerta && pid_de(hwnd) != pid) {
         crate::registro::registrar("vigía: Sumatra volvió a responder antes de cerrarlo; no hago nada");
         return 0;
     }
     if ya_muerta {
-        crate::registro::registrar(&format!("vigía: Sumatra (pid {pid}) ya se había cerrado; abro la alternativa pedida"));
+        if matches!(accion, ID_PDF | ID_CALIBRE) {
+            crate::registro::registrar(&format!("vigía: Sumatra (pid {pid}) ya se había cerrado; abro la alternativa pedida"));
+        } else {
+            crate::registro::registrar(&format!("vigía: Sumatra (pid {pid}) ya se había cerrado; nada que hacer"));
+        }
     } else {
         if let Err(e) = terminar(pid) {
             crate::registro::registrar(&format!("error: no pude cerrar Sumatra (pid {pid}): {e}"));
@@ -756,15 +792,21 @@ mod pruebas {
             elegir_libro(Some(&otro), std::slice::from_ref(&nuevo), None, Some("Libro.epub")).as_deref(),
             Some(nuevo.as_path())
         );
-        // Homónimo exacto (mismo nombre que el título) que NO está en el
-        // historial: no le gana la única candidata del historial, que es otro
-        // libro con el mismo nombre en otra carpeta.
+        // Homónimo exacto (mismo nombre que el título) FUERA de las
+        // candidatas: la línea de comandos es por proceso, así que sin
+        // Restart Manager no se elige; si RM señala la exacta o una
+        // candidata, manda esa.
         let exacta_b = PathBuf::from(r"D:\carpeta-b-linea13\Libro.epub");
         assert_eq!(
-            elegir_libro(Some(&exacta_b), std::slice::from_ref(&nuevo), None, Some("Libro.epub")).as_deref(),
+            elegir_libro(Some(&exacta_b), std::slice::from_ref(&nuevo), Some(&exacta_b), Some("Libro.epub")).as_deref(),
             Some(exacta_b.as_path())
         );
         assert!(crate::entorno::nota_homonimos(&exacta_b).contains("hay 2 libros"));
+        assert_eq!(
+            elegir_libro(Some(&exacta_b), std::slice::from_ref(&nuevo), Some(&nuevo), Some("Libro.epub")).as_deref(),
+            Some(nuevo.as_path())
+        );
+        assert_eq!(elegir_libro(Some(&exacta_b), std::slice::from_ref(&nuevo), None, Some("Libro.epub")), None);
         // Con varias candidatas y la exacta homónima fuera de ellas: si
         // Restart Manager la señala, gana; si no, no se elige ninguna.
         let tercero = PathBuf::from(r"D:\carpeta-d-linea13\Libro.epub");

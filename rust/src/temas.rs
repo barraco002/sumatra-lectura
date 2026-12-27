@@ -9,9 +9,10 @@
 //!   validado en sandbox: se retiene sin entrada en `Themes`).
 //! - `noche`: el tema oscuro del usuario (`LastDarkTheme`, si está en
 //!   `Themes`) o, si no tiene, `Theme = Dark` (nativo, validado igual).
+//!   Ambos solo añaden `DocumentColorsFollowTheme = smart`.
+//!
 //! Si el usuario cambia de tema por su cuenta, el snapshot se recaptura
 //! antes del siguiente cambio: `default` es siempre su tema de ahora.
-//!   Ambos solo añaden `DocumentColorsFollowTheme = smart`.
 //!
 //! Claves gestionadas (ninguna más): top-level `Theme`,
 //! `DocumentColorsFollowTheme` y (con flags) `Scrollbars`; dentro de
@@ -344,12 +345,42 @@ fn leer_tema_aplicado(destino_snapshot: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn guardar_tema_aplicado(destino_snapshot: &Path, texto_aplicado: &str) {
-    let Some(tema) = valor_top(texto_aplicado, "Theme") else { return };
-    if leer_tema_aplicado(destino_snapshot).as_deref() == Some(tema.as_str()) {
-        return;
+/// Anota el tema que se va a dejar aplicado. Devuelve Err si no puede: sin
+/// esta anotación, la próxima pasada tomaría el preset recién aplicado por
+/// un cambio manual del usuario y lo recapturaría como `default` para
+/// siempre. Si el texto aplicado no trae `Theme` (default sin clave), se
+/// retira la anotación anterior para que no quede un valor rancio.
+fn guardar_tema_aplicado(destino_snapshot: &Path, texto_aplicado: &str) -> Result<(), String> {
+    let ruta_aplicado = ruta_tema_aplicado(destino_snapshot);
+    match valor_top(texto_aplicado, "Theme") {
+        None => match std::fs::remove_file(&ruta_aplicado) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("no pude retirar la anotación de tema aplicado en {}: {e}", ruta_aplicado.display())),
+        },
+        Some(tema) => {
+            if leer_tema_aplicado(destino_snapshot).as_deref() == Some(tema.as_str()) {
+                return Ok(());
+            }
+            escribir_bytes_atomico(&ruta_aplicado, tema.as_bytes()).map_err(|e| {
+                format!("no pude anotar el tema aplicado en {}: {e}", ruta_aplicado.display())
+            })
+        }
     }
-    let _ = escribir_bytes_atomico(&ruta_tema_aplicado(destino_snapshot), tema.as_bytes());
+}
+
+/// Vuelve la anotación de tema aplicado a su valor anterior (mejor esfuerzo)
+/// cuando el reemplazo de ajustes falla después de anotarla.
+fn restaurar_tema_aplicado(destino_snapshot: &Path, previo: Option<&str>) {
+    let ruta_aplicado = ruta_tema_aplicado(destino_snapshot);
+    match previo {
+        Some(t) => {
+            let _ = escribir_bytes_atomico(&ruta_aplicado, t.as_bytes());
+        }
+        None => {
+            let _ = std::fs::remove_file(&ruta_aplicado);
+        }
+    }
 }
 
 /// El tema actual no es el que el kit dejó aplicado: lo cambió el usuario por
@@ -672,17 +703,50 @@ fn aplicar_o_ciclar_bajo_mutex(
             continue;
         }
         if recapturar {
-            escribir_bytes_atomico(destino_snapshot, &bytes_actuales)?;
+            if let Err(e) = escribir_bytes_atomico(destino_snapshot, &bytes_actuales) {
+                if let Some(t) = &temporal {
+                    let _ = std::fs::remove_file(t);
+                }
+                return Err(e);
+            }
+        }
+        // Rechequeo justo antes de reemplazar: la escritura del snapshot ha
+        // podido dar tiempo a que Sumatra guardara lo suyo, y su guardado no
+        // debe pisarse sin reintento.
+        if temporal.is_some() {
+            let intacto_ahora = std::fs::read(ruta).map(|frescos| frescos == bytes_actuales).unwrap_or(false);
+            if !intacto_ahora {
+                if let Some(t) = &temporal {
+                    let _ = std::fs::remove_file(t);
+                }
+                if intento == INTENTOS_MAXIMOS {
+                    return Err(format!(
+                        "la configuración cambió mientras se aplicaba el tema ({INTENTOS_MAXIMOS} intentos); no se reemplazó {}",
+                        ruta.display()
+                    ));
+                }
+                continue;
+            }
+        }
+        // La anotación de tema aplicado se persiste ANTES de reemplazar los
+        // ajustes y su error aborta sin tocarlos; si el reemplazo falla, se
+        // revierte la anotación a su valor anterior.
+        let aplicado_previo = leer_tema_aplicado(destino_snapshot);
+        if let Err(e) = guardar_tema_aplicado(destino_snapshot, &nuevo) {
+            if let Some(t) = &temporal {
+                let _ = std::fs::remove_file(t);
+            }
+            return Err(e);
         }
         // Sin cambio: el texto transformado es idéntico al actual
         // decodificado; no escribir (ni tocar el mtime).
         if let Some(t) = temporal {
             if let Err(e) = reemplazar_temporal(&t, ruta) {
                 let _ = std::fs::remove_file(&t);
+                restaurar_tema_aplicado(destino_snapshot, aplicado_previo.as_deref());
                 return Err(e);
             }
         }
-        guardar_tema_aplicado(destino_snapshot, &nuevo);
         return Ok(kind);
     }
     unreachable!("el último intento siempre devuelve Ok o Err")
@@ -898,6 +962,26 @@ mod pruebas {
         assert!(temporal.is_file());
         reemplazar_temporal(&temporal, &ruta).unwrap();
         assert_eq!(std::fs::read(&ruta).unwrap(), b"nuevo");
+        sin_temporales(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn si_falla_anotar_aplicado_no_toca_ajustes_ni_deja_temporal() {
+        let dir = dir_unico("aplicado-falla");
+        let ruta = dir.join("SumatraPDF-settings.txt");
+        let snapshot = dir.join("tema-default.txt");
+        std::fs::write(&ruta, AJUSTES).unwrap();
+        std::fs::write(&snapshot, AJUSTES).unwrap();
+        // La ruta de la anotación es un directorio: escribirla debe fallar.
+        std::fs::create_dir(dir.join("tema-default.aplicado")).unwrap();
+        let opts = OpcionesTema::default();
+        let resultado = aplicar_o_ciclar_bloqueado(&ruta, &snapshot, ModoTema::Fijo(TemaKind::Papel, &opts), &mut |_| {});
+        let error = resultado.expect_err("sin anotación no se debe aplicar el tema en silencio");
+        assert!(error.contains("tema aplicado"), "{error}");
+        let leido = crate::entorno::leer_ajustes(&ruta).unwrap();
+        assert!(leido.contains("Theme = Material claro"), "ajustes intactos: {leido}");
+        assert!(!leido.contains("Light Warm"));
         sin_temporales(&dir);
         let _ = std::fs::remove_dir_all(&dir);
     }

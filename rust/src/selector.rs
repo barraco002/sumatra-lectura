@@ -1,4 +1,4 @@
-﻿//! Ventanas Win32 ligeras: el selector de capítulos / lecturas recientes
+//! Ventanas Win32 ligeras: el selector de capítulos / lecturas recientes
 //! (buscar sin tildes, ↑↓, Enter elige, Esc cierra — paridad con el selector
 //! Tk del kit Python) y el prompt de rango de páginas. Instancia única por
 //! mutex. El estado viaja en el `lpCreateParams` de `CreateWindowExW` para
@@ -21,11 +21,22 @@ use windows::core::{PCWSTR, w};
 const CLASE_SELECTOR: &str = "SumatraLibraSelector";
 const CLASE_PROMPT: &str = "SumatraLibraPrompt";
 
-/// Solo se publica WM_QUIT al destruirse una ventana que estaba dentro de su
-/// bucle de mensajes. Un WM_CREATE fallido destruye la ventana antes de
-/// entrar al bucle: si publicara WM_QUIT, el siguiente selector del mismo
-/// hilo saldría al instante con la ventana viva y el estado ya liberado.
-static EN_BUCLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Solo se publica WM_QUIT al destruirse una ventana que estaba dentro de su
+// bucle de mensajes. Un WM_CREATE fallido destruye la ventana antes de
+// entrar al bucle: si publicara WM_QUIT, el siguiente selector del mismo
+// hilo saldría al instante con la ventana viva y el estado ya liberado.
+// Por hilo (no global): cada bucle pone su propio flag en su propio hilo.
+thread_local! {
+    static EN_BUCLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn en_bucle() -> bool {
+    EN_BUCLE.with(|c| c.get())
+}
+
+fn poner_en_bucle(v: bool) {
+    EN_BUCLE.with(|c| c.set(v));
+}
 
 const WM_KEYDOWN: u32 = 0x0100;
 const VK_RETURN: u32 = 0x0D;
@@ -547,7 +558,7 @@ unsafe extern "system" fn proc_selector(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             LRESULT(0)
         }
         WM_DESTROY => {
-            if EN_BUCLE.load(std::sync::atomic::Ordering::Relaxed) {
+            if en_bucle() {
                 unsafe { PostQuitMessage(0) };
             }
             LRESULT(0)
@@ -722,7 +733,7 @@ unsafe extern "system" fn proc_prompt(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         return LRESULT(-1);
     }
     if msg == WM_DESTROY {
-        if EN_BUCLE.load(std::sync::atomic::Ordering::Relaxed) {
+        if en_bucle() {
             unsafe { PostQuitMessage(0) };
         }
         return LRESULT(0);
@@ -773,7 +784,7 @@ pub fn pedir_texto(titulo: &str, etiqueta: &str) -> Result<Option<String>, Strin
 }
 
 fn bucle_mensajes(hwnd: HWND) {
-    EN_BUCLE.store(true, std::sync::atomic::Ordering::Relaxed);
+    poner_en_bucle(true);
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
         // 0 = WM_QUIT; -1 = error (con as_bool() el -1 giraría sin fin).
@@ -786,14 +797,17 @@ fn bucle_mensajes(hwnd: HWND) {
             DispatchMessageW(&msg);
         }
     }
-    EN_BUCLE.store(false, std::sync::atomic::Ordering::Relaxed);
+    poner_en_bucle(false);
     // Si se salió por un WM_QUIT ajeno o un error (no por cerrarse la
     // ventana), se destruye aquí: nunca queda una ventana viva con
     // GWLP_USERDATA apuntando al estado ya liberado de quien llamó. Como
     // EN_BUCLE ya es false, su WM_DESTROY no publica otro WM_QUIT.
     if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-        unsafe {
-            let _ = DestroyWindow(hwnd);
+        if let Err(e) = unsafe { DestroyWindow(hwnd) } {
+            crate::registro::registrar(&format!(
+                "error: no pude destruir la ventana del selector ({p:?}) al salir del bucle: {e}",
+                p = hwnd.0
+            ));
         }
     }
 }

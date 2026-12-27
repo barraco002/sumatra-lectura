@@ -59,9 +59,16 @@ static TRAGAR_RAIZ: AtomicUsize = AtomicUsize::new(0);
 static HOOK_TECLADO: Mutex<Option<HookSeguro>> = Mutex::new(None);
 /// Bits (1 << (id-1)) de los atajos que van por el gancho de teclado.
 static ATAJOS_POR_GANCHO: AtomicU32 = AtomicU32::new(0);
-/// Tecla cuyo atajo se atendió: se tragan su autorrepetición y su subida.
+/// Bits por tecla (ver `bit_tecla`) cuyo atajo por gancho ya se atendió: se
+/// tragan su autorrepetición y su subida. Por bits, no un solo VK: mantener
+/// pulsado Ctrl+Alt+C y pulsar T no debe liberar la autorrepetición de C.
 static TECLA_TRAGADA: AtomicU32 = AtomicU32::new(0);
 static MENU_ABIERTO: AtomicBool = AtomicBool::new(false);
+/// Hay un popup de TrackPopupMenu en pantalla ahora mismo. Mientras dura,
+/// ningún mensaje WM_SHOW_MENU reentrante abre otro popup encima, y la
+/// caducidad de `MENU_ABIERTO` no desbloquea un clic nuevo (pasados 20 s con
+/// el menú abierto a la vista, el segundo clic abría un segundo popup).
+static MENU_EN_PANTALLA: AtomicBool = AtomicBool::new(false);
 /// Cuándo (GetTickCount64, ms) se marcó el menú abierto: si la marca supera
 /// `MENU_CADUCA_MS` sin que nadie la limpie, se da por perdida (trabajador
 /// caído, mensaje no entregado) y el clic derecho vuelve a funcionar.
@@ -394,6 +401,9 @@ fn en_segundo_plano(f: impl FnOnce() + Send + 'static) {
 }
 
 fn menu_ocupado() -> bool {
+    if MENU_EN_PANTALLA.load(Ordering::Relaxed) {
+        return true;
+    }
     if !MENU_ABIERTO.load(Ordering::Relaxed) {
         return false;
     }
@@ -547,6 +557,16 @@ fn bit_atajo(id: i32) -> u32 {
     1u32 << (id - 1)
 }
 
+/// Bit de `TECLA_TRAGADA` para una tecla de atajo (0 si no lo es).
+fn bit_tecla(vk: u32) -> u32 {
+    match vk {
+        VK_C => 1,
+        VK_T => 2,
+        VK_D => 4,
+        _ => 0,
+    }
+}
+
 unsafe extern "system" fn proc_teclado(codigo: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     // Camino caliente: solo atómicos y estado de teclas. Nada de I/O.
@@ -555,9 +575,10 @@ unsafe extern "system" fn proc_teclado(codigo: i32, wparam: WPARAM, lparam: LPAR
         let info = unsafe { &*(lparam.0 as *const KbdllHookStruct) };
         let mensaje = wparam.0 as u32;
         let pulsada = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+        let bit = bit_tecla(info.vk_code);
         if mensaje == 0x0100 || mensaje == 0x0104 {
             // WM_KEYDOWN / WM_SYSKEYDOWN (con Alt llega como SYS)
-            if TECLA_TRAGADA.load(Ordering::Relaxed) == info.vk_code {
+            if bit != 0 && TECLA_TRAGADA.load(Ordering::Relaxed) & bit != 0 {
                 return LRESULT(1); // autorrepetición del atajo ya atendido
             }
             for (id, vk, _) in ATAJOS {
@@ -572,18 +593,21 @@ unsafe extern "system" fn proc_teclado(codigo: i32, wparam: WPARAM, lparam: LPAR
                 {
                     let destino = DAEMON_HWND.load(Ordering::Relaxed);
                     if destino != 0 {
-                        TECLA_TRAGADA.store(vk, Ordering::Relaxed);
-                        let _ = unsafe {
+                        // Solo se marca y se traga si el mensaje llegó: si
+                        // PostMessageW falla, la tecla sigue su camino.
+                        if unsafe {
                             PostMessageW(Some(crate::arbol_sumatra::hw(destino)), WM_HOTKEY, WPARAM(id as usize), LPARAM(0))
-                        };
-                        return LRESULT(1);
+                        }
+                        .is_ok()
+                        {
+                            TECLA_TRAGADA.fetch_or(bit, Ordering::Relaxed);
+                            return LRESULT(1);
+                        }
                     }
                 }
             }
-        } else if (mensaje == 0x0101 || mensaje == 0x0105)
-            && TECLA_TRAGADA.load(Ordering::Relaxed) == info.vk_code
-        {
-            TECLA_TRAGADA.store(0, Ordering::Relaxed);
+        } else if (mensaje == 0x0101 || mensaje == 0x0105) && bit != 0 && TECLA_TRAGADA.load(Ordering::Relaxed) & bit != 0 {
+            TECLA_TRAGADA.fetch_and(!bit, Ordering::Relaxed);
             return LRESULT(1);
         }
     }
@@ -720,13 +744,22 @@ fn avisar_error(texto: String) {
 /// Un pánico no puede cruzar `extern "system"` (abortaría el proceso): se
 /// atrapa, se anota y el daemon sigue.
 unsafe extern "system" fn proc_daemon(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    // Generación vigente al llegar el mensaje: si al atenderlo entra en pánico,
-    // solo se libera esa; un menú más nuevo publicado en medio no se cierra.
-    let gen_al_llegar = GENERACION.load(Ordering::Relaxed);
+    // Solo un pánico atendiendo WM_SHOW_MENU puede liberar un menú, y solo
+    // el del pendiente capturado al llegar: liberar la generación vigente
+    // ante cualquier mensaje (temporizador, bandeja, foco) desbloqueaba un
+    // menú aún pendiente que no tenía nada que ver con el mensaje roto.
+    let gen_pendiente = if msg == WM_SHOW_MENU {
+        PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.gen)
+    } else {
+        None
+    };
     match std::panic::catch_unwind(|| unsafe { proc_daemon_interno(hwnd, msg, wparam, lparam) }) {
         Ok(r) => r,
         Err(_) => {
-            liberar_tras_panico(Some(gen_al_llegar), &GENERACION, &MENU_ABIERTO);
+            liberar_tras_panico(gen_pendiente, &GENERACION, &MENU_ABIERTO);
+            if msg == WM_SHOW_MENU {
+                MENU_EN_PANTALLA.store(false, Ordering::Relaxed);
+            }
             crate::registro::registrar(&format!("error: pánico atendiendo el mensaje 0x{msg:X}; el daemon sigue"));
             LRESULT(0)
         }
@@ -788,12 +821,10 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 pintar_estado();
             }
             // Solo intenta recuperar el gancho si previamente falló; sin rotarlo cada minuto.
-            if !PAUSADO.load(Ordering::Relaxed) && GANCHO_EN_ERROR.load(Ordering::Relaxed) {
-                if instalar_hook() {
-                    GANCHO_EN_ERROR.store(false, Ordering::Relaxed);
-                    crate::bandeja::cambiar_paleta(crate::icono::Paleta::Verde);
-                    crate::registro::registrar("bandeja: gancho recuperado (mantenimiento)");
-                }
+            if !PAUSADO.load(Ordering::Relaxed) && GANCHO_EN_ERROR.load(Ordering::Relaxed) && instalar_hook() {
+                GANCHO_EN_ERROR.store(false, Ordering::Relaxed);
+                crate::bandeja::cambiar_paleta(crate::icono::Paleta::Verde);
+                crate::registro::registrar("bandeja: gancho recuperado (mantenimiento)");
             }
             if HOOK_FOCO.load(Ordering::Relaxed) == 0 {
                 let h = crate::win32_focus::instalar();
@@ -877,15 +908,52 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     crate::bandeja::cambiar_paleta(crate::icono::Paleta::Error);
                     crate::registro::registrar("error: no pude reinstalar el gancho tras reanudar");
                 }
+                // El gancho de teclado (atajos ocupados) y el de foco pudieron
+                // perderse igual: sus handles viejos en HOOK_TECLADO/HOOK_FOCO
+                // harían creer que siguen vivos y el mantenimiento no los
+                // repondría nunca. Se desinstalan y se reinstalan si existían.
+                if HOOK_TECLADO.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    desinstalar_teclado();
+                    if !instalar_teclado() {
+                        crate::registro::registrar("error: no pude reinstalar el gancho de teclado tras reanudar");
+                    }
+                }
+                if HOOK_FOCO.load(Ordering::Relaxed) != 0 {
+                    let viejo = HOOK_FOCO.swap(0, Ordering::Relaxed);
+                    unsafe {
+                        let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(
+                            windows::Win32::UI::Accessibility::HWINEVENTHOOK(viejo as *mut core::ffi::c_void),
+                        );
+                    }
+                    let h = crate::win32_focus::instalar();
+                    if !h.is_invalid() {
+                        HOOK_FOCO.store(h.0 as usize, Ordering::Relaxed);
+                        crate::registro::registrar("gancho de foco reinstalado tras reanudar");
+                    } else {
+                        crate::registro::registrar("error: no pude reinstalar el gancho de foco tras reanudar");
+                    }
+                }
             }
             LRESULT(1)
         }
         x if x == WM_SHOW_MENU => {
             // Menú contextual en el hilo del bucle (el del mensaje): aquí el
             // teclado llega al TrackPopupMenu como en el kit Python.
+            if MENU_EN_PANTALLA.swap(true, Ordering::Relaxed) {
+                // Ya hay un popup en pantalla: este mensaje llegó reentrante
+                // durante TrackPopupMenu. El pendiente se queda depositado y
+                // se vuelve a pedir al cerrar el actual (abajo).
+                return LRESULT(0);
+            }
             let pendiente = PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(p) = pendiente {
                 let gen = p.gen;
+                if GENERACION.load(Ordering::Relaxed) != gen {
+                    // Caducó o lo invalidó una pausa/reinicio mientras
+                    // esperaba: este menú ya no sale, y el nuevo no es este.
+                    MENU_EN_PANTALLA.store(false, Ordering::Relaxed);
+                    return LRESULT(0);
+                }
                 let titulo = p.entradas.get(p.indice).map(|e| e.titulo.clone()).unwrap_or_default();
                 // En pausa (pedida mientras se leía el libro) el menú ya no sale.
                 let eleccion = if PAUSADO.load(Ordering::Relaxed) {
@@ -904,7 +972,16 @@ unsafe fn proc_daemon_interno(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     Ok(None) => {}
                     Err(e) => avisar_error(e),
                 }
+                MENU_EN_PANTALLA.store(false, Ordering::Relaxed);
                 liberar_menu(gen);
+                // Si mientras tanto se depositó otro pendiente, pedirlo ahora.
+                if PENDING_MENU.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    let _ = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(hwnd), WM_SHOW_MENU, WPARAM(0), LPARAM(0))
+                    };
+                }
+            } else {
+                MENU_EN_PANTALLA.store(false, Ordering::Relaxed);
             }
             LRESULT(0)
         }

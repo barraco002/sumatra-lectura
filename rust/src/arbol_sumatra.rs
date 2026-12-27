@@ -1,4 +1,4 @@
-﻿//! El índice de Sumatra es un `SysTreeView32` real: se lee la fila exacta con
+//! El índice de Sumatra es un `SysTreeView32` real: se lee la fila exacta con
 //! `TVM_HITTEST`/`TVM_GETITEMW` entre procesos (sin OCR). Paridad con
 //! `_ArbolRemoto` + `emparejar_fila` del kit Python, más el menú contextual
 //! propio con las cuatro opciones de copia.
@@ -348,6 +348,18 @@ impl ArbolRemoto {
     }
 
     fn mensaje(&self, mensaje: u32, wparam: usize, lparam: isize) -> Result<usize, String> {
+        self.mensaje_en(mensaje, wparam, lparam, false)
+    }
+
+    /// Como `mensaje`, pero para mensajes cuyo `lparam` apunta a nuestro
+    /// bloque remoto: si vencen, Sumatra puede seguir usándolo tras el
+    /// timeout, así que el bloque no debe liberarse (ver `no_liberar`). En
+    /// los mensajes escalares (GETNEXTITEM/GETCOUNT) no hace falta.
+    fn mensaje_remoto(&self, mensaje: u32, wparam: usize, lparam: isize) -> Result<usize, String> {
+        self.mensaje_en(mensaje, wparam, lparam, true)
+    }
+
+    fn mensaje_en(&self, mensaje: u32, wparam: usize, lparam: isize, remoto: bool) -> Result<usize, String> {
         use windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG;
         incrementar_contador(&CONTADOR_MENSAJES_WIN32);
         let mut resultado: usize = 0;
@@ -363,7 +375,9 @@ impl ArbolRemoto {
             )
         };
         if r.0 == 0 {
-            self.no_liberar.set(true);
+            if remoto {
+                self.no_liberar.set(true);
+            }
             return Err("Sumatra no responde.".to_string());
         }
         Ok(resultado)
@@ -400,7 +414,7 @@ impl ArbolRemoto {
         }
         let golpe = TvHittestInfo { pt: punto, flags: 0, h_item: std::ptr::null_mut() };
         self.escribir_golpe(&golpe)?;
-        self.mensaje(TVM_HITTEST, 0, (self.memoria as usize + OFF_GOLPE) as isize)?;
+        self.mensaje_remoto(TVM_HITTEST, 0, (self.memoria as usize + OFF_GOLPE) as isize)?;
         let mut bytes = [0u8; std::mem::size_of::<usize>()];
         self.leer(OFF_GOLPE + std::mem::offset_of!(TvHittestInfo, h_item), &mut bytes)?;
         let h_item = usize::from_ne_bytes(bytes) as *mut c_void;
@@ -422,7 +436,7 @@ impl ArbolRemoto {
         };
         self.escribir_item(&peticion)?;
         self.escribir(OFF_TEXTO, &vec![0u8; 1024])?;
-        let ok = self.mensaje(TVM_GETITEMW, 0, (self.memoria as usize + OFF_ITEM) as isize)?;
+        let ok = self.mensaje_remoto(TVM_GETITEMW, 0, (self.memoria as usize + OFF_ITEM) as isize)?;
         if ok == 0 {
             return Err("No pude leer el texto de la fila del índice (TVM_GETITEMW devolvió 0).".to_string());
         }

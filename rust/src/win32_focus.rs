@@ -113,11 +113,13 @@ pub fn aplicar_icono(hwnd: HWND) {
         }
     }
     let Some((grande, pequeno)) = iconos_verdes() else { return };
+    let pid_objetivo = pid_de(hwnd);
     let mut ultimo = (0isize, 0isize);
     for _ in 0..3 {
         // Sumatra pudo cerrarse durante los reintentos y Windows reutilizar el
-        // número de HWND: no pintar de verde una ventana ajena.
-        if !es_sumatra(hwnd) {
+        // número de HWND: no pintar de verde una ventana ajena (misma clase
+        // y mismo PID, revalidados antes de cada envío).
+        if !es_sumatra(hwnd) || pid_de(hwnd) != pid_objetivo {
             return;
         }
         let mut r1: usize = 0;
@@ -127,6 +129,9 @@ pub fn aplicar_icono(hwnd: HWND) {
             SendMessageTimeoutW(hwnd, WM_SETICON, WPARAM(1), LPARAM(grande.0 as isize), SEND_MESSAGE_TIMEOUT_FLAGS(0), 1000, Some(&mut r1))
         };
         let err1 = unsafe { windows::Win32::Foundation::GetLastError() }.0;
+        if !es_sumatra(hwnd) || pid_de(hwnd) != pid_objetivo {
+            return;
+        }
         unsafe { windows::Win32::Foundation::SetLastError(windows::Win32::Foundation::WIN32_ERROR(0)) };
         let ok2 = unsafe {
             SendMessageTimeoutW(hwnd, WM_SETICON, WPARAM(0), LPARAM(pequeno.0 as isize), SEND_MESSAGE_TIMEOUT_FLAGS(0), 1000, Some(&mut r2))
