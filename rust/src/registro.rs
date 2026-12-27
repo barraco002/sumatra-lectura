@@ -42,7 +42,7 @@ static FALLO_LOG_ANUNCIADO: AtomicBool = AtomicBool::new(false);
 
 fn sanitizar(mensaje: &str) -> String {
     // También los \r sueltos: si no, un mensaje puede partir la línea del log.
-    mensaje.replace('\r', " | ").replace('\n', " | ")
+    mensaje.replace(['\r', '\n'], " | ")
 }
 
 fn debe_rotar(len: u64) -> bool {
@@ -74,7 +74,49 @@ fn rotar_si_hace_falta(ruta: &Path) -> bool {
 /// Escribe una línea en `ruta` (creando el padre si hace falta). Devuelve
 /// false sin escribir nada si no se puede abrir/escribir; nunca deja la
 /// línea a medias a propósito: o va entera con su `\n` o no va.
+/// Guarda RAII del mutex nombrado del log: serializa rotar+escribir entre
+/// procesos (sin él, dos procesos rotando a la vez podían renombrar el log
+/// recién creado a `.1` y perder la generación anterior). Si no se puede
+/// tomar, se escribe sin lock (mejor esfuerzo, como hasta ahora).
+struct GuardiaLog(Option<windows::Win32::Foundation::HANDLE>);
+
+impl GuardiaLog {
+    fn adquirir() -> Self {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject, INFINITE};
+        use windows::core::PCWSTR;
+        let nombre: Vec<u16> = "Local\\SumatraLibraLog".encode_utf16().chain(std::iter::once(0)).collect();
+        let mango = match unsafe { CreateMutexW(None, false, PCWSTR(nombre.as_ptr())) } {
+            Ok(m) => m,
+            Err(_) => return Self(None),
+        };
+        match unsafe { WaitForSingleObject(mango, INFINITE) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Self(Some(mango)),
+            _ => {
+                unsafe {
+                    let _ = CloseHandle(mango);
+                }
+                Self(None)
+            }
+        }
+    }
+}
+
+impl Drop for GuardiaLog {
+    fn drop(&mut self) {
+        if let Some(mango) = self.0 {
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Threading::ReleaseMutex;
+            unsafe {
+                let _ = ReleaseMutex(mango);
+                let _ = CloseHandle(mango);
+            }
+        }
+    }
+}
+
 fn registrar_en(ruta: &Path, fecha_hora: &str, pid: u32, mensaje: &str) -> bool {
+    let _guardia_log = GuardiaLog::adquirir();
     if let Some(padre) = ruta.parent() {
         if !padre.as_os_str().is_empty() && std::fs::create_dir_all(padre).is_err() {
             return false;
@@ -84,12 +126,19 @@ fn registrar_en(ruta: &Path, fecha_hora: &str, pid: u32, mensaje: &str) -> bool 
     let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(ruta) else {
         return false;
     };
+    let original = f.metadata().map(|m| m.len()).unwrap_or(0);
     let linea = formatear_linea(fecha_hora, pid, &sanitizar(mensaje));
     // Una sola escritura con su salto: writeln! hace dos WriteFile y con dos
     // procesos escribiendo a la vez las líneas se podían intercalar.
     let mut datos = linea.into_bytes();
     datos.push(b'\n');
-    f.write_all(&datos).is_ok() && f.flush().is_ok()
+    let ok = f.write_all(&datos).is_ok() && f.flush().is_ok();
+    if !ok {
+        // Escritura parcial (disco lleno): retirar lo que haya entrado para
+        // no dejar la línea a medias en el log.
+        let _ = f.set_len(original);
+    }
+    ok
 }
 
 /// Registra un suceso en el log. Devuelve true si la línea se escribió (en

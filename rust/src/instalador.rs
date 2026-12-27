@@ -762,7 +762,14 @@ pub fn crear_clon(kit_dir: &Path) -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(kit_dir).map_err(|e| format!("no pude crear {}: {e}", kit_dir.display()))?;
     let destino = ruta_clon(kit_dir);
-    let temporal = kit_dir.join(format!(".SumatraLibra.exe.tmp-{}", std::process::id()));
+    let temporal = kit_dir.join(format!(
+        ".SumatraLibra.exe.tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     let _ = std::fs::remove_file(&temporal);
     if let Err(e) = std::fs::copy(&fuente, &temporal) {
         let _ = std::fs::remove_file(&temporal);
@@ -1070,6 +1077,23 @@ pub fn reparar(exe: &Path, carpetas: &CarpetasUsuario) -> Vec<(String, Result<()
     resultados
 }
 
+/// ¿El error de schtasks dice que la tarea no existe (y no otra cosa)?
+/// Cualquier otro fallo (servicio parado, acceso denegado, schtasks roto)
+/// no debe leerse como «retirada»: verificar daría OK con la tarea viva.
+fn es_error_schtasks_no_encontrado(texto: &str) -> bool {
+    let t = texto.to_lowercase();
+    [
+        "no se encuentra",
+        "no se pudo encontrar",
+        "cannot find",
+        "does not exist",
+        "no existe",
+        "sistema no puede encontrar",
+    ]
+    .iter()
+    .any(|p| t.contains(p))
+}
+
 /// Atajo del nombre real: menú Inicio / Escritorio / arranque del usuario.
 pub fn verificar_real(exe: &Path) -> Vec<Chequeo> {
     let mut chequeos = verificar(exe, &carpetas_usuario());
@@ -1083,16 +1107,20 @@ pub fn verificar_real(exe: &Path) -> Vec<Chequeo> {
             "sin registrar: ejecuta «sumatra-libra.exe registrar»".into()
         },
     });
-    let vigia_existe = schtasks(&["/Query", "/TN", TAREA_VIGIA]).is_ok();
-    chequeos.push(Chequeo {
-        nombre: "Tarea vigía 24/7 retirada".into(),
-        ok: !vigia_existe,
-        detalle: if vigia_existe {
-            format!("sigue la tarea «{TAREA_VIGIA}» (resucita el daemon cada 10 min): ejecuta «sumatra-libra.exe reparar»")
-        } else {
-            "sin tarea resurrectora (modo bajo demanda)".into()
-        },
-    });
+    let (ok_vigia, detalle_vigia) = match schtasks(&["/Query", "/TN", TAREA_VIGIA]) {
+        Ok(_) => (
+            false,
+            format!("sigue la tarea «{TAREA_VIGIA}» (resucita el daemon cada 10 min): ejecuta «sumatra-libra.exe reparar»"),
+        ),
+        Err(t) if es_error_schtasks_no_encontrado(&t) => {
+            (true, "sin tarea resurrectora (modo bajo demanda)".to_string())
+        }
+        Err(t) => (
+            false,
+            format!("no pude comprobar si sigue la tarea «{TAREA_VIGIA}»: {t} (ejecuta «sumatra-libra.exe reparar»)"),
+        ),
+    };
+    chequeos.push(Chequeo { nombre: "Tarea vigía 24/7 retirada".into(), ok: ok_vigia, detalle: detalle_vigia });
     chequeos.push(chequeo_pesados());
     chequeos
 }
@@ -1173,10 +1201,11 @@ pub fn registrar_vigia(exe: &Path) -> Result<(), String> {
 
 /// Retira la tarea programada «Sumatra Libra vigia» si existe (modo bajo demanda).
 pub fn quitar_vigia() -> Result<(), String> {
-    if schtasks(&["/Query", "/TN", TAREA_VIGIA]).is_err() {
-        return Ok(());
+    match schtasks(&["/Query", "/TN", TAREA_VIGIA]) {
+        Ok(_) => schtasks(&["/Delete", "/TN", TAREA_VIGIA, "/F"]).map(|_| ()),
+        Err(t) if es_error_schtasks_no_encontrado(&t) => Ok(()),
+        Err(t) => Err(format!("no pude comprobar la tarea «{TAREA_VIGIA}»: {t}")),
     }
-    schtasks(&["/Delete", "/TN", TAREA_VIGIA, "/F"]).map(|_| ())
 }
 
 fn buscar_subslice(aguja: &[u8], desde: usize, en: &[u8]) -> Option<usize> {
@@ -1607,6 +1636,15 @@ mod pruebas {
         let crudo: &[u8] = b"sin contrase\xf1a \x93vig\xeda\x94";
         assert_eq!(decodificar_salida_schtasks(crudo), crate::entorno::utf8_con_respaldo_cp1252(crudo));
         assert!(decodificar_salida_schtasks(crudo).contains('ñ'));
+    }
+
+    #[test]
+    fn solo_el_error_de_no_encontrado_cuenta_como_ausente() {
+        assert!(es_error_schtasks_no_encontrado("ERROR: No se encuentra el archivo especificado."));
+        assert!(es_error_schtasks_no_encontrado("ERROR: The system cannot find the file specified."));
+        assert!(!es_error_schtasks_no_encontrado("ERROR: Access is denied."));
+        assert!(!es_error_schtasks_no_encontrado("no pude ejecutar schtasks: sin permiso"));
+        assert!(!es_error_schtasks_no_encontrado(""));
     }
 }
 

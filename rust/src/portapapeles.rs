@@ -4,6 +4,54 @@
 /// CF_UNICODETEXT (el crate 0.101 ya no lo exporta como constante).
 const CF_UNICODETEXT: u32 = 13;
 
+/// Texto actual del portapapeles (clipboard ya abierto por quien llama),
+/// acotado por `GlobalSize`: un dato externo sin terminador no debe leerse
+/// fuera de su bloque global.
+fn leer_texto_actual() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    unsafe {
+        IsClipboardFormatAvailable(CF_UNICODETEXT).ok()?;
+        let mango = HGLOBAL(GetClipboardData(CF_UNICODETEXT).ok()?.0);
+        let puntero = GlobalLock(mango) as *const u16;
+        if puntero.is_null() {
+            return None;
+        }
+        let total = GlobalSize(mango) / 2;
+        let slice = std::slice::from_raw_parts(puntero, total);
+        let fin = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let texto = String::from_utf16_lossy(&slice[..fin]);
+        let _ = GlobalUnlock(mango);
+        Some(texto)
+    }
+}
+
+/// Vuelve a dejar `texto` en el portapapeles (clipboard abierto): el rescate
+/// cuando `SetClipboardData` del texto nuevo falla DESPUÉS de vaciar, para
+/// no dejar al usuario sin lo que tenía copiado. Mejor esfuerzo silencioso.
+fn restaurar_texto(texto: &str) {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::SetClipboardData;
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    let mut datos: Vec<u16> = texto.encode_utf16().collect();
+    datos.push(0);
+    let bytes = unsafe { std::slice::from_raw_parts(datos.as_ptr() as *const u8, datos.len() * 2) };
+    let Ok(memoria) = (unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }) else { return };
+    let puntero = unsafe { GlobalLock(memoria) };
+    if puntero.is_null() {
+        let _ = unsafe { GlobalFree(Some(memoria)) };
+        return;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), puntero as *mut u8, bytes.len());
+        let _ = GlobalUnlock(memoria);
+    }
+    if unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memoria.0))) }.is_err() {
+        let _ = unsafe { GlobalFree(Some(memoria)) };
+    }
+}
+
 pub fn copiar(texto: &str) -> Result<(), String> {
     use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
@@ -43,8 +91,11 @@ pub fn copiar(texto: &str) -> Result<(), String> {
         return Err("Otro programa está usando el portapapeles; prueba otra vez.".to_string());
     }
     let resultado = (|| -> Result<(), String> {
-        // 3) Vaciar y entregar. SetClipboardData toma la propiedad de la
-        // memoria solo si devuelve Ok; en cualquier fallo se libera aquí.
+        // 3) Capturar lo que había, vaciar y entregar. SetClipboardData toma
+        // la propiedad de la memoria solo si devuelve Ok; si falla tras el
+        // vaciado, se restaura el texto previo en vez de dejar el
+        // portapapeles vacío.
+        let previo = leer_texto_actual();
         if let Err(e) = unsafe { EmptyClipboard() } {
             let _ = unsafe { GlobalFree(Some(memoria)) };
             return Err(format!("no pude vaciar el portapapeles: {e}"));
@@ -55,6 +106,9 @@ pub fn copiar(texto: &str) -> Result<(), String> {
             Ok(_) => Ok(()),
             Err(e) => {
                 let _ = unsafe { GlobalFree(Some(memoria)) };
+                if let Some(t) = &previo {
+                    restaurar_texto(t);
+                }
                 Err(format!("Windows no aceptó el texto en el portapapeles: {e}"))
             }
         }
@@ -67,29 +121,13 @@ pub fn copiar(texto: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod pruebas {
-    /// Texto actual del portapapeles (None si no hay texto).
+    /// Texto actual del portapapeles (None si no hay texto), acotado por
+    /// GlobalSize vía el helper de producción.
     fn leer() -> Option<String> {
-        use windows::Win32::Foundation::HGLOBAL;
-        use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
-        use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+        use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
         unsafe {
             OpenClipboard(None).ok()?;
-            let texto = (|| {
-                IsClipboardFormatAvailable(super::CF_UNICODETEXT).ok()?;
-                let mango = HGLOBAL(GetClipboardData(super::CF_UNICODETEXT).ok()?.0);
-                let puntero = GlobalLock(mango) as *const u16;
-                if puntero.is_null() {
-                    return None;
-                }
-                let mut u16s = Vec::new();
-                let mut p = puntero;
-                while *p != 0 {
-                    u16s.push(*p);
-                    p = p.add(1);
-                }
-                let _ = GlobalUnlock(mango);
-                Some(String::from_utf16_lossy(&u16s))
-            })();
+            let texto = super::leer_texto_actual();
             let _ = CloseClipboard();
             texto
         }

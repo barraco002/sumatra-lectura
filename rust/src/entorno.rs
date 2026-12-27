@@ -36,8 +36,33 @@ pub fn lanzar_suelto<S: AsRef<std::ffi::OsStr>>(exe: &Path, args: &[S]) -> std::
         .or_else(|_| preparar(CREATE_NO_WINDOW).spawn())
 }
 
+/// Expande `%VAR%` de una ruta del registro (valores REG_EXPAND_SZ como
+/// `%LOCALAPPDATA%\SumatraPDF`): si la variable no existe, se conserva literal.
+fn expandir_variables_registro(texto: &str) -> String {
+    let chars: Vec<char> = texto.chars().collect();
+    let mut salida = String::with_capacity(texto.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' {
+            if let Some(fin) = (i + 1..chars.len()).find(|&j| chars[j] == '%') {
+                if fin > i + 1 {
+                    let nombre: String = chars[i + 1..fin].iter().collect();
+                    if let Some(valor) = std::env::var_os(&nombre) {
+                        salida.push_str(&valor.to_string_lossy());
+                        i = fin + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        salida.push(chars[i]);
+        i += 1;
+    }
+    salida
+}
+
 pub(crate) fn registro_texto(hkey: windows::Win32::System::Registry::HKEY, ruta: &str, valor: Option<&str>) -> Option<String> {
-    use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+    use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
     use windows::core::PCWSTR;
     let mut buf = vec![0u16; 16384];
     let mut tam = (buf.len() * 2) as u32;
@@ -51,7 +76,7 @@ pub(crate) fn registro_texto(hkey: windows::Win32::System::Registry::HKEY, ruta:
             hkey,
             PCWSTR(ruta_w.as_ptr()),
             PCWSTR(valor_w.as_ptr()),
-            RRF_RT_REG_SZ,
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
             None,
             Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
             Some(&mut tam),
@@ -61,7 +86,7 @@ pub(crate) fn registro_texto(hkey: windows::Win32::System::Registry::HKEY, ruta:
         let n = (tam as usize / 2).saturating_sub(1).min(buf.len());
         buf.truncate(n);
         let s = String::from_utf16_lossy(&buf);
-        let s = s.trim_end_matches('\0').trim().to_string();
+        let s = expandir_variables_registro(s.trim_end_matches('\0')).trim().to_string();
         if !s.is_empty() {
             return Some(s);
         }
@@ -273,11 +298,18 @@ pub fn nombre_en_titulo(titulo: &str) -> Option<String> {
     if nombre.is_empty() { None } else { Some(nombre.to_string()) }
 }
 
-/// ¿Dos rutas nombran al mismo archivo en Windows (sin importar mayúsculas,
-/// también fuera de ASCII: «Corazón.epub» y «CORAZÓN.EPUB»)?
+/// ¿Dos rutas nombran al mismo archivo en Windows? Se comparan por
+/// componentes normalizados (separadores `/` y `\` equivalentes, segmentos
+/// `.` fuera) y sin distinguir mayúsculas, también fuera de ASCII
+/// («Corazón.epub» y «CORAZÓN.EPUB»).
 pub(crate) fn misma_ruta(a: &Path, b: &Path) -> bool {
-    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
-        || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    fn clave(p: &Path) -> String {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+            .join("\\")
+    }
+    clave(a) == clave(b)
 }
 
 /// Las rutas sin duplicados (la misma ruta repetida cuenta una sola vez).
@@ -521,6 +553,22 @@ mod pruebas {
         assert!(misma_ruta(Path::new(r"D:\libros\Corazón.epub"), Path::new(r"d:\LIBROS\CORAZÓN.EPUB")));
         assert!(misma_ruta(Path::new(r"D:\Libro.epub"), Path::new(r"d:\libro.EPUB")));
         assert!(!misma_ruta(Path::new(r"D:\a\Libro.epub"), Path::new(r"D:\b\Libro.epub")));
+        // Separadores y segmentos «.» no cambian la ruta.
+        assert!(misma_ruta(Path::new(r"D:\a\.\Libro.epub"), Path::new("d:/A/Libro.epub")));
+        assert!(misma_ruta(Path::new(r"D:\a\\Libro.epub"), Path::new(r"D:\a\Libro.epub")));
+    }
+
+    #[test]
+    fn expandir_variables_de_registro() {
+        std::env::set_var("SUMATRA_LIBRA_VAR_PRUEBA", r"C:\base");
+        assert_eq!(
+            expandir_variables_registro(r"%SUMATRA_LIBRA_VAR_PRUEBA%\Libro.epub"),
+            r"C:\base\Libro.epub"
+        );
+        // Variable desconocida o sin cerrar: literal, sin pánico ni pérdida.
+        assert_eq!(expandir_variables_registro(r"%NO_EXISTE_XYZ%\a"), "%NO_EXISTE_XYZ%\\a");
+        assert_eq!(expandir_variables_registro("100% seguro"), "100% seguro");
+        std::env::remove_var("SUMATRA_LIBRA_VAR_PRUEBA");
     }
 
     #[test]

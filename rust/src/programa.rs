@@ -138,12 +138,28 @@ pub fn registrado_en(base: &str, exe: &Path) -> bool {
     let app = format!("{base}\\Classes\\Applications\\{EXE_APLICACION}\\shell\\open\\command");
     let esperado = comando_abrir(exe);
     let asociaciones = format!("{base}\\SumatraLibra\\Capabilities\\FileAssociations");
+    // Sin nombre visible ni icono, «Abrir con» saldría roto aunque el comando
+    // apunte bien: también cuentan como registrados.
+    let nombres_ok = [
+        format!("{base}\\Classes\\{PROGID}\\shell\\open"),
+        format!("{base}\\Classes\\Applications\\{EXE_APLICACION}"),
+    ]
+    .iter()
+    .all(|k| crate::entorno::registro_texto(HKEY_CURRENT_USER, k, Some("FriendlyAppName")).as_deref() == Some(NOMBRE));
+    let iconos_ok = [
+        format!("{base}\\Classes\\{PROGID}\\DefaultIcon"),
+        format!("{base}\\Classes\\Applications\\{EXE_APLICACION}\\DefaultIcon"),
+    ]
+    .iter()
+    .all(|k| crate::entorno::registro_texto(HKEY_CURRENT_USER, k, None).is_some());
     [progid, app]
         .iter()
         .all(|k| {
             crate::entorno::registro_texto(HKEY_CURRENT_USER, k, None)
                 .is_some_and(|v| v.eq_ignore_ascii_case(&esperado))
         })
+        && nombres_ok
+        && iconos_ok
         && EXTENSIONES.iter().all(|ext| {
             crate::entorno::registro_texto(HKEY_CURRENT_USER, &asociaciones, Some(ext)).as_deref() == Some(PROGID)
         })
